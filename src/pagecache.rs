@@ -11,7 +11,7 @@ use crate::image::ReadAt;
 use crate::mm::SharedObject;
 use crate::phys::{PAGE, PhysMem};
 use crate::vfs::{FileSystem, io_errno};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::fs::File;
 use std::io;
@@ -116,16 +116,19 @@ impl Page {
 /// the value is the byte's offset in that file.
 const KEPT_IN_IMAGE: u64 = 1;
 const KEPT_IN_SCRATCH: u64 = 2;
-const KEPT_WHERE: u64 = KEPT_IN_IMAGE | KEPT_IN_SCRATCH;
+const KEPT_IN_LOG: u64 = 3;
+const KEPT_WHERE: u64 = 3;
 /// A `kept` is a page's offset and tag, plus the offset in the page when reading part
 /// of one, so tags sit in the top bits, clear of any offset.
 const KEPT_SHIFT: u32 = 62;
 
 /// Where the pages of /data go when they leave memory: the data image they were
-/// last saved in, unchanged, or else a scratch file that goes when zeroemu does.
+/// last saved in, unchanged, or else the device's checkpoint log, or, for a /data
+/// that isn't kept, a scratch file that goes when zeroemu does.
 #[derive(Default)]
 pub struct Store {
     image: OnceLock<File>,
+    log: OnceLock<Log>,
     scratch: OnceLock<io::Result<File>>,
     /// Offsets in the scratch file to use again.
     free: Mutex<Vec<u64>>,
@@ -152,6 +155,32 @@ impl Store {
         offset | KEPT_IN_IMAGE << KEPT_SHIFT
     }
 
+    /// From now on pages that leave memory go to `log`, not to a scratch file. Before
+    /// any have.
+    pub fn set_log(&self, log: Log) {
+        let _ = self.log.set(log);
+    }
+
+    pub fn log(&self) -> Option<&Log> {
+        self.log.get()
+    }
+
+    /// A `kept` value for the page at `offset` in the log.
+    pub fn in_log(offset: u64) -> u64 {
+        offset | KEPT_IN_LOG << KEPT_SHIFT
+    }
+
+    /// Where a `kept` value says its page is: in the image or the log, and the offset
+    /// there. None for the scratch file, or nowhere.
+    pub fn place(kept: u64) -> Option<Place> {
+        let offset = kept & !(KEPT_WHERE << KEPT_SHIFT);
+        match kept >> KEPT_SHIFT {
+            KEPT_IN_IMAGE => Some(Place::Image(offset)),
+            KEPT_IN_LOG => Some(Place::Log(offset)),
+            _ => None,
+        }
+    }
+
     fn scratch(&self) -> io::Result<&File> {
         self.scratch.get_or_init(open_scratch).as_ref().map_err(|e| io::Error::new(e.kind(), e.to_string()))
     }
@@ -162,6 +191,7 @@ impl Store {
         let file = match kept >> KEPT_SHIFT {
             KEPT_IN_IMAGE => self.image.get().ok_or(EIO)?,
             KEPT_IN_SCRATCH => self.scratch().map_err(|_| EIO)?,
+            KEPT_IN_LOG => &self.log.get().ok_or(EIO)?.file,
             _ => return Err(EIO),
         };
         read_exact_at(file, buf, offset).map_err(|e| {
@@ -170,14 +200,41 @@ impl Store {
         })
     }
 
-    /// Writes a page out, over its old place if it has one in the scratch file.
-    /// What to remember to read it back.
+    /// Writes a page out, over its old place if it has one in the scratch file; in
+    /// the log, to a new place, and the old one is given up. What to remember to read
+    /// it back.
     pub fn write(&self, kept: u64, page: &[u8]) -> Result<u64, i64> {
+        Ok(self.write_pages(&[kept], &|_, to| to.copy_from_slice(&page[..PAGE as usize]))?[0])
+    }
+
+    /// As `write`, for many pages at once, `kept` saying where each is kept now, and
+    /// `fill` copying page i into a buffer: in the log, as few writes as there are runs of
+    /// free places for them.
+    pub fn write_pages(&self, kept: &[u64], fill: &dyn Fn(usize, &mut [u8])) -> Result<Vec<u64>, i64> {
         let now = self.started.get_or_init(std::time::Instant::now).elapsed().as_secs() + 1;
         let failed_at = self.last_failure.load(Ordering::Relaxed);
         if failed_at != 0 && now < failed_at + WRITE_BACKOFF_SECS {
             return Err(EIO);
         }
+        if let Some(log) = self.log.get() {
+            let wrote = log.write(kept.len(), fill).map(|offsets| {
+                for &old in kept {
+                    self.forget(old);
+                }
+                offsets.into_iter().map(Store::in_log).collect()
+            });
+            return wrote.map_err(|e| self.failed(now, e));
+        }
+        let mut out = Vec::with_capacity(kept.len());
+        let mut page = vec![0; PAGE as usize];
+        for (i, &kept) in kept.iter().enumerate() {
+            fill(i, &mut page);
+            out.push(self.write_scratch(now, kept, &page)?);
+        }
+        Ok(out)
+    }
+
+    fn write_scratch(&self, now: u64, kept: u64, page: &[u8]) -> Result<u64, i64> {
         let file = self.scratch();
         let has_place = kept >> KEPT_SHIFT == KEPT_IN_SCRATCH;
         let wrote = file.and_then(|file| {
@@ -199,25 +256,250 @@ impl Store {
                 }
             }
         });
-        wrote.map_err(|e| {
-            self.last_failure.store(now, Ordering::Relaxed);
-            if !self.complained.swap(true, Ordering::Relaxed) {
-                eprintln!("[zeroemu] pages of /data stay in memory: {e}");
-            }
-            EIO
-        })
+        wrote.map_err(|e| self.failed(now, e))
     }
 
-    /// A page that won't be read back again.
+    fn failed(&self, now: u64, e: io::Error) -> i64 {
+        self.last_failure.store(now, Ordering::Relaxed);
+        if !self.complained.swap(true, Ordering::Relaxed) {
+            eprintln!("[zeroemu] pages of /data stay in memory: {e}");
+        }
+        EIO
+    }
+
+    /// New places in the log for pages that stay in memory and dirty, so that nothing
+    /// reads them there before they are written (`Log::write_at`), which the caller
+    /// does: what to remember. The places in `kept` are given up.
+    pub fn reserve(&self, kept: &[u64]) -> Result<Vec<u64>, i64> {
+        let log = self.log.get().ok_or(EIO)?;
+        let places = log.reserve(kept.len()).into_iter().map(Store::in_log).collect();
+        for &old in kept {
+            self.forget(old);
+        }
+        Ok(places)
+    }
+
+    /// A page that won't be read back again. Its object's pages are locked, if it has
+    /// any left (see `Log::begin`).
     pub fn forget(&self, kept: u64) {
-        if kept >> KEPT_SHIFT == KEPT_IN_SCRATCH {
-            self.free.lock().unwrap().push(kept & !(KEPT_WHERE << KEPT_SHIFT));
+        match kept >> KEPT_SHIFT {
+            KEPT_IN_SCRATCH => self.free.lock().unwrap().push(kept & !(KEPT_WHERE << KEPT_SHIFT)),
+            KEPT_IN_LOG => {
+                if let Some(log) = self.log.get() {
+                    log.give_up(kept & !(KEPT_WHERE << KEPT_SHIFT));
+                }
+            }
+            _ => {}
         }
     }
 
     #[cfg(test)]
     pub fn scratch_free(&self) -> usize {
         self.free.lock().unwrap().len()
+    }
+}
+
+/// Where a page is kept, as a checkpoint names it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Place {
+    Image(u64),
+    Log(u64),
+}
+
+/// Pages at the start of a checkpoint log before any page of /data: its two headers
+/// (kernel::checkpoint).
+pub const LOG_HEADER_PAGES: u64 = 2;
+
+/// A device's checkpoint log (kernel::checkpoint): pages of /data that have changed
+/// since its data image was written, as the last checkpoints have them, and the
+/// checkpoints themselves. Nothing in it is written over. A page that a checkpoint
+/// names must stay as it is until a later checkpoint has been written whole, in case
+/// zeroemu stops before then, so a place given up is only used again once one has
+/// been that was begun after it was given up (`Log::begin`, `Log::checkpointed`).
+pub struct Log {
+    file: File,
+    st: Mutex<LogState>,
+    /// Checkpoints begun.
+    epoch: AtomicU64,
+    /// Pages written, for notes.
+    written: AtomicU64,
+}
+
+#[derive(Default)]
+struct LogState {
+    /// Runs of free pages: the first to how many.
+    free: BTreeMap<u64, u64>,
+    /// The page after the last in use.
+    end: u64,
+    /// Places given up, each with the epoch in which it was: (epoch, page).
+    given_up: Vec<(u64, u64)>,
+}
+
+impl LogState {
+    /// `n` pages, lowest first: as runs, (first, how many).
+    fn take(&mut self, mut n: u64) -> Vec<(u64, u64)> {
+        let mut runs = Vec::new();
+        while n > 0 {
+            let Some((&first, &len)) = self.free.iter().next() else {
+                runs.push((self.end, n));
+                self.end += n;
+                break;
+            };
+            let took = len.min(n);
+            self.free.remove(&first);
+            if len > took {
+                self.free.insert(first + took, len - took);
+            }
+            runs.push((first, took));
+            n -= took;
+        }
+        runs
+    }
+
+    /// `n` pages next to each other.
+    fn take_run(&mut self, n: u64) -> u64 {
+        if let Some((&first, &len)) = self.free.iter().find(|&(_, &len)| len >= n) {
+            self.free.remove(&first);
+            if len > n {
+                self.free.insert(first + n, len - n);
+            }
+            return first;
+        }
+        let first = self.end;
+        self.end += n;
+        first
+    }
+
+    fn release(&mut self, mut first: u64, mut len: u64) {
+        // Given up twice would be two owners for one place later: once is enough.
+        let free_already = first >= self.end || self.free.range(..=first).next_back().is_some_and(|(&f, &l)| first < f + l);
+        if free_already {
+            debug_assert!(false, "log page {first} released twice");
+            return;
+        }
+        if let Some((&before, &l)) = self.free.range(..first).next_back()
+            && before + l == first
+        {
+            self.free.remove(&before);
+            first = before;
+            len += l;
+        }
+        if let Some(l) = self.free.remove(&(first + len)) {
+            len += l;
+        }
+        if first + len >= self.end {
+            self.end = first;
+        } else {
+            self.free.insert(first, len);
+        }
+    }
+}
+
+impl Log {
+    /// The log in `file`, whose checkpoint names the pages in `used` (runs: first page,
+    /// how many): the rest past the headers are free.
+    pub fn new(file: File, used: &[(u64, u64)]) -> Log {
+        let mut used = used.to_vec();
+        used.sort_unstable();
+        let mut st = LogState { end: LOG_HEADER_PAGES, ..LogState::default() };
+        for (first, len) in used {
+            if first > st.end {
+                st.free.insert(st.end, first - st.end);
+            }
+            st.end = st.end.max(first + len);
+        }
+        Log { file, st: Mutex::new(st), epoch: AtomicU64::new(0), written: AtomicU64::new(0) }
+    }
+
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// Writes `n` pages to free places, `fill` copying page i into a buffer: their
+    /// offsets. A copy rather than the caller's pages themselves, which guest code may be
+    /// writing as they are read; and in pieces of at most LOG_WRITE_PAGES, so that a large
+    /// file doesn't take as much memory again for the copy.
+    pub fn write(&self, n: usize, fill: &dyn Fn(usize, &mut [u8])) -> io::Result<Vec<u64>> {
+        let offsets = self.reserve(n);
+        if let Err(e) = self.write_at(&offsets, fill) {
+            // Nothing names them.
+            let mut st = self.st.lock().unwrap();
+            for &at in &offsets {
+                st.release(at / PAGE, 1);
+            }
+            return Err(e);
+        }
+        Ok(offsets)
+    }
+
+    /// `n` free places, lowest first, for pages to be written there with `write_at`:
+    /// their offsets.
+    pub fn reserve(&self, n: usize) -> Vec<u64> {
+        let runs = self.st.lock().unwrap().take(n as u64);
+        runs.into_iter().flat_map(|(first, len)| (first..first + len).map(|p| p * PAGE)).collect()
+    }
+
+    /// Writes page i to `offsets[i]`, `fill` copying it into a buffer: one write a run
+    /// of places one after another, of at most LOG_WRITE_PAGES.
+    pub fn write_at(&self, offsets: &[u64], fill: &dyn Fn(usize, &mut [u8])) -> io::Result<()> {
+        const LOG_WRITE_PAGES: usize = 1024;
+        let mut buf = Vec::new();
+        let mut i = 0;
+        while i < offsets.len() {
+            let mut n = 1;
+            while i + n < offsets.len() && n < LOG_WRITE_PAGES && offsets[i + n] == offsets[i] + n as u64 * PAGE {
+                n += 1;
+            }
+            buf.resize(n * PAGE as usize, 0);
+            for (k, to) in buf.chunks_exact_mut(PAGE as usize).enumerate() {
+                fill(i + k, to);
+            }
+            write_all_at(&self.file, &buf, offsets[i])?;
+            i += n;
+        }
+        self.written.fetch_add(offsets.len() as u64, Ordering::Relaxed);
+        Ok(())
+    }
+
+    pub fn written(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
+    }
+
+    /// `n` pages next to each other, for a checkpoint: the offset of the first.
+    pub fn take_run(&self, n: u64) -> u64 {
+        self.st.lock().unwrap().take_run(n) * PAGE
+    }
+
+    /// Places nothing has named, free again at once.
+    pub fn release_now(&self, offset: u64, pages: u64) {
+        self.st.lock().unwrap().release(offset / PAGE, pages);
+    }
+
+    /// The place at `offset` holds what nothing will read from now on, unless the last
+    /// checkpoint names it, or the one being written. Called with its object's pages
+    /// locked, as a checkpoint looks at an object with them locked: whether this comes
+    /// before or after that look, the epoch read here says which checkpoints may name it.
+    pub fn give_up(&self, offset: u64) {
+        let epoch = self.epoch.load(Ordering::SeqCst);
+        self.st.lock().unwrap().given_up.push((epoch, offset / PAGE));
+    }
+
+    /// A checkpoint is about to look at /data: what to pass to `checkpointed` once it
+    /// has been written.
+    pub fn begin(&self) -> u64 {
+        self.epoch.fetch_add(1, Ordering::SeqCst) + 1
+    }
+
+    /// The checkpoint begun as `epoch` is written: places given up before it began are
+    /// named by nothing that may still be read, and are free.
+    pub fn checkpointed(&self, epoch: u64) {
+        let mut st = self.st.lock().unwrap();
+        let given_up = std::mem::take(&mut st.given_up);
+        let (free, wait): (Vec<_>, Vec<_>) = given_up.into_iter().partition(|&(e, _)| e < epoch);
+        st.given_up = wait;
+        for (_, page) in free {
+            st.release(page, 1);
+        }
     }
 }
 
@@ -654,6 +936,47 @@ mod tests {
         let fs: Arc<dyn FileSystem> = fake.clone();
         let file = cache.file(&fs, 7, size, "/fake");
         (phys, cache, fake, file)
+    }
+
+    fn log_file(name: &str) -> (std::path::PathBuf, File) {
+        let path = std::env::temp_dir().join(format!("zeroemu-log-{}-{name}", std::process::id()));
+        let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(true).open(&path).unwrap();
+        (path, file)
+    }
+
+    #[test]
+    fn a_log_fills_its_gaps_first_and_keeps_what_was_given_up_until_a_checkpoint() {
+        let (path, file) = log_file("gaps");
+        // Pages 2-4 and 8 are named by the checkpoint the log has.
+        let log = Log::new(file, &[(2, 3), (8, 1)]);
+        let page: &[u8] = &[7u8; PAGE as usize];
+        let fill = |_: usize, to: &mut [u8]| to.copy_from_slice(page);
+        let at = log.write(4, &fill).unwrap();
+        assert_eq!(at, [5, 6, 7, 9].map(|p| p * PAGE), "the gap, then the end");
+        log.give_up(5 * PAGE);
+        let epoch = log.begin();
+        log.give_up(6 * PAGE);
+        assert_eq!(log.write(1, &fill).unwrap(), [10 * PAGE], "nothing given up is free before a checkpoint");
+        log.checkpointed(epoch);
+        assert_eq!(log.write(1, &fill).unwrap(), [5 * PAGE], "given up before it began");
+        assert_eq!(log.write(1, &fill).unwrap(), [11 * PAGE], "not given up after");
+        log.checkpointed(log.begin());
+        assert_eq!(log.write(2, &fill).unwrap(), [6 * PAGE, 12 * PAGE]);
+        // More than one piece's worth, in one run.
+        let many = log.write(2500, &|i, to| to.fill(i as u8)).unwrap();
+        assert_eq!(many[0], 13 * PAGE);
+        let mut one = [0u8; PAGE as usize];
+        read_exact_at(log.file(), &mut one, many[2000]).unwrap();
+        assert_eq!(one[0], 2000u32 as u8);
+        log.release_now(13 * PAGE, 2500);
+        // A run for a checkpoint's structure goes where it fits whole.
+        log.release_now(3 * PAGE, 2);
+        assert_eq!(log.take_run(3), 13 * PAGE);
+        assert_eq!(log.take_run(2), 3 * PAGE);
+        let mut back = [0u8; PAGE as usize];
+        read_exact_at(log.file(), &mut back, 9 * PAGE).unwrap();
+        assert_eq!(back[..], *page);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

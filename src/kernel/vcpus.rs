@@ -126,6 +126,11 @@ pub struct Pool {
     cores: Option<Cores>,
     /// No guest code runs from now on.
     frozen: AtomicBool,
+    /// No guest code runs for now (`Pool::pause`).
+    paused: AtomicBool,
+    /// What those waiting while paused wait on.
+    door: Mutex<()>,
+    reopened: Condvar,
     st: Mutex<PoolState>,
     /// Threads waiting for a vCPU (read without the lock on every exit).
     waiting: AtomicUsize,
@@ -134,6 +139,38 @@ pub struct Pool {
     epoch: Instant,
     /// When free places were last topped up, after `epoch` in ns.
     topped_up: AtomicU64,
+}
+
+/// Waits until `inside` says no thread is in guest code, kicking them out, for at most
+/// `within`.
+fn drained(kick: impl Fn(), inside: impl Fn() -> bool, within: Duration) -> bool {
+    let started = Instant::now();
+    let mut kicked = None::<Instant>;
+    while inside() {
+        if started.elapsed() > within {
+            return false;
+        }
+        // Again now and then: a kick that came just before a thread went in may be lost.
+        if kicked.is_none_or(|k| k.elapsed() >= Duration::from_millis(10)) {
+            kick();
+            kicked = Some(Instant::now());
+        }
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    true
+}
+
+/// Guest code stopped, until this is dropped (`Pool::pause`).
+pub struct Paused<'a>(&'a Pool);
+
+impl Drop for Paused<'_> {
+    fn drop(&mut self) {
+        {
+            let _door = self.0.door.lock().unwrap();
+            self.0.paused.store(false, Ordering::SeqCst);
+        }
+        self.0.reopened.notify_all();
+    }
 }
 
 /// A thread holding a place.
@@ -187,6 +224,9 @@ impl Pool {
             background,
             cores,
             frozen: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
+            door: Mutex::new(()),
+            reopened: Condvar::new(),
             st: Mutex::default(),
             waiting: AtomicUsize::new(0),
             used: AtomicUsize::new(0),
@@ -219,6 +259,33 @@ impl Pool {
     pub fn freeze(&self) {
         self.frozen.store(true, Ordering::Release);
     }
+
+    pub fn frozen(&self) -> bool {
+        self.frozen.load(Ordering::Acquire)
+    }
+
+    /// Stops guest code for a moment, for a checkpoint of /data to see it as it was at
+    /// one: from now on threads wait at the door, and `kick` gets those already inside
+    /// out. `inside` says whether any thread is still in (`Thread::entering`). None if
+    /// they aren't all out within `within`. Threads in the kernel go on, and wait at the
+    /// door on their way back. Guest code runs again when the result is dropped.
+    pub fn pause(&self, kick: impl Fn(), inside: impl Fn() -> bool, within: Duration) -> Option<Paused<'_>> {
+        // SeqCst, here and in `Slot::enter`: either a thread entering sees the door shut,
+        // or this sees it inside.
+        self.paused.store(true, Ordering::SeqCst);
+        let paused = Paused(self);
+        drained(kick, inside, within).then_some(paused)
+    }
+
+    /// For good, at exit: shuts the door as `pause` does, and freezes, so that a thread
+    /// on its way in never gets in. Whether those inside came out within `within`; the
+    /// door stays shut either way.
+    pub fn shut(&self, kick: impl Fn(), inside: impl Fn() -> bool, within: Duration) -> bool {
+        self.paused.store(true, Ordering::SeqCst);
+        self.freeze();
+        drained(kick, inside, within)
+    }
+
 
     /// (in use, held by threads asleep in the kernel, the most there can be), for
     /// wakeup_stats.
@@ -987,6 +1054,24 @@ thread_local! {
 }
 
 impl Slot {
+    /// On the way into guest code: waits while it is paused (`Pool::pause`). A flag of
+    /// its own rather than a count every thread changes, which would bounce between
+    /// cores at every way in and out.
+    fn enter(&self) {
+        let (pool, entering) = (&self.pool, &self.thread.entering);
+        loop {
+            entering.store(true, Ordering::SeqCst);
+            if !pool.paused.load(Ordering::SeqCst) {
+                return;
+            }
+            entering.store(false, Ordering::SeqCst);
+            let mut door = pool.door.lock().unwrap();
+            while pool.paused.load(Ordering::SeqCst) {
+                door = pool.reopened.wait(door).unwrap();
+            }
+        }
+    }
+
     /// Gets what it needs to run guest code, in the order every thread takes them: a
     /// background place if it is background work, a core if they are gated, then its
     /// vCPU. True if it waited for any or made a vCPU, as things may have changed
@@ -1355,9 +1440,11 @@ impl Vcpu for LazyVcpu {
             // In line again for a core, through ensure.
             self.0.thread.in_guest.store(false, Ordering::Relaxed);
         }
+        self.0.enter();
         let exit = {
             let mut i = self.0.inner.borrow_mut();
             let exit = i.vcpu.as_mut().unwrap().run();
+            self.0.thread.entering.store(false, Ordering::Release);
             if gated {
                 self.0.thread.in_guest.store(false, Ordering::Relaxed);
             }

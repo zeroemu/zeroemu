@@ -166,6 +166,47 @@ saving over it. A second signal while saving exits at once, with status 128 plus
 signal. `--ram <MB>` says how much memory the guest believes it has (4096 by
 default, as AVDs do).
 
+Between saves, checkpoints go to a log beside the file, `<file>.log`, about every 30
+seconds (`ZEROEMU_CHECKPOINT=<seconds>` between one and the next; 0 for none while
+zeroemu runs; src/kernel/checkpoint.rs). While Android runs, the pages of `/data` that
+have changed and that nothing maps are written to the log. Then guest code stops for a
+moment (`vcpus::Pool::pause`: threads wait at the door into the guest, and those inside
+are kicked out), so that `/data` is as it was at one moment: what was done before the moment is there,
+and what came after isn't. A system call under way in the kernel goes on: each file is
+as it was at one moment of the pause (its size, modification time and pages are taken
+together, under the lock its writes and truncations hold), but a call under way that
+changes more than one file may show in some and not others, and one copying into a
+shared mapping of a file (a `read` into it) may show in part. The pages changed since
+are written then, or, if a mapping may still write them, copied and given a place in
+the log, which is quicker; and the trees' structure is taken, with where each page is
+kept: in the file, unchanged since it was saved, or in the log. Android runs again while
+the copies and that structure are written to the log and synced, and then a header
+naming it, in the other
+of the log's two header pages than the last checkpoint's: a header half written leaves
+the one before. Pages of `/data` that leave memory go to the log too, rather than to a
+scratch file, and nothing in the log is written over: a place given up is used again
+only once a checkpoint begun after that is written (`pagecache::Log`). A page a shared
+mapping may write is written at every checkpoint, since nothing says when it changes;
+only mappings of a file opened for writing count.
+
+At boot, a log whose newest checkpoint was taken against the file there now (its device
+and inode numbers, length and modification time) is what `/data` starts from, and
+zeroemu says so. Only the newest: once it was written, the places an older one named
+were free to be used again. A checkpoint that failed to be written keeps its places
+until the next is written over its header, since that header may have reached the disk
+anyway. Exiting cleanly stops guest code the same way, for good, takes a last
+checkpoint, then saves the file and, once the new file's name is synced to the disk,
+deletes the log (on Windows, where that can't be known, the log stays); a log left by an exit that didn't get that far was taken against the
+file before, and is passed over. If guest code doesn't stop within 5 seconds, nothing
+is saved, and the next boot starts from the last checkpoint. At boot the log is synced
+before any of its places is used again, as the newest checkpoint may have reached only
+the host's memory. A log whose newest checkpoint can't
+be read whole is moved aside as `<file>.log.bad` (or `.bad.1` on, never over another
+file), or left alone if it can't be, and `/data` is the file's. zeroemu writes over or
+deletes `<file>.log` only if it is a log of its own, as a header page in the open file
+says, and makes a new one only where there is no file. Another file there, a link, or
+one whose owner can't be read is left alone, and there are no checkpoints.
+
 ## adb
 
 Host `adb` finds a booted device as it finds an emulator, as `emulator-5554` or the

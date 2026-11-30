@@ -83,7 +83,8 @@ struct Slot {
 /// In a page's `frame`: looked at since the clock last came by.
 const REFERENCED: u64 = 1;
 /// In a page's `frame`: different from what is kept, so it must be written out to
-/// leave memory. A page that has been mapped shared counts: nothing would say.
+/// leave memory. A page a shared mapping that may write it has had counts: nothing
+/// would say when it changed.
 const DIRTY: u64 = 2;
 const FLAGS: u64 = REFERENCED | DIRTY;
 
@@ -211,8 +212,9 @@ impl SharedObject {
         Ok(frame)
     }
 
-    /// The frame for a shared mapping of page `idx`, with a hold on it for that mapping.
-    pub fn map_frame(&self, idx: usize) -> Result<u64, i64> {
+    /// The frame for a shared mapping of page `idx`, with a hold on it for that mapping:
+    /// `dirty` if the mapping may write it, as nothing would say when it does.
+    pub fn map_frame(&self, idx: usize, dirty: bool) -> Result<u64, i64> {
         if idx >= MAX_PAGES {
             return Err(EFAULT);
         }
@@ -222,7 +224,9 @@ impl SharedObject {
                 pages.resize(idx + 1, Slot::default());
             }
             let frame = self.in_memory(&mut pages, idx, true)?;
-            pages[idx].frame |= DIRTY;
+            if dirty {
+                pages[idx].frame |= DIRTY;
+            }
             self.phys.share(frame);
             frame
         };
@@ -249,7 +253,7 @@ impl SharedObject {
     /// thread may be reading or writing one (`pages_nowait`), and it leaves making room
     /// to whoever reads one (see `PageRead`). Mapping a page in memory, or a new one,
     /// adds nothing that making room could take: a mapped page can't go.
-    fn map_frame_nowait(&self, idx: usize) -> Option<Result<u64, i64>> {
+    fn map_frame_nowait(&self, idx: usize, dirty: bool) -> Option<Result<u64, i64>> {
         if idx >= MAX_PAGES {
             return Some(Err(EFAULT));
         }
@@ -262,7 +266,9 @@ impl SharedObject {
         }
         let frame = self.in_memory(&mut pages, idx, true);
         if let Ok(frame) = frame {
-            pages[idx].frame |= DIRTY;
+            if dirty {
+                pages[idx].frame |= DIRTY;
+            }
             self.phys.share(frame);
         }
         Some(frame)
@@ -354,6 +360,108 @@ impl SharedObject {
         pages.iter().enumerate().map(|(i, s)| (i as u64 * PAGE, s)).take_while(|(off, _)| *off < end).filter(|(_, s)| s.frame != 0 || s.kept != 0).map(|(off, _)| off).collect()
     }
 
+    /// Writes the pages in memory that differ from where they are kept, or are kept
+    /// nowhere, to the store (the checkpoint log, for a device that keeps /data), up to
+    /// `end`. A page nothing maps is clean afterwards. One a shared mapping may write
+    /// stays dirty, as nothing would say when it changed, and is written only if
+    /// `mapped_too`: before a checkpoint, while the guest runs, there is no use in it.
+    pub fn write_back(&self, end: u64, mapped_too: bool) -> Result<(), i64> {
+        let Some(pager) = &self.pager else { return Ok(()) };
+        // In batches: the pages stay locked while they are written, as `try_evict`'s do.
+        const BATCH: usize = 256;
+        let mut from = 0;
+        loop {
+            let mut pages = self.pages.lock().unwrap();
+            let last = pages.len().min(end.div_ceil(PAGE) as usize);
+            let mut todo = Vec::new();
+            let mut idx = from;
+            while idx < last && todo.len() < BATCH {
+                let slot = pages[idx];
+                let frame = slot.frame & !FLAGS;
+                if slot.frame != 0 && (slot.frame & DIRTY != 0 || slot.kept == 0) && (mapped_too || self.phys.is_sole_owner(frame)) {
+                    todo.push(idx);
+                }
+                idx += 1;
+            }
+            self.write_out(pager, &mut pages, &todo)?;
+            if idx >= last {
+                return Ok(());
+            }
+            from = idx;
+        }
+    }
+
+    /// Writes out the pages `todo` names, which are in memory, each to a new place.
+    fn write_out(&self, pager: &PageCache, pages: &mut [Slot], todo: &[usize]) -> Result<(), i64> {
+        if todo.is_empty() {
+            return Ok(());
+        }
+        let kept: Vec<u64> = todo.iter().map(|&i| pages[i].kept).collect();
+        let frames: Vec<u64> = todo.iter().map(|&i| pages[i].frame & !FLAGS).collect();
+        // Nothing maps such a page, and with the pages locked nothing can start to, nor
+        // write it any other way. One mapped as it is copied may change during the copy,
+        // through the mapping or a system call writing through it, even if the mapping
+        // goes before the copy ends: it stays dirty.
+        let unmapped: Vec<bool> = frames.iter().map(|&f| self.phys.is_sole_owner(f)).collect();
+        // Copied with a raw copy, as a vCPU may be writing the page meanwhile.
+        let fill = |i: usize, to: &mut [u8]| unsafe { std::ptr::copy_nonoverlapping(self.phys.host(frames[i]), to.as_mut_ptr(), PAGE as usize) };
+        let wrote = pager.store().write_pages(&kept, &fill)?;
+        for ((&i, kept), unmapped) in todo.iter().zip(wrote).zip(unmapped) {
+            let slot = &mut pages[i];
+            slot.kept = kept;
+            if unmapped {
+                slot.frame &= !DIRTY;
+            }
+        }
+        Ok(())
+    }
+
+    /// For a checkpoint, with guest code stopped: says where each page up to `end` is
+    /// kept, as runs of pages kept one after another: (first page, how many, where the
+    /// first is kept). Locked throughout, so that the object is as it was at one moment.
+    /// The pages that differ from where they are kept, or are kept nowhere, get a new
+    /// place in the log, and a copy of each goes into `later`, for the caller to write
+    /// there once guest code runs again (`Log::write_at`): copying is quicker than
+    /// writing, and guest code waits for this. They stay dirty, or become so: until the
+    /// copies are written nothing reads those places, as a dirty page is read from
+    /// memory, and leaves it only by being written elsewhere. (So they are written again
+    /// at the next checkpoint: the few that changed since `write_back` looked.)
+    pub fn checkpoint(&self, end: u64, later: &mut Later) -> Result<Vec<(u64, u64, u64)>, i64> {
+        let pager = self.pager.as_ref().ok_or(EIO)?;
+        let mut pages = self.pages.lock().unwrap();
+        let last = pages.len().min(end.div_ceil(PAGE) as usize);
+        let todo: Vec<usize> = (0..last).filter(|&i| pages[i].frame != 0 && (pages[i].frame & DIRTY != 0 || pages[i].kept == 0)).collect();
+        if !todo.is_empty() {
+            let kept: Vec<u64> = todo.iter().map(|&i| pages[i].kept).collect();
+            let places = pager.store().reserve(&kept)?;
+            for (&i, place) in todo.iter().zip(places) {
+                let from = self.phys.host(pages[i].frame & !FLAGS);
+                let at = later.bytes.len();
+                later.bytes.resize(at + PAGE as usize, 0);
+                unsafe { std::ptr::copy_nonoverlapping(from, later.bytes[at..].as_mut_ptr(), PAGE as usize) };
+                later.places.push(place);
+                pages[i].kept = place;
+                // Its place has nothing in it yet: dirty, so that it leaves memory only by
+                // being written elsewhere. A page mapped read-only over a hole wasn't.
+                pages[i].frame |= DIRTY;
+            }
+        }
+        let mut runs: Vec<(u64, u64, u64)> = Vec::new();
+        for (i, slot) in pages[..last].iter().enumerate() {
+            if slot.kept == 0 {
+                continue; // a hole
+            }
+            if crate::pagecache::Store::place(slot.kept).is_none() {
+                return Err(EIO); // only in a scratch file, which goes with zeroemu
+            }
+            match runs.last_mut() {
+                Some((first, n, at)) if *first + *n == i as u64 && *at + *n * PAGE == slot.kept => *n += 1,
+                _ => runs.push((i as u64, 1, slot.kept)),
+            }
+        }
+        Ok(runs)
+    }
+
     /// Zeroes everything from `off` on (truncation). Pages wholly past it go,
     /// unless something still maps them: those just read as zeros. Fails if the page it
     /// cuts in two can't be read back, which leaves that page as it was.
@@ -439,6 +547,14 @@ impl SharedObject {
         }
         true
     }
+}
+
+/// Pages a checkpoint copied, to be written to the places in the log it gave them
+/// (`SharedObject::checkpoint`): page i is at `places[i]`, a `kept` value.
+#[derive(Default)]
+pub struct Later {
+    pub places: Vec<u64>,
+    pub bytes: Vec<u8>,
 }
 
 /// A private mapping of the object: its pages until they are written. What is
@@ -660,34 +776,35 @@ pub struct PageRead {
 
 enum PageFrom {
     File(Arc<dyn PageSource>),
-    Shared(Arc<SharedObject>),
+    Shared(Arc<SharedObject>, bool),
 }
 
-/// Where a mapping's page comes from, as its VMA says.
+/// Where a mapping's page comes from, as its VMA says: for a shared mapping, whether it
+/// may write the page (`SharedObject::map_frame`).
 enum Wanted<'a> {
     File(&'a Arc<dyn PageSource>),
-    Shared(&'a Arc<SharedObject>),
+    Shared(&'a Arc<SharedObject>, bool),
 }
 
 impl Wanted<'_> {
     fn page(&self, idx: u64) -> Result<Option<u64>, i64> {
         match self {
             Wanted::File(src) => src.page(idx),
-            Wanted::Shared(obj) => obj.map_frame(idx as usize).map(Some),
+            Wanted::Shared(obj, dirty) => obj.map_frame(idx as usize, *dirty).map(Some),
         }
     }
 
     fn page_nowait(&self, idx: u64) -> Option<Result<Option<u64>, i64>> {
         match self {
             Wanted::File(src) => src.page_nowait(idx),
-            Wanted::Shared(obj) => obj.map_frame_nowait(idx as usize).map(|got| got.map(Some)),
+            Wanted::Shared(obj, dirty) => obj.map_frame_nowait(idx as usize, *dirty).map(|got| got.map(Some)),
         }
     }
 
     fn to_owned(&self) -> PageFrom {
         match self {
             Wanted::File(src) => PageFrom::File((*src).clone()),
-            Wanted::Shared(obj) => PageFrom::Shared((*obj).clone()),
+            Wanted::Shared(obj, dirty) => PageFrom::Shared((*obj).clone(), *dirty),
         }
     }
 }
@@ -697,7 +814,7 @@ impl PageRead {
     pub fn run(&mut self) {
         let from = match &self.from {
             PageFrom::File(src) => Wanted::File(src),
-            PageFrom::Shared(obj) => Wanted::Shared(obj),
+            PageFrom::Shared(obj, dirty) => Wanted::Shared(obj, *dirty),
         };
         self.got = Some(from.page(self.idx));
     }
@@ -706,7 +823,7 @@ impl PageRead {
         self.idx == idx
             && match (&self.from, from) {
                 (PageFrom::File(a), Wanted::File(b)) => std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(*b)),
-                (PageFrom::Shared(a), Wanted::Shared(b)) => Arc::ptr_eq(a, b),
+                (PageFrom::Shared(a, x), Wanted::Shared(b, y)) => Arc::ptr_eq(a, b) && x == y,
                 _ => false,
             }
     }
@@ -816,7 +933,8 @@ impl Filler<'_> {
     fn populate(&mut self, vma_start: u64, vma: &Vma, page: u64, write: bool, wait: bool) -> Result<u64, i64> {
         if let Backing::Shared { obj, offset } = &vma.backing {
             let idx = (offset + (page - vma_start)) / PAGE;
-            return self.source_page(Wanted::Shared(obj), idx, wait).map(|f| f.expect("a shared object has every page"));
+            let dirty = vma.max_prot & PROT_WRITE != 0;
+            return self.source_page(Wanted::Shared(obj, dirty), idx, wait).map(|f| f.expect("a shared object has every page"));
         }
         if let Backing::Dev { mem, offset } = &vma.backing {
             let off = offset + (page - vma_start);

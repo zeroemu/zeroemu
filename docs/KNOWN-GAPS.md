@@ -80,8 +80,12 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
 
 ## /data
 
-- `/data` is only saved at a clean exit. A kill or a crash loses what happened since the
-  last boot's save.
+- `/data` is written whole only at a clean exit. In between, a checkpoint of it is
+  taken about every 30 seconds (`ZEROEMU_CHECKPOINT`), so a kill or a crash loses what
+  happened since the last one, where a phone loses only what apps hadn't synced. A
+  checkpoint stops Android for about 10 milliseconds, more when much has changed since
+  the last. `fsync` and `sync` make nothing reach the host's disk sooner: the next
+  checkpoint does.
 - `/data` is kept per image path. An image the SDK Manager updates in place keeps the old
   `/data`, and an SDK moved elsewhere starts with an empty one.
 

@@ -12,6 +12,7 @@ mod binder;
 mod block;
 mod bpf;
 mod cgroup;
+pub mod checkpoint;
 pub(crate) mod clock;
 mod control;
 mod creds;
@@ -250,12 +251,21 @@ pub struct DataImage {
 
 /// What a device keeps between boots: its /data and /metadata, in one host file.
 /// These live in memory. The file is read at boot and written at exit, and written
-/// whole, then renamed over the old one, so a failure leaves the last good one.
+/// whole, then renamed over the old one, so a failure leaves the last good one. In
+/// between, checkpoints of them go to a log beside it (see checkpoint.rs).
 struct Persist {
     path: std::path::PathBuf,
     trees: Vec<(&'static str, Arc<crate::tmpfs::Tmpfs>)>,
     /// Held for as long as this process may write the file.
     lock: Option<std::fs::File>,
+    cache: Arc<crate::pagecache::PageCache>,
+    /// Where checkpoints go, once there is a log (`load`, `start_checkpoints`).
+    checkpoints: Option<checkpoint::Checkpoints>,
+    /// No more checkpoints: the exit's save has begun.
+    stopping: AtomicBool,
+    /// The log beside the file is to be left as it is: it couldn't be read, or isn't
+    /// zeroemu's, so no checkpoints go there this time.
+    keep_log: bool,
 }
 
 impl Persist {
@@ -291,10 +301,18 @@ impl Persist {
         if let (Ok(entries), Some(name)) = (std::fs::read_dir(dir), self.path.file_name().and_then(|n| n.to_str())) {
             let prefix = format!("{name}.");
             for entry in entries.flatten() {
-                // Only what `save` names <file>.<pid>.new: others may be anybody's.
+                // Only what `save` names <file>.<pid>.new, and a new log <file>.log.<pid>.new
+                // (checkpoint::Checkpoints::start): others may be anybody's.
                 let file = entry.file_name();
-                let pid = file.to_str().and_then(|f| f.strip_prefix(&prefix)).and_then(|f| f.strip_suffix(".new"));
-                if pid.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) {
+                let rest = file.to_str().and_then(|f| f.strip_prefix(&prefix));
+                let (log, rest) = match rest.and_then(|f| f.strip_prefix("log.")) {
+                    Some(r) => (true, Some(r)),
+                    None => (false, rest),
+                };
+                let pid = rest.and_then(|f| f.strip_suffix(".new"));
+                // A staged log only if it says it is one: the name alone could be another
+                // image's, given with --data.
+                if pid.is_some_and(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit())) && (!log || checkpoint::owner(&entry.path()).is_ok_and(|o| o == checkpoint::Owner::Zeroemu)) {
                     let _ = std::fs::remove_file(entry.path());
                 }
             }
@@ -302,11 +320,71 @@ impl Persist {
         Ok(true)
     }
 
-    /// Nothing changes unless all of it works.
-    fn load(&self, cache: &crate::pagecache::PageCache) -> std::io::Result<u64> {
+    /// Nothing changes unless all of it works. From the newest checkpoint in the log, if
+    /// there is one of this file: zeroemu didn't get to save /data at its exit.
+    fn load(&mut self) -> std::io::Result<u64> {
         use std::io::{Read, Seek};
-        let file = std::fs::File::open(&self.path)?;
-        let size = file.metadata()?.len();
+        let file = match std::fs::File::open(&self.path) {
+            Ok(f) => Some(f),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let size = file.as_ref().map(|f| f.metadata().map(|m| m.len())).transpose()?.unwrap_or(0);
+        let log = checkpoint::log_path(&self.path);
+        // Trouble with the log is never trouble with the file, which is what /data is then,
+        // and the log is never written over: it may only need a look, or the disk may.
+        let found = match checkpoint::open_log(&log, true) {
+            Ok((checkpoint::Owner::Nobody, _)) => None,
+            Ok((checkpoint::Owner::Zeroemu, Some(opened))) => match checkpoint::identity(file.as_ref()).and_then(|base| Ok(checkpoint::read(opened, base, size, &self.trees)?.map(|f| (base, f)))) {
+                Ok(found) => found,
+                Err(e) => {
+                    let what = match checkpoint::set_aside(&log) {
+                        Ok(aside) => format!("it is kept as {}", aside.display()),
+                        Err(_) => {
+                            self.keep_log = true;
+                            "it is left as it is, and there are no checkpoints this time".to_string()
+                        }
+                    };
+                    eprintln!("zeroemu: {}: {e}; /data is as it was saved instead, and {what}", log.display());
+                    None
+                }
+            },
+            Ok(_) => {
+                eprintln!("zeroemu: {}: isn't a log of zeroemu's, so it is left alone, and there are no checkpoints of /data this time", log.display());
+                self.keep_log = true;
+                None
+            }
+            Err(e) => {
+                eprintln!("zeroemu: {}: {e}; it is left as it is, /data is as it was saved, and there are no checkpoints this time", log.display());
+                self.keep_log = true;
+                None
+            }
+        };
+        if let Some((base, found)) = found {
+            let taken = found.taken();
+            let store = self.cache.store();
+            match checkpoint::Checkpoints::resume(log.clone(), base, found, store) {
+                Ok((checkpoints, trees)) => {
+                    if let Some(file) = file {
+                        store.set_image(file);
+                    }
+                    for ((_, tree), mut saved) in self.trees.iter().zip(trees) {
+                        tree.prepare_kept(&mut saved, store)?;
+                        tree.install(saved);
+                    }
+                    self.checkpoints = Some(checkpoints);
+                    let ago = wall_secs().saturating_sub(taken);
+                    let ago = if ago < 120 { format!("{ago} s") } else if ago < 7200 { format!("{} min", ago / 60) } else { format!("{} h", ago / 3600) };
+                    eprintln!("zeroemu: {}: zeroemu didn't stop cleanly last time; /data is as its last checkpoint had it, {ago} ago", self.path.display());
+                    return Ok(size);
+                }
+                Err(e) => {
+                    eprintln!("zeroemu: {}: {e}; it is left as it is, /data is as it was saved, and there are no checkpoints this time", log.display());
+                    self.keep_log = true;
+                }
+            }
+        }
+        let Some(file) = file else { return Err(std::io::ErrorKind::NotFound.into()) };
         let mut r = std::io::BufReader::with_capacity(1 << 20, &file);
         let mut magic = vec![0; Self::MAGIC.len()];
         r.read_exact(&mut magic)?;
@@ -340,14 +418,31 @@ impl Persist {
         for ((_, tree), saved) in self.trees.iter().zip(read.iter_mut()) {
             tree.prepare(saved, data_start, &mut whole)?;
         }
-        cache.store().set_image(file);
+        self.cache.store().set_image(file);
         for ((_, tree), saved) in self.trees.iter().zip(read) {
             tree.install(saved);
         }
         Ok(size)
     }
 
-    fn save(&self) -> std::io::Result<u64> {
+    /// A new log for checkpoints, unless `load` goes on with the last one, taken against
+    /// the file as it is now.
+    fn start_checkpoints(&mut self) {
+        if self.checkpoints.is_some() || self.keep_log || checkpoint::interval().is_none() {
+            return;
+        }
+        let base = std::fs::File::open(&self.path).ok();
+        let log = checkpoint::log_path(&self.path);
+        match checkpoint::identity(base.as_ref()).and_then(|base| checkpoint::Checkpoints::start(log.clone(), base, self.cache.store())) {
+            Ok(c) => self.checkpoints = Some(c),
+            Err(e) => eprintln!("zeroemu: {}: {e}; /data is only saved at exit", log.display()),
+        }
+    }
+
+    /// The contents' size, and whether the new name is known to have reached the disk:
+    /// until it has, a power cut may bring back the old file, and the log of it is still
+    /// wanted.
+    fn save(&self) -> std::io::Result<(u64, bool)> {
         use std::io::{Seek, Write};
         let new = self.beside(&format!(".{}.new", std::process::id()));
         let saved = (|| {
@@ -363,7 +458,7 @@ impl Persist {
             let contents = crate::tmpfs::Tmpfs::write_saved_pages(&mut w, &pages)?;
             w.into_inner().map_err(|e| e.into_error())?.sync_all()?;
             std::fs::rename(&new, &self.path)?;
-            Ok(contents)
+            Ok((contents, checkpoint::sync_dir(&self.path).is_ok()))
         })();
         if saved.is_err() {
             let _ = std::fs::remove_file(&new);
@@ -624,6 +719,9 @@ pub struct Thread {
     /// first in line for a core stops only holders that are, as a kick hurries no other
     /// to the door.
     in_guest: AtomicBool,
+    /// In guest code, or on its way in, whether cores are gated or not: a pause for a
+    /// checkpoint waits until no thread is (vcpus::Pool::pause).
+    entering: AtomicBool,
     /// Its place on the futex queues, where a kick finds it asleep in a futex wait.
     futex: Arc<futex::Waiter>,
     /// A descriptor table of its own: cloned without CLONE_FILES. Bionic's
@@ -860,6 +958,11 @@ pub fn cpu_list() -> String {
     }
 }
 
+/// Seconds since 1970.
+fn wall_secs() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 /// This zeroemu keeps its /data: it holds the file's lock, and saves it at exit.
 static DATA_KEPT: AtomicBool = AtomicBool::new(false);
 
@@ -1010,6 +1113,7 @@ impl Thread {
             host: std::sync::OnceLock::new(),
             give_back: AtomicBool::new(false),
             in_guest: AtomicBool::new(false),
+            entering: AtomicBool::new(false),
             futex: futex::Waiter::new(),
         })
     }
@@ -1235,9 +1339,14 @@ impl Kernel {
         }
         if let Some(extras) = &extras {
             let metadata = crate::tmpfs::Tmpfs::new(phys.clone(), 0o755);
+            let cache = v.page_cache().expect("set above").clone();
+            if extras.data.is_some() {
+                // So that its pages are kept as /data's are, in the image or the log.
+                metadata.set_pager(cache.clone());
+            }
             first_stage_mounts(&v, &metadata, &dev, &names);
             if let Some(image) = &extras.data {
-                let mut p = Persist { path: image.path.clone(), trees: vec![("data", data.clone()), ("metadata", metadata)], lock: None };
+                let mut p = Persist { path: image.path.clone(), trees: vec![("data", data.clone()), ("metadata", metadata)], lock: None, cache, checkpoints: None, stopping: AtomicBool::new(false), keep_log: false };
                 // Nothing is made for a device that is gone: no folder, no lock file.
                 let claim = image.device.as_ref().map(crate::devices::Device::claim).transpose()?;
                 let locked = p.lock();
@@ -1259,7 +1368,7 @@ impl Kernel {
                 };
                 if keep && !image.wipe {
                     let started = Instant::now();
-                    match p.load(v.page_cache().expect("set above")) {
+                    match p.load() {
                         Ok(size) => {
                             if verbose() {
                                 eprintln!("zeroemu: {}: read {} MB in {:.1} s", p.path.display(), size >> 20, started.elapsed().as_secs_f64());
@@ -1275,10 +1384,29 @@ impl Kernel {
                             if moved.is_err() {
                                 keep = false;
                             }
+                            // Its log goes with it, as the log of the file's new name: it may
+                            // hold what came after the file, and the two go back together.
+                            let log = checkpoint::log_path(&p.path);
+                            // Only a log of zeroemu's: the name alone could be another file's.
+                            if moved.is_ok() && p.checkpoints.is_none() && checkpoint::owner(&log).is_ok_and(|o| o == checkpoint::Owner::Zeroemu) {
+                                let log_aside = checkpoint::log_path(&aside);
+                                match checkpoint::move_no_replace(&log, &log_aside) {
+                                    Ok(()) => {
+                                        eprintln!("zeroemu: {}: kept as {}", log.display(), log_aside.display());
+                                        // The name is free for a new one.
+                                        p.keep_log = false;
+                                    }
+                                    Err(e) => {
+                                        eprintln!("zeroemu: {}: {e}; it is left as it is, and there are no checkpoints this time", log.display());
+                                        p.keep_log = true;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 if keep {
+                    p.start_checkpoints();
                     persist = Some(p);
                     DATA_KEPT.store(true, Ordering::Release);
                 }
@@ -1586,6 +1714,17 @@ impl Kernel {
             });
         }
         pressure::start(self);
+        if let Some(every) = checkpoint::interval()
+            && self.persist.as_ref().is_some_and(|p| p.checkpoints.is_some())
+        {
+            let k = Arc::downgrade(self);
+            let _ = std::thread::Builder::new().name("checkpoints".into()).spawn(move || loop {
+                std::thread::sleep(every);
+                if !k.upgrade().is_some_and(|k| k.checkpoint()) {
+                    return;
+                }
+            });
+        }
         // Whether there turns out to be anything to save or not.
         let k = self.clone();
         crate::gpu::on_window_closed(Box::new(move || k.request_exit(0)));
@@ -1664,20 +1803,121 @@ impl Kernel {
     /// file holds one moment rather than a smear of them.
     pub fn save_data(&self) {
         let Some(p) = &self.persist else { return };
-        self.vcpus.freeze();
+        p.stopping.store(true, Ordering::SeqCst);
+        // After any checkpoint under way.
+        let mut checkpoint = p.checkpoints.as_ref().map(|c| (c, c.lock()));
+        // Shut the door for good and wait for those inside, as a checkpoint does, so that
+        // no thread on its way in runs guest code after all.
+        let stopped = self.vcpus.shut(|| self.kick_all_vcpus(), || self.any_entering(), Duration::from_secs(5));
+        // Long enough for syscalls under way to finish what they are writing. Those
+        // that sleep instead aren't writing.
+        std::thread::sleep(Duration::from_millis(100));
+        if !stopped && let Some((c, _)) = &checkpoint {
+            // What is saved now could be changing as it is: the last checkpoint is better.
+            eprintln!("zeroemu: {}: not saved: guest code didn't stop; the next boot starts from {}", p.path.display(), c.path().display());
+            return;
+        }
+        // A last checkpoint first, which is quick: what the next boot starts from if
+        // this save doesn't get to finish.
+        let mut checkpointed = false;
+        if let Some((c, st)) = &mut checkpoint {
+            match self.take_checkpoint(p, c, st, false) {
+                Ok(_) => checkpointed = true,
+                Err(e) => c.complain(st, &e),
+            }
+        }
+        let started = Instant::now();
+        match p.save() {
+            Ok((contents, durable)) => {
+                eprintln!("zeroemu: {}: saved {} MB in {:.1} s", p.path.display(), contents >> 20, started.elapsed().as_secs_f64());
+                // Kept if the new file's name may not have reached the disk: a boot that
+                // finds the old file finds the log of it too. One that finds the new one
+                // passes the log over.
+                if let Some((c, _)) = &checkpoint
+                    && durable
+                    && let Err(e) = c.remove()
+                {
+                    eprintln!("zeroemu: {}: {e}", c.path().display());
+                }
+            }
+            Err(e) if checkpointed => eprintln!("zeroemu: {}: not saved: {e}; /data is kept in {}, which the next boot starts from", p.path.display(), checkpoint.as_ref().map_or(String::new(), |(c, _)| c.path().display().to_string())),
+            Err(e) => eprintln!("zeroemu: {}: not saved: {e}", p.path.display()),
+        }
+    }
+
+    /// Takes a checkpoint of what the device keeps (see checkpoint.rs), stopping guest
+    /// code for a moment if `pause` (it isn't stopped for good already).
+    fn take_checkpoint(&self, p: &Persist, c: &checkpoint::Checkpoints, st: &mut checkpoint::State, pause: bool) -> Result<checkpoint::Took, String> {
+        let errno = |e: i64| format!("errno {e}");
+        let store = p.cache.store();
+        let log = store.log().ok_or("there is no log")?;
+        let started = Instant::now();
+        let written = log.written();
+        if pause {
+            for (_, tree) in &p.trees {
+                tree.write_back().map_err(errno)?;
+            }
+        }
+        let (epoch, captured, stopped) = {
+            // From the door shutting, which is when the first thread can wait at it.
+            let stopped = Instant::now();
+            let paused = match pause {
+                true => Some(self.vcpus.pause(|| self.kick_all_vcpus(), || self.any_entering(), Duration::from_secs(2)).ok_or("guest code didn't stop for it")?),
+                false => None,
+            };
+            let before = log.written();
+            let epoch = log.begin();
+            let mut later = crate::mm::Later::default();
+            let captured: Result<Vec<_>, i64> = p.trees.iter().map(|(name, tree)| tree.capture(&mut later).map(|c| (*name, c))).collect();
+            drop(paused);
+            let stopped = (stopped.elapsed(), log.written() - before, later.places.len());
+            // The pages it copied rather than wrote, now that guest code runs again.
+            let offsets: Vec<u64> = later.places.iter().map(|&k| match crate::pagecache::Store::place(k) {
+                Some(crate::pagecache::Place::Log(off)) => off,
+                _ => unreachable!("places it gave are in the log"),
+            }).collect();
+            let copied = |i: usize, to: &mut [u8]| to.copy_from_slice(&later.bytes[i * PAGE as usize..][..PAGE as usize]);
+            log.write_at(&offsets, &copied).map_err(|e| e.to_string())?;
+            (epoch, captured.map_err(errno)?, stopped)
+        };
+        let took = c.commit(st, log, epoch, &captured).map_err(|e| e.to_string())?;
+        if verbose() {
+            let what = match took {
+                checkpoint::Took::Written { bytes } => format!("{} KB of structure", bytes >> 10),
+                checkpoint::Took::Unchanged => "unchanged".to_string(),
+            };
+            eprintln!("zeroemu: checkpoint: {what}, {} pages written, guest code stopped {:.1} ms ({} pages written then, {} copied), {:.0} ms in all", log.written() - written, stopped.0.as_secs_f64() * 1e3, stopped.1, stopped.2, started.elapsed().as_secs_f64() * 1e3);
+        }
+        Ok(took)
+    }
+
+    /// A checkpoint, now: false once there will be no more.
+    fn checkpoint(&self) -> bool {
+        let Some(p) = &self.persist else { return false };
+        let Some(c) = &p.checkpoints else { return false };
+        let mut st = c.lock();
+        if p.stopping.load(Ordering::SeqCst) || self.vcpus.frozen() {
+            return false;
+        }
+        if let Err(e) = self.take_checkpoint(p, c, &mut st, true) {
+            c.complain(&mut st, &e);
+        }
+        true
+    }
+
+    /// Whether any thread is in guest code, or on its way in (`Thread::entering`).
+    fn any_entering(&self) -> bool {
+        let procs: Vec<Arc<Process>> = self.procs.lock().unwrap().values().cloned().collect();
+        procs.iter().any(|p| p.threads.lock().unwrap().iter().any(|t| t.entering.load(Ordering::SeqCst)))
+    }
+
+    /// Gets every thread out of guest code, for now.
+    fn kick_all_vcpus(&self) {
         let procs: Vec<Arc<Process>> = self.procs.lock().unwrap().values().cloned().collect();
         for proc in procs {
             for th in proc.threads.lock().unwrap().iter() {
                 th.kick_vcpu();
             }
-        }
-        // Long enough for syscalls under way to finish what they are writing. Those
-        // that sleep instead aren't writing.
-        std::thread::sleep(Duration::from_millis(100));
-        let started = Instant::now();
-        match p.save() {
-            Ok(contents) => eprintln!("zeroemu: {}: saved {} MB in {:.1} s", p.path.display(), contents >> 20, started.elapsed().as_secs_f64()),
-            Err(e) => eprintln!("zeroemu: {}: not saved: {e}", p.path.display()),
         }
     }
 

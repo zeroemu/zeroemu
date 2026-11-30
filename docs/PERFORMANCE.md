@@ -19,7 +19,8 @@ Measured on an M1 Pro with the default 4 GB, as Activity Monitor shows it:
   Pages nothing has mapped stay up to 256 MB and then go, oldest first. ELF segments map
   from the file.
 - Files on `/data` take their turn with those. Their pages can leave memory for the data
-  file they were last saved in, unchanged, or a scratch file that goes when zeroemu does.
+  file they were last saved in, unchanged, or the device's checkpoint log (a scratch file
+  that goes when zeroemu does, for a `/data` that isn't kept).
 - The guest is told it has 4 GB. Past that, what the page cache holds goes first, and then
   `/proc/pressure/memory` wakes Android's own `lmkd`, which closes the least important apps
   as on a phone. Frames can go past what the guest is told, up to the 32 GB ceiling, if it

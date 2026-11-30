@@ -101,6 +101,14 @@ impl MemFile {
         }
     }
 
+    /// Its size, mtime and where its pages are kept, for a checkpoint
+    /// (`SharedObject::checkpoint`), all at one moment: a write or truncation under way
+    /// holds the size throughout, as this does.
+    pub fn checkpoint(&self, later: &mut crate::mm::Later) -> Result<(u64, u64, Vec<(u64, u64, u64)>), i64> {
+        let size = self.size.lock().unwrap();
+        Ok((*size, self.mtime(), self.obj.checkpoint(*size, later)?))
+    }
+
     pub fn size(&self) -> u64 {
         *self.size.lock().unwrap()
     }
@@ -782,6 +790,84 @@ pub struct SavedTree {
     /// Files whose pages are to be found after the structure: (the file, each page's
     /// offset in it and place among all the file's saved pages).
     pending: Vec<(Arc<MemFile>, Vec<(u64, u64)>)>,
+    /// Files whose pages a checkpoint says where to find: (the file, runs of pages kept
+    /// one after another, as `SharedObject::checkpoint` gives them).
+    kept: Vec<(Arc<MemFile>, Vec<(u64, u64, u64)>)>,
+}
+
+/// A node as a save has it: (inode, mode, uid, gid, links, mtime, attributes, the rest).
+type SavedNode<F> = (u64, u32, u32, u32, u32, u64, Xattrs, SavedKind<F>);
+
+/// What a saved node is, with what a file holds as `F`.
+enum SavedKind<F> {
+    Dir(u64, Vec<(String, u64)>),
+    File(F),
+    Symlink(String),
+    Special(u64),
+}
+
+/// A tree as a checkpoint has it, for `Captured::write` to write once guest code runs
+/// again.
+pub struct Captured {
+    next: u64,
+    /// Files as (size, runs of pages as `SharedObject::checkpoint` gives them).
+    nodes: Vec<SavedNode<(u64, Vec<(u64, u64, u64)>)>>,
+}
+
+impl Captured {
+    pub fn write(&self, w: &mut impl io::Write) -> io::Result<()> {
+        put_u64(w, self.next)?;
+        put_u64(w, self.nodes.len() as u64)?;
+        for node in &self.nodes {
+            put_node(w, node, |w, (size, runs)| {
+                put_u64(w, *size)?;
+                put_u64(w, runs.len() as u64)?;
+                for &(first, n, at) in runs {
+                    for v in [first, n, at] {
+                        put_u64(w, v)?;
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+}
+
+/// One node, as `save` and `Captured::write` write them: `file` writes a file's part.
+fn put_node<W: io::Write, F>(w: &mut W, node: &SavedNode<F>, file: impl FnOnce(&mut W, &F) -> io::Result<()>) -> io::Result<()> {
+    let (ino, mode, uid, gid, nlink, mtime, xattrs, kind) = node;
+    for v in [*ino, *mode as u64, *uid as u64, *gid as u64, *nlink as u64, *mtime, xattrs.0.len() as u64] {
+        put_u64(w, v)?;
+    }
+    for (name, value) in &xattrs.0 {
+        put_bytes(w, name.as_bytes())?;
+        put_bytes(w, value)?;
+    }
+    match kind {
+        SavedKind::Dir(parent, entries) => {
+            put_u64(w, 0)?;
+            put_u64(w, *parent)?;
+            put_u64(w, entries.len() as u64)?;
+            for (name, child) in entries {
+                put_bytes(w, name.as_bytes())?;
+                put_u64(w, *child)?;
+            }
+            Ok(())
+        }
+        SavedKind::File(f) => {
+            put_u64(w, 1)?;
+            file(w, f)
+        }
+        SavedKind::Symlink(t) => {
+            put_u64(w, 2)?;
+            put_bytes(w, t.as_bytes())
+        }
+        SavedKind::Special(rdev) => {
+            put_u64(w, 3)?;
+            put_u64(w, *rdev)
+        }
+    }
 }
 
 /// A file's pages to be written after the structure, in this order: (the file, the
@@ -798,70 +884,122 @@ impl Tmpfs {
     /// afterwards are added to `pages`. Sockets stay behind: what was listening on them
     /// is gone. Files keep their holes.
     pub fn save(&self, w: &mut impl io::Write, pages: &mut SavedPages) -> io::Result<()> {
-        enum Saved {
-            Dir(u64, Vec<(String, u64)>),
-            File(Arc<MemFile>),
-            Symlink(String),
-            Special(u64),
-        }
-        // The structure at one moment.
-        let (saved, next) = {
-            let nodes = self.nodes.lock().unwrap();
-            let socket = |ino: &u64| nodes.get(ino).is_some_and(|n| n.mode & S_IFMT == crate::vfs::S_IFSOCK);
-            let mut saved = Vec::with_capacity(nodes.len());
-            for (&ino, n) in nodes.iter().filter(|(ino, _)| !socket(ino)) {
-                let kind = match &n.kind {
-                    Kind::Dir { entries, parent } => Saved::Dir(*parent, entries.iter().filter(|(_, c)| !socket(c)).map(|(k, &c)| (k.clone(), c)).collect()),
-                    Kind::File(f) => Saved::File(f.clone()),
-                    Kind::Symlink(t) => Saved::Symlink(t.clone()),
-                    Kind::Special { rdev } => Saved::Special(*rdev),
-                };
-                let mtime = match &n.kind {
-                    Kind::File(f) => f.mtime(),
-                    _ => n.mtime,
-                };
-                saved.push((ino, n.mode, n.uid, n.gid, n.nlink, mtime, n.xattrs.clone(), kind));
-            }
-            (saved, self.next.load(Ordering::Relaxed))
-        };
+        let (saved, next) = self.structure();
         put_u64(w, next)?;
         put_u64(w, saved.len() as u64)?;
-        for (ino, mode, uid, gid, nlink, mtime, xattrs, kind) in saved {
-            for v in [ino, mode as u64, uid as u64, gid as u64, nlink as u64, mtime, xattrs.0.len() as u64] {
-                put_u64(w, v)?;
+        for node in &saved {
+            put_node(w, node, |w, f| {
+                let size = f.size();
+                put_u64(w, size)?;
+                let offsets = f.obj.pages_with_contents(size);
+                put_u64(w, offsets.len() as u64)?;
+                for &off in &offsets {
+                    put_u64(w, off)?;
+                }
+                pages.push((f.clone(), offsets));
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
+    /// The structure at one moment, files as they are. Sockets stay behind: what was
+    /// listening on them is gone.
+    fn structure(&self) -> (Vec<SavedNode<Arc<MemFile>>>, u64) {
+        let nodes = self.nodes.lock().unwrap();
+        let socket = |ino: &u64| nodes.get(ino).is_some_and(|n| n.mode & S_IFMT == crate::vfs::S_IFSOCK);
+        let mut saved = Vec::with_capacity(nodes.len());
+        for (&ino, n) in nodes.iter().filter(|(ino, _)| !socket(ino)) {
+            let kind = match &n.kind {
+                Kind::Dir { entries, parent } => SavedKind::Dir(*parent, entries.iter().filter(|(_, c)| !socket(c)).map(|(k, &c)| (k.clone(), c)).collect()),
+                Kind::File(f) => SavedKind::File(f.clone()),
+                Kind::Symlink(t) => SavedKind::Symlink(t.clone()),
+                Kind::Special { rdev } => SavedKind::Special(*rdev),
+            };
+            let mtime = match &n.kind {
+                Kind::File(f) => f.mtime(),
+                _ => n.mtime,
+            };
+            saved.push((ino, n.mode, n.uid, n.gid, n.nlink, mtime, n.xattrs.clone(), kind));
+        }
+        (saved, self.next.load(Ordering::Relaxed))
+    }
+
+    /// Before a checkpoint, while guest code runs: writes out the files' pages that have
+    /// changed and that nothing has mapped (`SharedObject::write_back`), so that the
+    /// checkpoint, with guest code stopped, has few left to write.
+    pub fn write_back(&self) -> Result<(), i64> {
+        let files: Vec<Arc<MemFile>> = self.nodes.lock().unwrap().values().filter_map(|n| if let Kind::File(f) = &n.kind { Some(f.clone()) } else { None }).collect();
+        for f in files {
+            f.obj.write_back(f.size(), false)?;
+        }
+        Ok(())
+    }
+
+    /// The tree for a checkpoint, with guest code stopped: the structure, and where each
+    /// file's pages are kept, once the changed ones are written out, or copied into
+    /// `later` (`SharedObject::checkpoint`).
+    pub fn capture(&self, later: &mut crate::mm::Later) -> Result<Captured, i64> {
+        let (saved, next) = self.structure();
+        let mut nodes = Vec::with_capacity(saved.len());
+        for (ino, mode, uid, gid, nlink, mut mtime, xattrs, kind) in saved {
+            let kind = match kind {
+                SavedKind::File(f) => {
+                    let (size, at, runs) = f.checkpoint(later)?;
+                    mtime = at;
+                    SavedKind::File((size, runs))
+                }
+                SavedKind::Dir(p, e) => SavedKind::Dir(p, e),
+                SavedKind::Symlink(t) => SavedKind::Symlink(t),
+                SavedKind::Special(r) => SavedKind::Special(r),
+            };
+            nodes.push((ino, mode, uid, gid, nlink, mtime, xattrs, kind));
+        }
+        Ok(Captured { next, nodes })
+    }
+
+    /// Reads a tree a checkpoint wrote (`Captured::write`). `place` says whether pages
+    /// can be where a run says (the run's first page, how many), and notes the places a
+    /// checkpoint names. Nothing changes until `prepare_kept` and `install`.
+    pub fn read_checkpoint(&self, r: &mut impl io::Read, place: &mut impl FnMut(u64, u64) -> bool) -> io::Result<SavedTree> {
+        let mut kept = Vec::new();
+        let tree = self.read_tree(r, |tree, r, size| {
+            let f = tree.new_file();
+            let count = get_u64(r)?;
+            if size > MAX_FILE || count > pages(size) {
+                return Err(io::Error::other("a checkpoint has too many runs of pages for a file"));
             }
-            for (name, value) in &xattrs.0 {
-                put_bytes(w, name.as_bytes())?;
-                put_bytes(w, value)?;
+            let mut runs = Vec::new();
+            let mut charge = 0;
+            for _ in 0..count {
+                let (first, n, at) = (get_u64(r)?, get_u64(r)?, get_u64(r)?);
+                if n == 0 || first < charge || first.checked_add(n).is_none_or(|e| e > pages(size)) || !place(at, n) {
+                    return Err(io::Error::other("a checkpoint has a run of pages outside its file or its places"));
+                }
+                charge = first + n;
+                runs.push((first, n, at));
             }
-            match kind {
-                Saved::Dir(parent, entries) => {
-                    put_u64(w, 0)?;
-                    put_u64(w, parent)?;
-                    put_u64(w, entries.len() as u64)?;
-                    for (name, child) in entries {
-                        put_bytes(w, name.as_bytes())?;
-                        put_u64(w, child)?;
+            f.set_saved_size(size, charge);
+            kept.push((f.clone(), runs));
+            Ok(f)
+        })?;
+        Ok(SavedTree { kept, ..tree })
+    }
+
+    /// Says where a checkpoint's files' pages are; for a tree without a pager, reads them
+    /// all now, from `store`.
+    pub fn prepare_kept(&self, tree: &mut SavedTree, store: &Store) -> io::Result<()> {
+        let mut page = [0u8; 4096];
+        for (f, runs) in std::mem::take(&mut tree.kept) {
+            for (first, n, at) in runs {
+                for i in 0..n {
+                    let kept = at + i * 4096;
+                    if self.pager.get().is_some() {
+                        f.obj.adopt((first + i) as usize, kept);
+                    } else {
+                        store.read(kept, &mut page).map_err(|e| io::Error::other(format!("restoring a file: errno {e}")))?;
+                        f.obj.write((first + i) * 4096, &page).map_err(|e| io::Error::other(format!("restoring a file: errno {e}")))?;
                     }
-                }
-                Saved::File(f) => {
-                    put_u64(w, 1)?;
-                    let size = f.size();
-                    put_u64(w, size)?;
-                    let offsets = f.obj.pages_with_contents(size);
-                    put_u64(w, offsets.len() as u64)?;
-                    for &off in &offsets {
-                        put_u64(w, off)?;
-                    }
-                    pages.push((f, offsets));
-                }
-                Saved::Symlink(t) => {
-                    put_u64(w, 2)?;
-                    put_bytes(w, t.as_bytes())?;
-                }
-                Saved::Special(rdev) => {
-                    put_u64(w, 3)?;
-                    put_u64(w, rdev)?;
                 }
             }
         }
@@ -972,7 +1110,7 @@ impl Tmpfs {
                 return Err(bad("a directory naming a node it doesn't have"));
             }
         }
-        Ok(SavedTree { nodes, next, pending: Vec::new() })
+        Ok(SavedTree { nodes, next, pending: Vec::new(), kept: Vec::new() })
     }
 
     /// Says where a saved tree's files' pages are, from `data_start` of the file; for a
@@ -1107,7 +1245,7 @@ mod saved_tests {
         assert_eq!(phys.frames_in_use(), base);
 
         // Mapped shared, what is written through the mapping is written to the file.
-        let shared = f.obj.map_frame(4).unwrap();
+        let shared = f.obj.map_frame(4, true).unwrap();
         settle();
         unsafe { phys.host(shared).add(9).write(0xee) };
         want[4 * 4096 + 9] = 0xee;

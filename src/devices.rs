@@ -540,7 +540,7 @@ impl Store {
     /// Makes a device of each per-image /data file of terminal boots that none has
     /// yet: `data_for` says where an image's is.
     pub fn adopt(&self, images: &[Image], data_for: impl Fn(&Image) -> Option<PathBuf>) {
-        let wanted: Vec<(&Image, PathBuf)> = images.iter().filter_map(|i| Some((i, data_for(i).filter(|d| d.is_file())?))).collect();
+        let wanted: Vec<(&Image, PathBuf)> = images.iter().filter_map(|i| Some((i, data_for(i).filter(|d| saved(d))?))).collect();
         // Most of the time there is nothing to do, and nothing to wait for.
         let devices = self.list();
         if wanted.iter().all(|(_, data)| devices.iter().any(|d| d.data == *data)) {
@@ -553,7 +553,7 @@ impl Store {
         // Under the lock: another zeroemu may have adopted it or deleted it.
         let mut devices = self.list();
         for (img, data) in wanted {
-            if !data.is_file() || devices.iter().any(|d| d.data == data) {
+            if !saved(&data) || devices.iter().any(|d| d.data == data) {
                 continue;
             }
             let name = default_name(img, &devices);
@@ -649,10 +649,7 @@ impl Store {
         let _lock = self.lock()?;
         let d = self.current(d)?;
         let _held = hold(&d)?;
-        match std::fs::remove_file(&d.data) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("{}: {e}", d.data.display())),
-            _ => Ok(()),
-        }
+        remove_data(&d.data)
     }
 
     /// The device and its /data, which is gone for good: the per-image file of
@@ -670,15 +667,34 @@ impl Store {
         let d = self.current(d)?;
         let _held = hold(&d)?;
         if !d.data.starts_with(&d.dir) {
-            match std::fs::remove_file(&d.data) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", d.data.display())),
-                _ => {}
-            }
+            remove_data(&d.data)?;
         }
         // device.ini first: if the rest fails, what is left is no device.
         std::fs::remove_file(d.ini()).map_err(|e| format!("{}: {e}", d.ini().display()))?;
         std::fs::remove_dir_all(&d.dir).map_err(|e| format!("{}: {e}", d.dir.display()))
     }
+}
+
+/// Whether a boot has kept a /data at `data`: in the file, or only in its checkpoint
+/// log so far, if zeroemu stopped before its first save.
+fn saved(data: &Path) -> bool {
+    use crate::kernel::checkpoint::{Owner, log_path, owner};
+    data.is_file() || owner(&log_path(data)).is_ok_and(|o| o == Owner::Zeroemu)
+}
+
+/// A /data file and its checkpoint log, if the file there is zeroemu's. The log first:
+/// the file without it is an older /data, where the log without the file is the last one.
+fn remove_data(data: &Path) -> Result<(), String> {
+    use crate::kernel::checkpoint::{Owner, log_path, owner};
+    let log = log_path(data);
+    let ours = owner(&log).map_err(|e| format!("{}: {e}", log.display()))? == Owner::Zeroemu;
+    for path in ours.then_some(log).into_iter().chain([data.to_path_buf()]) {
+        match std::fs::remove_file(&path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("{}: {e}", path.display())),
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// The lock a boot of `d` would take, taken here for as long as the result is kept:

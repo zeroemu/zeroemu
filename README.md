@@ -377,8 +377,10 @@ What you see:
   (`~/.android/adbkey.pub`) is already authorized.
 - Each image keeps its own `/data`, in `~/Library/Application Support/zeroemu`. It is
   saved on a clean exit: quitting (⌘Q), closing the window, Ctrl-C in the terminal, or
-  powering off from Android. A crash or `kill -9` loses what happened since the last
-  save.
+  powering off from Android. In between, a checkpoint of it is taken about every 30
+  seconds, so a crash or `kill -9` loses only what happened since the last one, and the
+  next start says so. `ZEROEMU_CHECKPOINT=<seconds>` changes how often (0 for none while
+  it runs).
 - `ZEROEMU_BACKGROUND=1` opens the window behind your other windows, without taking focus.
 
 ## Supported images
@@ -456,7 +458,8 @@ Not there yet:
 - The network has no packets: VPN apps, packet capture, `ping`, IPv6 and incoming
   connections (other than `adb forward`) don't work, and apps without the INTERNET
   permission still get out.
-- `/data` is saved only on a clean exit.
+- `/data` is saved whole only on a clean exit; a crash loses what changed since the last
+  checkpoint.
 - SELinux is permissive, and `/sdcard` has no scoped storage.
 
 The full list is in [docs/KNOWN-GAPS.md](docs/KNOWN-GAPS.md), and the milestones in

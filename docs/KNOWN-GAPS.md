@@ -111,8 +111,9 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
 - POSIX ACLs on tmpfs are stored but not enforced, and new files don't inherit a default
   ACL: a file an app writes in its `Android/data` directory with umask 077 stays 0600,
   where the default ACL vold sets would let `ext_data_rw` (adb's shell) read it.
-- File capabilities (`security.capability`) aren't applied on `execve`, so `run-as`
-  can't change its ids and fails.
+- A program that is running can still be opened for writing (no ETXTBSY), and one
+  that can be run but not read stays dumpable. AT_SECURE comes only from set-id bits
+  and capabilities, not from an SELinux domain change, as policy is never enforced.
 - memfds have Linux's seals (mm/memfd.c), but a memfd can't be reopened through
   `/proc/<pid>/fd/<n>` (ENOENT), fchmod and fchown on one return EBADF, and MFD_HUGETLB
   gives ordinary pages. No file can have a hole punched in it (EOPNOTSUPP). `/data` is a

@@ -96,8 +96,17 @@ external_files() {
     m=0
     until A shell ls -ln $f 2>/dev/null | grep -q " $uid "; do sleep 1; m=$((m + 1)); [ $m -gt 20 ] && return 1; done
 }
+# run-as gets CAP_SETUID and CAP_SETGID from its file capabilities, becomes the app
+# and starts in its data directory; it refuses an app that isn't debuggable.
+run_as() {
+    [ "$(A shell run-as dev.zeroemu.sdtest id -u | tr -d '\r')" = "$uid" ] &&
+    [ "$(A shell 'run-as dev.zeroemu.sdtest sh -c "echo hi > run-as-test && cat run-as-test && stat -c %u run-as-test"' | tr -d '\r' | tr '\n' ' ')" = "hi $uid " ]
+}
+run_as_refuses() { ! A shell run-as com.android.settings id >/dev/null 2>&1; }
 if [ -n "$BT" ] && [ -f "$PLAT" ] && command -v javac >/dev/null && build_sdtest; then
     check "an app writes its external files directory as its own uid" external_files
+    check "run-as runs a command as a debuggable app" run_as
+    check "run-as refuses an app that isn't debuggable" run_as_refuses
 else
     echo "skip an app's external files directory: no build tools, platform or JDK"
 fi

@@ -239,7 +239,12 @@ and executable mappings, write permission on a socket to connect to it, a descri
 for reading to map it and for writing to map it shared and writable (which `mprotect`
 can't add later, nor past ashmem's protection mask or a memfd's write seals), the xattr
 namespaces' rules, and `CAP_SYS_ADMIN` for device-mapper. Root with its capabilities
-passes as on Linux; an app's uid is held to them. zeroemu's own device nodes have the
+passes as on Linux; an app's uid is held to them. `execve` gives a program the
+credentials Linux would (fs/exec.c, security/commoncap.c): set-uid and set-gid bits, file
+capabilities from `security.capability` (so `run-as` gets `CAP_SETUID` and `CAP_SETGID`),
+root's rules, and neither on a `nosuid` mount or under `no_new_privs`; a set-id or
+capability-gaining exec sets `AT_SECURE`. A write, truncation or chown takes those
+privileges away first, as Linux's file_remove_privs does. zeroemu's own device nodes have the
 modes and owners ueventd.rc gives them. `src/kernel/perm.rs` has the shared checks and
 says which filesystems they cover.
 

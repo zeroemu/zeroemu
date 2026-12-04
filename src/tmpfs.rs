@@ -9,7 +9,7 @@ use crate::phys::PhysMem;
 use crate::vfs::{Dirent, FileSystem, S_IFDIR, S_IFLNK, S_IFMT, S_IFREG, Stat, XATTR_CREATE, XATTR_REPLACE, XATTR_SELINUX};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -72,6 +72,10 @@ pub struct MemFile {
     /// When its contents last changed, in seconds: here and not on the node, since
     /// those who write it hold the file and not its name.
     mtime: AtomicU64,
+    /// Whether its node is set-uid, set-gid with group execute, or has
+    /// capabilities, which a write must take away first (Linux's S_NOSEC, the
+    /// other way round): writes to every other file needn't look at the node.
+    privs: AtomicBool,
 }
 
 impl Drop for MemFile {
@@ -84,11 +88,16 @@ impl Drop for MemFile {
 
 impl MemFile {
     pub fn new(phys: Arc<PhysMem>) -> Arc<MemFile> {
-        Arc::new(MemFile { obj: SharedObject::new(phys), size: Mutex::new(0), seals: AtomicU32::new(F_SEAL_SEAL), quota: None, xattrs: Mutex::default(), mtime: AtomicU64::new(now()) })
+        Arc::new(MemFile { obj: SharedObject::new(phys), size: Mutex::new(0), seals: AtomicU32::new(F_SEAL_SEAL), quota: None, xattrs: Mutex::default(), mtime: AtomicU64::new(now()), privs: AtomicBool::new(false) })
     }
 
     fn with_quota(phys: Arc<PhysMem>, quota: Arc<Quota>, pager: Option<Arc<PageCache>>) -> Arc<MemFile> {
-        Arc::new(MemFile { obj: SharedObject::with_pager(phys, pager), size: Mutex::new(0), seals: AtomicU32::new(F_SEAL_SEAL), quota: Some((quota, AtomicU64::new(0))), xattrs: Mutex::default(), mtime: AtomicU64::new(now()) })
+        Arc::new(MemFile { obj: SharedObject::with_pager(phys, pager), size: Mutex::new(0), seals: AtomicU32::new(F_SEAL_SEAL), quota: Some((quota, AtomicU64::new(0))), xattrs: Mutex::default(), mtime: AtomicU64::new(now()), privs: AtomicBool::new(false) })
+    }
+
+    /// Whether a write must first take away what the file gives whoever runs it.
+    pub fn privileged(&self) -> bool {
+        self.privs.load(Ordering::Acquire)
     }
 
     /// A file's length, with its pages to be read from where they were saved. It is
@@ -269,6 +278,17 @@ struct Node {
     xattrs: Xattrs,
 }
 
+impl Node {
+    /// Tells its file whether it is set-uid, set-gid with group execute, or has
+    /// capabilities; called wherever a mode or attribute is set.
+    fn note_privs(&self) {
+        if let Kind::File(f) = &self.kind {
+            let setid = self.mode & 0o4000 != 0 || self.mode & 0o2010 == 0o2010;
+            f.privs.store(setid || self.xattrs.get("security.capability").is_ok(), Ordering::Release);
+        }
+    }
+}
+
 /// An inode's extended attributes, by full name. Like Linux's tmpfs, only
 /// the security.*, trusted.* and user.* namespaces are stored.
 #[derive(Clone, Default)]
@@ -441,7 +461,9 @@ impl Tmpfs {
         }
         // New nodes take their directory's label, until policy-driven labeling exists.
         let xattrs = parent.xattrs.inherited(is_dir);
-        nodes.insert(ino, Node { mode, uid: 0, gid: 0, nlink: if is_dir { 2 } else { 1 }, mtime: now(), kind, xattrs });
+        let node = Node { mode, uid: 0, gid: 0, nlink: if is_dir { 2 } else { 1 }, mtime: now(), kind, xattrs };
+        node.note_privs();
+        nodes.insert(ino, node);
         Ok(ino)
     }
 
@@ -720,6 +742,7 @@ impl FileSystem for Tmpfs {
                 f.set_mtime(t);
             }
         }
+        n.note_privs();
         Ok(())
     }
 
@@ -728,7 +751,11 @@ impl FileSystem for Tmpfs {
     }
 
     fn setxattr(&self, ino: u64, name: &str, value: &[u8], flags: u32) -> Result<(), i64> {
-        self.nodes.lock().unwrap().get_mut(&ino).ok_or(ENOENT)?.xattrs.set(name, value, flags)
+        let mut nodes = self.nodes.lock().unwrap();
+        let n = nodes.get_mut(&ino).ok_or(ENOENT)?;
+        n.xattrs.set(name, value, flags)?;
+        n.note_privs();
+        Ok(())
     }
 
     fn listxattr(&self, ino: u64) -> Result<Vec<String>, i64> {
@@ -736,7 +763,11 @@ impl FileSystem for Tmpfs {
     }
 
     fn removexattr(&self, ino: u64, name: &str) -> Result<(), i64> {
-        self.nodes.lock().unwrap().get_mut(&ino).ok_or(ENOENT)?.xattrs.remove(name)
+        let mut nodes = self.nodes.lock().unwrap();
+        let n = nodes.get_mut(&ino).ok_or(ENOENT)?;
+        n.xattrs.remove(name)?;
+        n.note_privs();
+        Ok(())
     }
 
     fn fs_flags(&self, ino: u64) -> Result<(u32, u32), i64> {
@@ -1098,7 +1129,9 @@ impl Tmpfs {
                 3 => Kind::Special { rdev: get_u64(r)? },
                 _ => return Err(bad("an unknown kind of node")),
             };
-            nodes.insert(ino, Node { mode: mode as u32, uid: uid as u32, gid: gid as u32, nlink: nlink as u32, mtime, kind, xattrs: Xattrs(xattrs) });
+            let node = Node { mode: mode as u32, uid: uid as u32, gid: gid as u32, nlink: nlink as u32, mtime, kind, xattrs: Xattrs(xattrs) };
+            node.note_privs();
+            nodes.insert(ino, node);
         }
         if !matches!(nodes.get(&ROOT).map(|n| &n.kind), Some(Kind::Dir { .. })) {
             return Err(bad("no root"));

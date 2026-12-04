@@ -1,0 +1,184 @@
+// Freestanding arm64 test of the credentials execve gives (no libc): set-uid and
+// set-gid files, file capabilities (security.capability), nosuid mounts,
+// no_new_privs, a #! script's interpreter, AT_SECURE and the auxiliary vector's
+// ids, and how writes, truncation and chown take a file's privileges away. Each
+// is what Linux does (fs/exec.c, security/commoncap.c, fs/inode.c, fs/attr.c).
+// Runs as root on zeroemu's tmpfs; the programs it runs are guest/whoami.c, which
+// build-guests.sh embeds as target/guest/whoami.h, and their exit status says
+// what they were given.
+typedef unsigned long u64;
+typedef long i64;
+typedef unsigned int u32;
+
+#include "whoami.h"
+
+#define NR_setxattr 5
+#define NR_getxattr 8
+#define NR_mkdirat 34
+#define NR_mount 40
+#define NR_ftruncate 46
+#define NR_fchmodat 53
+#define NR_fchownat 54
+#define NR_openat 56
+#define NR_close 57
+#define NR_write 64
+#define NR_newfstatat 79
+#define NR_exit_group 94
+#define NR_setresuid 147
+#define NR_setresgid 149
+#define NR_setgroups 159
+#define NR_umask 166
+#define NR_prctl 167
+#define NR_clone 220
+#define NR_execve 221
+#define NR_wait4 260
+#define AT_FDCWD -100
+#define O_WRONLY 1
+#define O_RDWR 2
+#define O_CREAT 0100
+#define O_TRUNC 01000
+#define O_APPEND 02000
+#define O_CLOEXEC 02000000
+#define MS_NOSUID 2
+#define PR_CAPBSET_DROP 24
+#define PR_SET_NO_NEW_PRIVS 38
+#define CAP_SETGID 6
+#define EPERM 1
+#define ENOEXEC 8
+#define EINVAL 22
+#define ENODATA 61
+
+static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
+    register i64 x8 __asm__("x8") = n;
+    register i64 x0 __asm__("x0") = a;
+    register i64 x1 __asm__("x1") = b;
+    register i64 x2 __asm__("x2") = c;
+    register i64 x3 __asm__("x3") = d;
+    register i64 x4 __asm__("x4") = e;
+    register i64 x5 __asm__("x5") = f;
+    __asm__ volatile("svc #0" : "+r"(x0) : "r"(x8), "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5) : "memory");
+    return x0;
+}
+#define sys(n, ...) sys_n(n, __VA_ARGS__, 0, 0, 0, 0, 0, 0)
+#define sys_n(n, a, b, c, d, e, f, ...) sys6(n, (i64)(a), (i64)(b), (i64)(c), (i64)(d), (i64)(e), (i64)(f))
+
+void *memset(void *d, int c, u64 n) { char *p = d; while (n--) *p++ = (char)c; return d; }
+static u64 slen(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
+static void puts_(const char *s) { sys(NR_write, 1, s, slen(s)); }
+static int failures;
+static void check(int cond, const char *name) {
+    puts_(cond ? "ok   " : "FAIL ");
+    puts_(name);
+    puts_("\n");
+    if (!cond) failures++;
+}
+
+// run-as's capabilities as Android builds them: CAP_SETUID and CAP_SETGID,
+// effective (revision 2). Then the same only permitted, and one of the wrong size.
+static const unsigned char RUN_AS[20] = {1, 0, 0, 2, 0xc0};
+static const unsigned char PERMITTED[20] = {0, 0, 0, 2, 0xc0};
+static const unsigned char BAD[12] = {1, 0, 0, 2, 0xc0};
+
+static i64 put(const char *p, const void *data, u64 n, u32 mode) {
+    i64 fd = sys(NR_openat, AT_FDCWD, p, O_CREAT | O_RDWR | O_CLOEXEC, 0700);
+    if (fd < 0) return fd;
+    i64 w = sys(NR_write, fd, data, n);
+    sys(NR_close, fd);
+    if (w != (i64)n) return -1;
+    return sys(NR_fchmodat, AT_FDCWD, p, mode);
+}
+static i64 helper(const char *p, u32 mode) { return put(p, whoami, sizeof whoami, mode); }
+static i64 setcap(const char *p, const unsigned char *v, u64 n) { return sys(NR_setxattr, p, "security.capability", v, n, 0); }
+static int has_caps(const char *p) {
+    unsigned char v[24];
+    return sys(NR_getxattr, p, "security.capability", v, sizeof v) != -ENODATA;
+}
+struct stat { u64 dev, ino; u32 mode, nlink, uid, gid; u64 rdev, pad; i64 size; int blksize, pad2; i64 blocks, at[2], mt[2], ct[2]; u32 unused[2]; };
+static u32 mode_of(const char *p) { struct stat st; memset(&st, 0, sizeof st); sys(NR_newfstatat, AT_FDCWD, p, &st, 0); return st.mode & 07777; }
+
+enum { AS_ROOT = 1, NNP = 2, NO_SETGID = 4 };
+enum { EXEC, WRITE, TRUNCATE, OPEN_TRUNC };
+
+// In a child: drops to uid and gid 10001 (no capabilities left) unless AS_ROOT,
+// then does `op` to `path` (a write appends, so a program still runs after). Returns the child's exit status: for EXEC the
+// program's, or 200 + errno if execve failed; for the others 0 if it worked.
+static int child(int op, const char *path, int flags) {
+    i64 pid = sys(NR_clone, 17 /* SIGCHLD */, 0, 0, 0, 0);
+    if (pid == 0) {
+        if (flags & NO_SETGID && sys(NR_prctl, PR_CAPBSET_DROP, CAP_SETGID, 0, 0, 0)) sys(NR_exit_group, 99);
+        if (!(flags & AS_ROOT) && (sys(NR_setgroups, 0, 0) || sys(NR_setresgid, 10001, 10001, 10001) || sys(NR_setresuid, 10001, 10001, 10001)))
+            sys(NR_exit_group, 99);
+        if (flags & NNP && sys(NR_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) sys(NR_exit_group, 99);
+        if (op == EXEC) {
+            const char *argv[] = {path, 0};
+            const char *envp[] = {0};
+            i64 r = sys(NR_execve, path, argv, envp);
+            sys(NR_exit_group, 200 + (-r & 0x3f));
+        }
+        i64 fd = sys(NR_openat, AT_FDCWD, path, (op == OPEN_TRUNC ? O_WRONLY | O_TRUNC : op == WRITE ? O_WRONLY | O_APPEND : O_WRONLY) | O_CLOEXEC, 0);
+        if (fd < 0) sys(NR_exit_group, 98);
+        i64 r = op == WRITE ? sys(NR_write, fd, "x", 1) - 1 : op == TRUNCATE ? sys(NR_ftruncate, fd, 0) : 0;
+        sys(NR_exit_group, r ? 97 : 0);
+    }
+    int st = 0;
+    sys(NR_wait4, pid, &st, 0, 0);
+    return st & 0x7f ? -1 : (st >> 8) & 0xff;
+}
+static int run(const char *path, int flags) { return child(EXEC, path, flags); }
+
+static int cmain(void) {
+    sys(NR_umask, 0);
+    check(sys(NR_mkdirat, AT_FDCWD, "/tmp/x", 0755) == 0, "/tmp/x");
+    check(helper("/tmp/x/plain", 0755) == 0, "a plain program");
+    check(run("/tmp/x/plain", AS_ROOT) == (1 | 2 | 8 | 16), "root keeps root and its capabilities, not a secure exec");
+    check(run("/tmp/x/plain", 0) == 16, "an app gets nothing, and the auxiliary vector has its ids");
+
+    // --- set-uid and set-gid
+    check(helper("/tmp/x/suid", 04755) == 0, "a set-uid-root program");
+    check(run("/tmp/x/suid", 0) == (1 | 2 | 4 | 16), "set-uid root: effective uid 0, root's capabilities, a secure exec");
+    check(helper("/tmp/x/sgid", 02755) == 0 && sys(NR_fchownat, AT_FDCWD, "/tmp/x/sgid", 1000, 0, 0) == 0 && sys(NR_fchmodat, AT_FDCWD, "/tmp/x/sgid", 02755) == 0,
+          "a set-gid program of group 0");
+    check(run("/tmp/x/sgid", 0) == (4 | 8 | 16), "set-gid: effective gid 0, no capabilities, a secure exec");
+    check(helper("/tmp/x/sgid-nx", 02745) == 0 && run("/tmp/x/sgid-nx", 0) == 16, "set-gid without group execute does nothing");
+    check(run("/tmp/x/suid", NNP) == 16, "no_new_privs: set-uid does nothing");
+    check(sys(NR_mkdirat, AT_FDCWD, "/tmp/x/ns", 0755) == 0 && sys(NR_mount, "none", "/tmp/x/ns", "tmpfs", MS_NOSUID, 0) == 0 && helper("/tmp/x/ns/suid", 04755) == 0,
+          "a set-uid program on a nosuid mount");
+    check(run("/tmp/x/ns/suid", 0) == 16, "nosuid: set-uid does nothing");
+
+    // --- file capabilities
+    check(helper("/tmp/x/caps", 0755) == 0 && setcap("/tmp/x/caps", RUN_AS, sizeof RUN_AS) == 0, "a program with run-as's capabilities");
+    check(run("/tmp/x/caps", 0) == (2 | 4 | 16), "an app running it has CAP_SETUID in force, a secure exec");
+    check(run("/tmp/x/caps", NNP) == (4 | 16), "no_new_privs: no capabilities, still a secure exec");
+    check(run("/tmp/x/caps", NO_SETGID) == 200 + EPERM, "effective capabilities the bounding set holds back: EPERM");
+    check(helper("/tmp/x/permitted", 0755) == 0 && setcap("/tmp/x/permitted", PERMITTED, sizeof PERMITTED) == 0, "a program with them only permitted");
+    check(run("/tmp/x/permitted", 0) == (4 | 16), "they aren't in force, and it is a secure exec");
+    check(helper("/tmp/x/bad", 0755) == 0 && setcap("/tmp/x/bad", BAD, sizeof BAD) == 0, "a program whose capabilities have the wrong size");
+    check(run("/tmp/x/bad", 0) == 200 + EINVAL, "execve of it is EINVAL");
+    check(put("/tmp/x/text", "hello\n", 6, 0755) == 0 && setcap("/tmp/x/text", BAD, sizeof BAD) == 0 && run("/tmp/x/text", 0) == 200 + ENOEXEC,
+          "a file that isn't a program is ENOEXEC before its capabilities are read");
+    check(helper("/tmp/x/ns/caps", 0755) == 0 && setcap("/tmp/x/ns/caps", RUN_AS, sizeof RUN_AS) == 0 && run("/tmp/x/ns/caps", 0) == 16,
+          "nosuid: capabilities do nothing");
+    const char script[] = "#!/tmp/x/caps\n";
+    check(put("/tmp/x/script", script, sizeof script - 1, 04755) == 0 && run("/tmp/x/script", 0) == (2 | 4 | 16),
+          "a #! script runs with its interpreter's capabilities, not its own set-uid bit");
+
+    // --- what a write takes away
+    check(helper("/tmp/x/w1", 04777) == 0 && setcap("/tmp/x/w1", RUN_AS, sizeof RUN_AS) == 0, "a world-writable set-uid program with capabilities");
+    check(child(WRITE, "/tmp/x/w1", 0) == 0, "an app writes it");
+    check(mode_of("/tmp/x/w1") == 0777 && !has_caps("/tmp/x/w1"), "... and it is no longer set-uid nor has capabilities");
+    check(run("/tmp/x/w1", 0) == 16, "... so it runs with nothing");
+    check(helper("/tmp/x/w2", 02777) == 0 && child(TRUNCATE, "/tmp/x/w2", 0) == 0 && mode_of("/tmp/x/w2") == 0777, "ftruncate by an app takes set-gid away");
+    check(helper("/tmp/x/w3", 02767) == 0 && child(WRITE, "/tmp/x/w3", 0) == 0 && mode_of("/tmp/x/w3") == 02767, "set-gid without group execute stays");
+    check(helper("/tmp/x/w4", 04777) == 0 && child(OPEN_TRUNC, "/tmp/x/w4", 0) == 0 && mode_of("/tmp/x/w4") == 0777, "O_TRUNC by an app takes set-uid away");
+    check(helper("/tmp/x/w5", 04755) == 0 && setcap("/tmp/x/w5", RUN_AS, sizeof RUN_AS) == 0 && child(WRITE, "/tmp/x/w5", AS_ROOT) == 0,
+          "root writes its set-uid program with capabilities");
+    check(mode_of("/tmp/x/w5") == 04755 && !has_caps("/tmp/x/w5"), "... CAP_FSETID keeps set-uid, the capabilities go anyway");
+    check(helper("/tmp/x/w6", 0755) == 0 && setcap("/tmp/x/w6", RUN_AS, sizeof RUN_AS) == 0 && sys(NR_fchownat, AT_FDCWD, "/tmp/x/w6", 0, 0, 0) == 0 && !has_caps("/tmp/x/w6"),
+          "chown takes capabilities away, even to the same owner");
+
+    puts_(failures ? "SOME CHECKS FAILED\n" : "all checks passed\n");
+    return failures;
+}
+
+void cstart(void) { sys(NR_exit_group, cmain()); }
+__asm__(".global _start\n_start:\n bl cstart\n");

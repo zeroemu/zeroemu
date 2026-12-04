@@ -5,6 +5,7 @@
 //! use them are in perm.rs. Kept per process rather than per thread
 //! (bionic, unlike glibc, never relies on per-thread credentials).
 
+use super::perm::{S_ISGID, S_ISUID};
 use super::{Kernel, Thread};
 use crate::arch::Sysno;
 use crate::errno::*;
@@ -110,19 +111,70 @@ impl Creds {
         self.securebits & bit != 0
     }
 
-    /// execve of a file without capabilities or set-id bits: root gets its
-    /// bounding set back (unless SECBIT_NOROOT), everyone else keeps only
-    /// the ambient set (cap_bprm_creds_from_file).
-    pub fn exec(&mut self) {
-        let root = !self.secure(SECURE_NOROOT);
-        let prm = if root && (self.euid == 0 || self.uid == 0) { self.bnd | self.inh } else { 0 };
-        self.suid = self.euid;
-        self.fsuid = self.euid;
-        self.sgid = self.egid;
-        self.fsgid = self.egid;
-        self.prm = prm | self.amb;
-        self.eff = if root && self.euid == 0 { self.prm } else { self.amb };
-        self.securebits &= !SECURE_KEEP_CAPS;
+    /// The credentials execve gives the program it runs from `file`
+    /// (bprm_fill_uid, then cap_bprm_creds_from_file), and whether it is a
+    /// secure exec (AT_SECURE: the dynamic linker then ignores LD_* variables).
+    /// `nnp` is the caller's no_new_privs. Fails as Linux does when the file's
+    /// capabilities are set effective but the bounding set holds back some.
+    pub fn exec(&self, file: &ExecFile, nnp: bool) -> Result<(Creds, bool), i64> {
+        let old = self;
+        let mut new = self.clone();
+        // A set-user-id file runs as its owner, a set-group-id file that its
+        // group can run as its group, unless the mount or no_new_privs says not.
+        if !file.nosuid && !nnp {
+            if file.mode & S_ISUID != 0 {
+                new.euid = file.uid;
+            }
+            if file.mode & (S_ISGID | 0o010) == S_ISGID | 0o010 {
+                new.egid = file.gid;
+            }
+        }
+        // pP' = (X & fP) | (pI & fI), and the file's effective bit.
+        let caps = file.caps.filter(|_| !file.nosuid);
+        let mut effective = false;
+        new.prm = 0;
+        if let Some(fc) = caps {
+            effective = fc.eff;
+            new.prm = old.bnd & fc.prm | old.inh & fc.inh;
+            // A program that expects its capabilities in force and wouldn't
+            // get them all isn't run.
+            if fc.eff && fc.prm & !new.prm != 0 {
+                return Err(EPERM);
+            }
+        }
+        // Root's compatibility rule (handle_privileged_root): a real or effective
+        // uid of 0 has every capability the bounding and inheritable sets allow,
+        // and an effective uid of 0 has them in force. Not for a set-user-id-root
+        // file that also has capabilities, run by someone else.
+        if !old.secure(SECURE_NOROOT) && !(caps.is_some() && new.uid != 0 && new.euid == 0) {
+            if new.euid == 0 || new.uid == 0 {
+                new.prm = old.bnd | old.inh;
+            }
+            if new.euid == 0 {
+                effective = true;
+            }
+        }
+        let setid = new.euid != old.uid || new.egid != old.gid;
+        // With no_new_privs, nothing is gained: the ids stay the real ones and
+        // the permitted set stays inside the old one. (Without ptrace, nothing
+        // else makes an exec unsafe here.)
+        if nnp && (setid || new.prm & !old.prm != 0) {
+            new.euid = new.uid;
+            new.egid = new.gid;
+            new.prm &= old.prm;
+        }
+        new.suid = new.euid;
+        new.fsuid = new.euid;
+        new.sgid = new.egid;
+        new.fsgid = new.egid;
+        if caps.is_some() || setid {
+            new.amb = 0;
+        }
+        new.prm |= new.amb;
+        new.eff = if effective { new.prm } else { new.amb };
+        new.securebits &= !SECURE_KEEP_CAPS;
+        let secure = setid || new.uid != 0 && (effective || new.prm & !new.amb != 0);
+        Ok((new, secure))
     }
 
     /// What a [res]uid change does to the capability sets (cap_emulate_setxuid).
@@ -173,6 +225,59 @@ impl Creds {
     /// we hold CAP_SYS_NICE. setpriority, ioprio_set and the schedulers share it.
     pub fn safe_nice(&self, target: &Creds) -> bool {
         target.prm & !self.prm == 0 || self.capable(CAP_SYS_NICE)
+    }
+}
+
+/// What execve takes from the file it runs: owner, group and mode for the
+/// set-id bits, its capabilities, and whether its mount is nosuid.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExecFile {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u32,
+    pub caps: Option<FileCaps>,
+    pub nosuid: bool,
+}
+
+/// A file's capabilities (security.capability).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileCaps {
+    pub prm: u64,
+    pub inh: u64,
+    /// In force from the start, rather than only permitted.
+    pub eff: bool,
+}
+
+impl FileCaps {
+    /// The attribute's value as get_vfs_caps_from_disk reads it: a le32 of
+    /// revision and flags, then (permitted, inheritable) le32 pairs, one for
+    /// revision 1 and two for 2 and 3, and for 3 the root uid of the user
+    /// namespace they belong to. Caps for another namespace's root are none
+    /// here, as there is only the first. A wrong size or revision fails execve.
+    pub fn parse(v: &[u8]) -> Result<Option<FileCaps>, i64> {
+        const REVISION_MASK: u32 = 0xff00_0000;
+        const FLAGS_EFFECTIVE: u32 = 1;
+        // Linux reads it into a buffer of revision 3's size.
+        if v.len() > 24 {
+            return Err(ERANGE);
+        }
+        let word = |i: usize| v.get(i * 4..i * 4 + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        let magic = word(0).ok_or(EINVAL)?;
+        let words = match (magic & REVISION_MASK) >> 24 {
+            1 if v.len() == 12 => 1,
+            2 if v.len() == 20 => 2,
+            3 if v.len() == 24 => 2,
+            _ => return Err(EINVAL),
+        };
+        if magic & REVISION_MASK == 0x0300_0000 && word(5) != Some(0) {
+            return Ok(None);
+        }
+        let (mut prm, mut inh) = (0u64, 0u64);
+        for i in 0..words {
+            prm |= (word(1 + 2 * i).unwrap() as u64) << (32 * i);
+            inh |= (word(2 + 2 * i).unwrap() as u64) << (32 * i);
+        }
+        Ok(Some(FileCaps { prm: prm & CAP_ALL, inh: inh & CAP_ALL, eff: magic & FLAGS_EFFECTIVE != 0 }))
     }
 }
 
@@ -259,15 +364,17 @@ impl Kernel {
     }
 
     /// commit_creds: gaining caps or changing identity makes the process
-    /// non-dumpable and clears the caller's parent-death signal. The
+    /// dumpable only as fs.suid_dumpable says (0, not at all, unless changed)
+    /// and clears the caller's parent-death signal. The
     /// dumpable bit is stored before the new ids are published, so a
     /// process_vm reader that observes the new ids also observes it
     /// (a reader samples creds, then dumpable).
     fn commit(&self, t: &Thread, new: Creds) {
+        let suid_dumpable = self.sysctl.get("fs/suid_dumpable").trim().parse().unwrap_or(0);
         let mut c = t.proc.creds.lock().unwrap();
         let changed = c.euid != new.euid || c.egid != new.egid || c.fsuid != new.fsuid || c.fsgid != new.fsgid || new.prm & !c.prm != 0;
         if changed {
-            t.proc.attrs.lock().unwrap().dumpable = 0;
+            t.proc.attrs.lock().unwrap().dumpable = suid_dumpable;
             t.attrs.lock().unwrap().pdeathsig = 0;
         }
         *c = new;
@@ -532,17 +639,99 @@ mod tests {
         assert_eq!(c.eff, CAP_ALL);
     }
 
+    fn run(c: &Creds, file: &ExecFile) -> Creds {
+        c.exec(file, false).unwrap().0
+    }
+
     #[test]
     fn exec_recomputes_capabilities() {
-        let mut root = Creds { bnd: CAP_ALL & !(1 << CAP_SYS_BOOT), ..Creds::root() };
-        root.exec();
+        let plain = ExecFile::default();
+        let root = run(&Creds { bnd: CAP_ALL & !(1 << CAP_SYS_BOOT), ..Creds::root() }, &plain);
         assert_eq!((root.prm, root.eff), (CAP_ALL & !(1 << CAP_SYS_BOOT), CAP_ALL & !(1 << CAP_SYS_BOOT)));
-        let mut u = Creds { inh: 1 << 10, amb: 1 << 10, prm: 1 << 10 | 1 << 12, ..user(1000) };
-        u.exec();
+        let u = run(&Creds { inh: 1 << 10, amb: 1 << 10, prm: 1 << 10 | 1 << 12, ..user(1000) }, &plain);
         assert_eq!((u.prm, u.eff, u.amb), (1 << 10, 1 << 10, 1 << 10));
-        let mut noroot = Creds { securebits: SECURE_NOROOT, ..Creds::root() };
-        noroot.exec();
+        let noroot = run(&Creds { securebits: SECURE_NOROOT, ..Creds::root() }, &plain);
         assert_eq!((noroot.prm, noroot.eff), (0, 0));
+    }
+
+    /// run-as as Android builds it: CAP_SETUID and CAP_SETGID, effective.
+    const RUN_AS: [u8; 20] = [1, 0, 0, 2, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+    #[test]
+    fn file_capabilities_are_read_as_linux_reads_them() {
+        let setids = 1 << CAP_SETUID | 1 << CAP_SETGID;
+        assert_eq!(FileCaps::parse(&RUN_AS), Ok(Some(FileCaps { prm: setids, inh: 0, eff: true })));
+        // revision 1: one word each; revision 3: root of the first namespace only
+        assert_eq!(FileCaps::parse(&[0, 0, 0, 1, 0x20, 0, 0, 0, 4, 0, 0, 0]), Ok(Some(FileCaps { prm: 0x20, inh: 4, eff: false })));
+        let mut v3 = [0u8; 24];
+        v3[..20].copy_from_slice(&RUN_AS);
+        v3[3] = 3;
+        assert_eq!(FileCaps::parse(&v3).unwrap().unwrap().prm, setids);
+        v3[20] = 1;
+        assert_eq!(FileCaps::parse(&v3), Ok(None));
+        // high bits past the last capability are dropped
+        let mut high = RUN_AS;
+        high[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert_eq!(FileCaps::parse(&high).unwrap().unwrap().prm, setids | CAP_ALL & !0xffff_ffff);
+        assert_eq!(FileCaps::parse(&RUN_AS[..12]), Err(EINVAL));
+        assert_eq!(FileCaps::parse(&[1, 0, 0]), Err(EINVAL));
+        assert_eq!(FileCaps::parse(&[0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, 0]), Err(EINVAL));
+        assert_eq!(FileCaps::parse(&[0; 28]), Err(ERANGE));
+    }
+
+    #[test]
+    fn file_capabilities_give_a_shell_run_as() {
+        let caps = FileCaps::parse(&RUN_AS).unwrap();
+        let run_as = ExecFile { uid: 0, gid: 2000, mode: 0o750, caps, nosuid: false };
+        let shell = Creds { gid: 2000, egid: 2000, sgid: 2000, fsgid: 2000, ..user(2000) };
+        let setids = 1 << CAP_SETUID | 1 << CAP_SETGID;
+        let (c, secure) = shell.exec(&run_as, false).unwrap();
+        assert_eq!((c.prm, c.eff, c.euid, secure), (setids, setids, 2000, true));
+        // ambient capabilities don't survive a file with its own
+        let (c, _) = Creds { inh: 1 << 10, amb: 1 << 10, prm: 1 << 10, ..shell.clone() }.exec(&run_as, false).unwrap();
+        assert_eq!((c.prm, c.amb), (setids, 0));
+        // not on a nosuid mount, nor with no_new_privs
+        let (c, secure) = shell.exec(&ExecFile { nosuid: true, ..run_as }, false).unwrap();
+        assert_eq!((c.prm, c.eff, secure), (0, 0, false));
+        // the file's effective bit still makes it a secure exec
+        let (c, secure) = shell.exec(&run_as, true).unwrap();
+        assert_eq!((c.prm, c.eff, secure), (0, 0, true));
+        // effective, but the bounding set holds one back: not run at all
+        let held = Creds { bnd: CAP_ALL & !(1 << CAP_SETGID), ..shell.clone() };
+        assert_eq!(held.exec(&run_as, false), Err(EPERM));
+        // only permitted: run, with what the bounding set allows
+        let permitted = ExecFile { caps: caps.map(|c| FileCaps { eff: false, ..c }), ..run_as };
+        let (c, secure) = held.exec(&permitted, false).unwrap();
+        assert_eq!((c.prm, c.eff, secure), (1 << CAP_SETUID, 0, true));
+        // root keeps everything; the file's caps add nothing
+        let (c, secure) = Creds::root().exec(&run_as, false).unwrap();
+        assert_eq!((c.prm, c.eff, secure), (CAP_ALL, CAP_ALL, false));
+    }
+
+    #[test]
+    fn set_id_files_run_as_their_owner() {
+        let app = Creds { gid: 10100, egid: 10100, sgid: 10100, fsgid: 10100, ..user(10100) };
+        let su = ExecFile { uid: 0, gid: 0, mode: 0o4755, caps: None, nosuid: false };
+        let (c, secure) = app.exec(&su, false).unwrap();
+        assert_eq!((c.uid, c.euid, c.suid, c.fsuid, c.prm, c.eff, secure), (10100, 0, 0, 0, CAP_ALL, CAP_ALL, true));
+        // set-group-id needs group execute (otherwise it means mandatory locking)
+        let sgid = ExecFile { uid: 1000, gid: 1007, mode: 0o2755, ..su };
+        let (c, _) = app.exec(&sgid, false).unwrap();
+        assert_eq!((c.euid, c.egid, c.sgid), (10100, 1007, 1007));
+        let (c, _) = app.exec(&ExecFile { mode: 0o2745, ..sgid }, false).unwrap();
+        assert_eq!(c.egid, 10100);
+        for (file, nnp) in [(ExecFile { nosuid: true, ..su }, false), (su, true)] {
+            let (c, secure) = app.exec(&file, nnp).unwrap();
+            assert_eq!((c.euid, c.prm, secure), (10100, 0, false));
+        }
+        // set-user-id root with capabilities, run by someone else: just the caps
+        let both = ExecFile { caps: FileCaps::parse(&RUN_AS).unwrap(), ..su };
+        let (c, _) = app.exec(&both, false).unwrap();
+        assert_eq!((c.euid, c.prm), (0, 1 << CAP_SETUID | 1 << CAP_SETGID));
+        // a process whose ids already differ loses its ambient set
+        let mixed = Creds { euid: 1000, inh: 1 << 10, amb: 1 << 10, prm: 1 << 10, ..app.clone() };
+        let (c, secure) = mixed.exec(&ExecFile::default(), false).unwrap();
+        assert_eq!((c.suid, c.amb, secure), (1000, 0, true));
     }
 
     #[test]

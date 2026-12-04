@@ -2,12 +2,13 @@
 //! enforced), resource limits, personality, host and domain names, reboot,
 //! and process_vm_readv/writev.
 
-use super::creds::{CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_PTRACE, CAP_SYS_RESOURCE};
+use super::creds::{CAP_SYS_ADMIN, CAP_SYS_BOOT, CAP_SYS_PTRACE, CAP_SYS_RESOURCE, Creds};
 use super::{Kernel, Process, Thread};
 use crate::arch::{Arch, Sysno};
 use crate::errno::*;
 use crate::mm::STACK_SIZE;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 pub const RLIMIT_NOFILE: usize = 7;
 pub const RLIMIT_NICE: usize = 13;
@@ -552,13 +553,21 @@ impl Kernel {
             (iovs(local)?, iovs(remote)?)
         };
         let target = self.live_process(pid).ok_or(ESRCH)?;
+        // The image the check below lets us into: an execve after it (which may
+        // give the target more privilege) ends the transfer, as Linux's pins the
+        // mm it checked.
+        let image = target.execs.load(Ordering::Acquire);
         if !Arc::ptr_eq(&target, &t.proc) {
             let me = self.creds(t);
             let c = target.creds.lock().unwrap().clone();
-            if !me.capable(CAP_SYS_PTRACE) && !(me.same_real_ids(&c) && target.attrs.lock().unwrap().dumpable == 1) {
+            // __ptrace_may_access: the same ids and a dumpable target, then
+            // cap_ptrace_access_check: nothing permitted to it that isn't to us.
+            let peer = me.same_real_ids(&c) && target.attrs.lock().unwrap().dumpable == 1 && c.prm & !me.prm == 0;
+            if !me.capable(CAP_SYS_PTRACE) && !peer {
                 return Err(EPERM);
             }
         }
+        let same_image = |p: &Process| p.execs.load(Ordering::Acquire) == image;
         let mut done = 0u64;
         let (mut li, mut loff) = (0, 0);
         let mut failed = false;
@@ -572,9 +581,22 @@ impl Kernel {
                 let Some(&(laddr, llen)) = liov.get(li) else { break 'outer };
                 let n = (rlen - roff).min(llen - loff).min(VM_CHUNK);
                 let (from, to) = if write { ((&t.proc, laddr + loff), (&target, raddr + roff)) } else { ((&target, raddr + roff), (&t.proc, laddr + loff)) };
-                // Two statements: the two address spaces may be the same one.
-                let data = from.0.mm.lock().unwrap().as_mut().ok_or(ESRCH).and_then(|mm| mm.read_vec(from.1, n as usize));
-                let ok = data.and_then(|d| to.0.mm.lock().unwrap().as_mut().ok_or(ESRCH).and_then(|mm| mm.write(to.1, &d)));
+                // Two statements: the two address spaces may be the same one. The
+                // target's count is read under its mm lock, which execve holds to
+                // replace the image and count it.
+                let take = |p: &Arc<Process>, at: u64, data: Option<&[u8]>| -> Result<Vec<u8>, i64> {
+                    let mut g = p.mm.lock().unwrap();
+                    if Arc::ptr_eq(p, &target) && !same_image(p) {
+                        return Err(ESRCH);
+                    }
+                    let mm = g.as_mut().ok_or(ESRCH)?;
+                    match data {
+                        Some(d) => mm.write(at, d).map(|_| Vec::new()),
+                        None => mm.read_vec(at, n as usize),
+                    }
+                };
+                let data = take(from.0, from.1, None);
+                let ok = data.and_then(|d| take(to.0, to.1, Some(&d)));
                 if ok.is_err() {
                     failed = true;
                     break 'outer;
@@ -587,17 +609,29 @@ impl Kernel {
         if done == 0 && failed { Err(EFAULT) } else { Ok(done as i64) }
     }
 
-    /// execve's effect on identity and per-thread state (no file caps, no set-id bits).
-    pub(super) fn exec_attrs(&self, t: &Thread, path: &str) {
-        let same = {
-            let mut c = t.proc.creds.lock().unwrap();
-            c.exec();
-            c.euid == c.uid && c.egid == c.gid
-        };
+    /// execve's effect on identity and per-thread state: the credentials
+    /// load_program worked out (`secure` if set-id or capabilities were gained).
+    /// As in begin_new_exec and commit_creds, a process that ran with effective
+    /// ids other than its real ones, whose effective or filesystem ids change,
+    /// or that gains capabilities, is dumpable only as fs.suid_dumpable says,
+    /// so its old peers can't read it; a change, or a secure exec, clears its
+    /// parent-death signal. Dumpable is stored before the new ids are
+    /// published, as `commit` does.
+    pub(super) fn exec_attrs(&self, t: &Thread, path: &str, new: Creds, secure: bool) {
+        let suid_dumpable = self.sysctl.get("fs/suid_dumpable").trim().parse().unwrap_or(0);
         {
-            let mut pa = t.proc.attrs.lock().unwrap();
-            pa.execed = true;
-            pa.dumpable = same as u32;
+            let mut c = t.proc.creds.lock().unwrap();
+            let changed = c.euid != new.euid || c.egid != new.egid || c.fsuid != new.fsuid || c.fsgid != new.fsgid || new.prm & !c.prm != 0;
+            let mixed = c.euid != c.uid || c.egid != c.gid;
+            {
+                let mut pa = t.proc.attrs.lock().unwrap();
+                pa.execed = true;
+                pa.dumpable = if mixed || changed { suid_dumpable } else { 1 };
+            }
+            if secure || changed {
+                t.attrs.lock().unwrap().pdeathsig = 0;
+            }
+            *c = new;
         }
         let mut ta = t.attrs.lock().unwrap();
         ta.comm = comm_of(path);

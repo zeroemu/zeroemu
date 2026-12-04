@@ -660,9 +660,8 @@ fn boot_guest(
     let kernel = Kernel::new(hv, vfs, partitions, strace, extras, gpu)?;
     let mut mm = kernel.new_address_space().map_err(|e| format!("address space: errno {e}"))?;
     let (state, exe) = if system.is_some() {
-        kernel
-            .load_program(None, &mut mm, "/", &program, argv, &envp)
-            .map_err(|e| format!("{program}: cannot execute (errno {e})"))?
+        let (state, exe, _) = kernel.load_program(None, &mut mm, "/", &program, argv, &envp).map_err(|e| format!("{program}: cannot execute (errno {e})"))?;
+        (state, exe)
     } else {
         // No image: a freestanding host binary (the test guests).
         let read = |p: &str| std::fs::read(root.join(p.trim_start_matches('/'))).or_else(|_| std::fs::read(p)).map_err(|e| format!("{p}: {e}"));
@@ -678,7 +677,7 @@ fn boot_guest(
             None => (main.entry, 0),
         };
         mm.set_brk_start(main.end);
-        let sp = elf::build_stack(&mut mm, &main, base, &argv, &envp).map_err(|e| format!("stack: errno {e}"))?;
+        let sp = elf::build_stack(&mut mm, &main, base, &argv, &envp, elf::AuxIds::default()).map_err(|e| format!("stack: errno {e}"))?;
         mm.set_name(main.lo, main.end - main.lo, &program);
         (hv::CpuState::new_user(entry, sp), program.clone())
     };

@@ -1356,6 +1356,7 @@ impl Kernel {
             S_IFREG if vfs.writable(&node) => {
                 let file = vfs.mem_file(&node).ok_or(EIO)?;
                 if flags & O_TRUNC != 0 && access != 0 {
+                    self.remove_privs(t, &node, &file)?;
                     file.truncate(0)?;
                 }
                 Kind::Mem(MemOpen {
@@ -1502,7 +1503,40 @@ impl Kernel {
             return Ok(());
         }
         let mode = self.chown_check(t, node, uid, gid)?;
-        vfs.set_attr(node, mode, Some((uid, gid)), None)
+        vfs.set_attr(node, mode, Some((uid, gid)), None)?;
+        // As Linux's chown (ATTR_KILL_PRIV): a file's capabilities don't pass to
+        // its new owner. Only looked for where they can be: asking every
+        // filesystem to remove them would fail chown where they can't
+        // (cgroupfs, sysfs).
+        if vfs.stat(node)?.mode & S_IFMT != S_IFDIR && vfs.getxattr(node, "security.capability").is_ok() {
+            vfs.removexattr(node, "security.capability")?;
+        }
+        Ok(())
+    }
+
+    /// file_remove_privs, before a write or truncate of `node`: set-uid, and
+    /// set-gid with group execute, go unless the writer has CAP_FSETID, and file
+    /// capabilities always go, so new contents don't run with the old file's
+    /// privileges. Nothing to look up for a file without them.
+    fn remove_privs(&self, t: &Thread, node: &Node, file: &crate::tmpfs::MemFile) -> Result<(), i64> {
+        if !file.privileged() {
+            return Ok(());
+        }
+        let vfs = self.vfs()?;
+        let st = vfs.stat(node)?;
+        if !self.creds(t).capable(super::perm::CAP_FSETID) {
+            let mut mode = st.mode & 0o7777 & !super::perm::S_ISUID;
+            if st.mode & 0o010 != 0 {
+                mode &= !super::perm::S_ISGID;
+            }
+            if mode != st.mode & 0o7777 {
+                vfs.set_attr(node, Some(mode), None, None)?;
+            }
+        }
+        if vfs.getxattr(node, "security.capability").is_ok() {
+            vfs.removexattr(node, "security.capability")?;
+        }
+        Ok(())
     }
 
     /// may_linkat with fs.protected_hardlinks: a hard link to someone else's file
@@ -1656,7 +1690,9 @@ impl Kernel {
                     return Err(EISDIR);
                 }
                 self.permission(t, &self.creds(t), &node, &st, super::perm::MAY_WRITE)?;
-                vfs.mem_file(&node).ok_or(EISDIR)?.truncate(a[1])?;
+                let file = vfs.mem_file(&node).ok_or(EISDIR)?;
+                self.remove_privs(t, &node, &file)?;
+                file.truncate(a[1])?;
                 inotify::notify(&node.path, inotify::IN_MODIFY, 0);
                 Ok(0)
             }
@@ -1675,6 +1711,9 @@ impl Kernel {
                     if (a[1] as i64) < 0 {
                         return Err(EINVAL);
                     }
+                    if let Some(n) = &m.node {
+                        self.remove_privs(t, n, &m.file)?;
+                    }
                     m.file.truncate(a[1])?;
                 } else if (a[2] as i64) < 0 || (a[3] as i64) <= 0 {
                     return Err(EINVAL);
@@ -1686,6 +1725,9 @@ impl Kernel {
                     }
                     return Err(EOPNOTSUPP); // punching holes and so on: say so, and they cope
                 } else {
+                    if let Some(n) = &m.node {
+                        self.remove_privs(t, n, &m.file)?;
+                    }
                     m.file.allocate(a[2].saturating_add(a[3]), a[1] & 1 != 0)?; // FALLOC_FL_KEEP_SIZE (1)
                 }
                 if let Some(n) = &m.node {
@@ -2147,6 +2189,11 @@ impl Kernel {
                     && self.vfs()?.readonly(n)
                 {
                     return Err(EROFS);
+                }
+                if let Some(n) = &m.node
+                    && !data.is_empty()
+                {
+                    self.remove_privs(t, n, &m.file)?;
                 }
                 let mut pos = m.pos.lock().unwrap();
                 let append = f.flags.load(Ordering::Relaxed) & O_APPEND != 0;

@@ -171,6 +171,8 @@ impl Kernel {
             cpu_gone: AtomicU64::new(0),
             cpu_children: AtomicU64::new(0),
             started_ns: super::monotonic_ns(),
+            exec_tid: AtomicI32::new(0),
+            execs: AtomicU64::new(0),
         });
         let th = Thread::new(pid, child.clone(), t.mask.load(Ordering::Relaxed), None);
         th.sec.inherit(&t.sec);
@@ -207,14 +209,19 @@ impl Kernel {
         };
         let cmdline = super::cmdline_bytes(&argv);
         let comm_path = path.clone();
-        let (state, exe) = match self.load_program(Some(t), &mut mm, &cwd, &path, argv, &envp) {
+        let (state, exe, creds) = match self.load_program(Some(t), &mut mm, &cwd, &path, argv, &envp) {
             Ok(x) => x,
             Err(e) => return Ret::Value(-e),
         };
 
         // Point of no return: other threads go first, so nothing still runs on
-        // the old page tables when they are freed.
+        // the old page tables when they are freed. Only one thread gets here; one
+        // that comes second is being killed by the first (de_thread's EAGAIN).
+        if t.proc.exec_tid.compare_exchange(0, t.tid, Ordering::AcqRel, Ordering::Acquire).is_err() {
+            return Ret::Value(-EAGAIN);
+        }
         self.exit_group_others(t);
+        t.proc.exec_tid.store(0, Ordering::Release);
         {
             let mut files = t.files();
             files.set_traced(super::files::fd_trace_wanted(&exe).then_some(t.proc.pid));
@@ -225,7 +232,9 @@ impl Kernel {
         *t.altstack.lock().unwrap() = (0, 0, super::signal::SS_DISABLE);
         *t.proc.exe.lock().unwrap() = exe;
         *t.proc.cmdline.lock().unwrap() = cmdline;
-        self.exec_attrs(t, &comm_path);
+        if let Some((creds, secure)) = creds {
+            self.exec_attrs(t, &comm_path, creds, secure);
+        }
         if let Some(vfs) = self.vfs.as_deref() {
             self.selinux.exec(t, vfs, &cwd, &path);
         }
@@ -233,7 +242,11 @@ impl Kernel {
         vcpu.set_state(&state);
         // A flush this thread already asked for counts against these numbers.
         mm.replace_tlb(&t.proc.mm());
-        let old = t.proc.mm.lock().unwrap().replace(mm);
+        let old = {
+            let mut cur = t.proc.mm.lock().unwrap();
+            t.proc.execs.fetch_add(1, Ordering::AcqRel);
+            cur.replace(mm)
+        };
         drop(old);
         Ret::NoReturn
     }
@@ -253,10 +266,11 @@ impl Kernel {
     }
 
     /// Loads `path` (an ELF or a `#!` script) into `mm` and builds its stack.
-    /// Returns the initial register state and the executable's path. `who`, the
-    /// thread calling execve, is held to its permissions; zeroemu's own first
-    /// program isn't.
-    pub fn load_program(&self, who: Option<&Thread>, mm: &mut AddressSpace, cwd: &str, path: &str, mut argv: Vec<String>, envp: &[String]) -> Result<(CpuState, String), i64> {
+    /// Returns the initial register state, the executable's path, and for
+    /// `who`, the thread calling execve, the credentials the program gets and
+    /// whether the exec is a secure one. `who` is held to its permissions;
+    /// zeroemu's own first program isn't, and runs as root.
+    pub fn load_program(&self, who: Option<&Thread>, mm: &mut AddressSpace, cwd: &str, path: &str, mut argv: Vec<String>, envp: &[String]) -> Result<(CpuState, String, Option<(Creds, bool)>), i64> {
         let vfs = self.vfs.as_deref().ok_or(ENOENT)?;
         // open_exec: the walk, a regular file, then noexec and the x bits.
         let open_exec = |base: &str, path: &str| -> Result<Node, i64> {
@@ -312,15 +326,45 @@ impl Kernel {
                 }
                 None => (main.entry, 0),
             };
+            // The program's own file decides the new credentials, not a script
+            // that named it nor its dynamic linker. After the loader has taken the
+            // file and its interpreter, as Linux's does, so those errors come
+            // first; still before execve's point of no return, as a file whose
+            // capabilities can't all be had isn't run.
+            let creds = match who {
+                Some(t) => Some(self.exec_creds(t, vfs, &node)?),
+                None => None,
+            };
+            let ids = creds.as_ref().map_or_else(elf::AuxIds::default, |(c, secure)| elf::AuxIds { uid: c.uid, euid: c.euid, gid: c.gid, egid: c.egid, secure: *secure });
             mm.set_brk_start(main.end);
-            let sp = elf::build_stack(mm, &main, base, &argv, envp)?;
+            let sp = elf::build_stack(mm, &main, base, &argv, envp, ids)?;
             mm.set_name(main.lo, main.end - main.lo, &node.path);
             if let Some((lo, end, name)) = interp_range {
                 mm.set_name(lo, end - lo, &name);
             }
-            return Ok((CpuState::new_user(entry, sp), node.path));
+            return Ok((CpuState::new_user(entry, sp), node.path, creds));
         }
         Err(ELOOP)
+    }
+
+    /// The credentials execve of `node` gives `t`'s process: its set-id bits
+    /// and capabilities, unless its mount is nosuid. A file without
+    /// security.capability, or on a filesystem without attributes, has none.
+    fn exec_creds(&self, t: &Thread, vfs: &crate::vfs::Vfs, node: &Node) -> Result<(Creds, bool), i64> {
+        let st = vfs.stat(node)?;
+        let nosuid = vfs.mount_flags(node) & crate::vfs::MS_NOSUID != 0;
+        let caps = if nosuid {
+            None
+        } else {
+            match vfs.getxattr(node, "security.capability") {
+                Ok(v) => super::creds::FileCaps::parse(&v)?,
+                Err(e) if e == ENODATA || e == EOPNOTSUPP => None,
+                Err(e) => return Err(e),
+            }
+        };
+        let file = super::creds::ExecFile { uid: st.uid, gid: st.gid, mode: st.mode, caps, nosuid };
+        let nnp = t.attrs.lock().unwrap().no_new_privs;
+        self.creds(t).exec(&file, nnp)
     }
 
     pub(super) fn sys_wait4(&self, t: &Thread, pid: i32, status: u64, options: u64, rusage: u64) -> i64 {

@@ -678,6 +678,13 @@ pub struct Process {
     pub cpu_children: AtomicU64,
     /// When it was made: guest CLOCK_MONOTONIC, ns.
     pub started_ns: u64,
+    /// The thread past execve's point of no return, or 0: two threads that both
+    /// get there would otherwise each wait for the other to go.
+    pub exec_tid: AtomicI32,
+    /// How many times it has replaced its address space by execve, counted under
+    /// the `mm` lock: process_vm checks a target's permissions once, then stops
+    /// if the image it was let into is gone.
+    pub execs: AtomicU64,
 }
 
 pub struct Thread {
@@ -1782,6 +1789,8 @@ impl Kernel {
             cpu_gone: AtomicU64::new(0),
             cpu_children: AtomicU64::new(0),
             started_ns: monotonic_ns(),
+            exec_tid: AtomicI32::new(0),
+            execs: AtomicU64::new(0),
         });
         self.root_pid.store(pid, Ordering::Relaxed);
         self.procs.lock().unwrap().insert(pid, proc.clone());

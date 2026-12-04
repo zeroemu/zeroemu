@@ -192,7 +192,19 @@ const AT_EXECFN: u64 = 31;
 const AT_SYSINFO_EHDR: u64 = 33;
 
 /// Maps the main stack and lays out argc/argv/envp/auxv; returns the initial SP.
-pub fn build_stack(mm: &mut AddressSpace, main: &Image, interp_base: u64, argv: &[String], envp: &[String]) -> Result<u64, i64> {
+/// What the auxiliary vector tells a program about who runs it: its real and
+/// effective ids, and whether the exec was a secure one (set-id or capabilities
+/// gained), after which bionic's linker ignores LD_* variables.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AuxIds {
+    pub uid: u32,
+    pub euid: u32,
+    pub gid: u32,
+    pub egid: u32,
+    pub secure: bool,
+}
+
+pub fn build_stack(mm: &mut AddressSpace, main: &Image, interp_base: u64, argv: &[String], envp: &[String], ids: AuxIds) -> Result<u64, i64> {
     mm.map(Placement::Fixed(STACK_TOP - STACK_SIZE), STACK_SIZE, PROT_READ | PROT_WRITE, Backing::Anon)?;
     let mut sp = STACK_TOP;
     let mut push_bytes = |mm: &mut AddressSpace, data: &[u8]| -> Result<u64, i64> {
@@ -232,15 +244,15 @@ pub fn build_stack(mm: &mut AddressSpace, main: &Image, interp_base: u64, argv: 
         (AT_PAGESZ, 4096),
         (AT_BASE, interp_base),
         (AT_ENTRY, main.entry),
-        (AT_UID, 0),
-        (AT_EUID, 0),
-        (AT_GID, 0),
-        (AT_EGID, 0),
+        (AT_UID, ids.uid as u64),
+        (AT_EUID, ids.euid as u64),
+        (AT_GID, ids.gid as u64),
+        (AT_EGID, ids.egid as u64),
         (AT_PLATFORM, platform),
         (AT_HWCAP, Arch::HOST.hwcap()),
         (AT_HWCAP2, 0),
         (AT_CLKTCK, 100),
-        (AT_SECURE, 0),
+        (AT_SECURE, ids.secure as u64),
         (AT_RANDOM, random),
         (AT_EXECFN, execfn),
         (AT_NULL, 0),

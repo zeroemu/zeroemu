@@ -681,9 +681,10 @@ pub struct Process {
     /// The thread past execve's point of no return, or 0: two threads that both
     /// get there would otherwise each wait for the other to go.
     pub exec_tid: AtomicI32,
-    /// How many times it has replaced its address space by execve, counted under
-    /// the `mm` lock: process_vm checks a target's permissions once, then stops
-    /// if the image it was let into is gone.
+    /// Twice the number of execves it has done, counted under the `mm` lock: odd
+    /// from when an execve starts publishing its credentials until its new image
+    /// is in place. process_vm checks a target's permissions at an even count,
+    /// then stops if the count moves (a seqlock).
     pub execs: AtomicU64,
 }
 

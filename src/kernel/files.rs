@@ -1355,7 +1355,9 @@ impl Kernel {
             S_IFREG if vfs.write_ok(&node) => Kind::Node(NodeFile::open(vfs, node, stat, access != 0)),
             S_IFREG if vfs.writable(&node) => {
                 let file = vfs.mem_file(&node).ok_or(EIO)?;
-                if flags & O_TRUNC != 0 && access != 0 {
+                // O_RDONLY | O_TRUNC truncates too, as on Linux: may_open asked
+                // for write permission.
+                if flags & O_TRUNC != 0 {
                     self.remove_privs(t, &node, &file)?;
                     file.truncate(0)?;
                 }
@@ -1503,40 +1505,52 @@ impl Kernel {
             return Ok(());
         }
         let mode = self.chown_check(t, node, uid, gid)?;
-        vfs.set_attr(node, mode, Some((uid, gid)), None)?;
         // As Linux's chown (ATTR_KILL_PRIV): a file's capabilities don't pass to
-        // its new owner. Only looked for where they can be: asking every
-        // filesystem to remove them would fail chown where they can't
-        // (cgroupfs, sysfs).
+        // its new owner, so they go before the owner changes. Only looked for where
+        // they can be: asking every filesystem to remove them would fail chown
+        // where they can't (cgroupfs, sysfs).
         if vfs.stat(node)?.mode & S_IFMT != S_IFDIR && vfs.getxattr(node, "security.capability").is_ok() {
-            vfs.removexattr(node, "security.capability")?;
+            match vfs.removexattr(node, "security.capability") {
+                Ok(()) | Err(ENODATA) => {}
+                Err(e) => return Err(e),
+            }
         }
-        Ok(())
+        vfs.set_attr(node, mode, Some((uid, gid)), None)
     }
 
-    /// file_remove_privs, before a write or truncate of `node`: set-uid, and
-    /// set-gid with group execute, go unless the writer has CAP_FSETID, and file
-    /// capabilities always go, so new contents don't run with the old file's
-    /// privileges. Nothing to look up for a file without them.
+    /// file_remove_privs, when `node` is written or truncated: unless the writer
+    /// has CAP_FSETID, set-uid goes, and set-gid if the file's group can run it or
+    /// the writer isn't in that group (setattr_should_drop_suidgid); file
+    /// capabilities always go. So new contents don't run with the old file's
+    /// privileges. Nothing to look up for a file without them (tmpfs keeps
+    /// track). Another writer may have taken them already; and a file whose
+    /// last name is gone can't be run by name, while its descriptors still
+    /// write it.
     fn remove_privs(&self, t: &Thread, node: &Node, file: &crate::tmpfs::MemFile) -> Result<(), i64> {
         if !file.privileged() {
             return Ok(());
         }
+        let gone = |r: Result<(), i64>| match r {
+            Err(ENOENT) | Err(ENODATA) => Ok(()),
+            r => r,
+        };
         let vfs = self.vfs()?;
-        let st = vfs.stat(node)?;
-        if !self.creds(t).capable(super::perm::CAP_FSETID) {
+        let st = match vfs.stat(node) {
+            Err(ENOENT) => return Ok(()),
+            r => r?,
+        };
+        let c = self.creds(t);
+        if !c.capable(super::perm::CAP_FSETID) {
             let mut mode = st.mode & 0o7777 & !super::perm::S_ISUID;
-            if st.mode & 0o010 != 0 {
+            if st.mode & 0o010 != 0 || !c.in_group(st.gid) {
                 mode &= !super::perm::S_ISGID;
             }
             if mode != st.mode & 0o7777 {
-                vfs.set_attr(node, Some(mode), None, None)?;
+                gone(vfs.set_attr(node, Some(mode), None, None))?;
             }
         }
-        if vfs.getxattr(node, "security.capability").is_ok() {
-            vfs.removexattr(node, "security.capability")?;
-        }
-        Ok(())
+        // Only tmpfs files get here, which can always hold the attribute.
+        gone(vfs.removexattr(node, "security.capability"))
     }
 
     /// may_linkat with fs.protected_hardlinks: a hard link to someone else's file
@@ -1725,10 +1739,11 @@ impl Kernel {
                     }
                     return Err(EOPNOTSUPP); // punching holes and so on: say so, and they cope
                 } else {
+                    m.file.allocate(a[2].saturating_add(a[3]), a[1] & 1 != 0)?; // FALLOC_FL_KEEP_SIZE (1)
+                    // After it succeeds, as shmem_fallocate calls file_modified.
                     if let Some(n) = &m.node {
                         self.remove_privs(t, n, &m.file)?;
                     }
-                    m.file.allocate(a[2].saturating_add(a[3]), a[1] & 1 != 0)?; // FALLOC_FL_KEEP_SIZE (1)
                 }
                 if let Some(n) = &m.node {
                     inotify::notify(&n.path, inotify::IN_MODIFY, 0);
@@ -2190,6 +2205,10 @@ impl Kernel {
                 {
                     return Err(EROFS);
                 }
+                // Before the write, and again after it: there is no inode lock
+                // to hold across both, and privileges given while the data went in
+                // mustn't apply to it. Ones given after the second look stay, as
+                // Linux keeps those given after a write.
                 if let Some(n) = &m.node
                     && !data.is_empty()
                 {
@@ -2205,6 +2224,12 @@ impl Kernel {
                 let n = m.file.write_at(off, &data)?;
                 if at.is_none() {
                     *pos = off + n as u64;
+                }
+                drop(pos);
+                if let Some(node) = &m.node
+                    && n > 0
+                {
+                    let _ = self.remove_privs(t, node, &m.file);
                 }
                 if let Some(node) = &m.node {
                     inotify::notify(&node.path, inotify::IN_MODIFY, 0);

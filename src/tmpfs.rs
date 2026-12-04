@@ -72,8 +72,8 @@ pub struct MemFile {
     /// When its contents last changed, in seconds: here and not on the node, since
     /// those who write it hold the file and not its name.
     mtime: AtomicU64,
-    /// Whether its node is set-uid, set-gid with group execute, or has
-    /// capabilities, which a write must take away first (Linux's S_NOSEC, the
+    /// Whether its node is set-uid or set-gid or has capabilities, which a write
+    /// may have to take away first (Linux's S_NOSEC, the
     /// other way round): writes to every other file needn't look at the node.
     privs: AtomicBool,
 }
@@ -279,11 +279,11 @@ struct Node {
 }
 
 impl Node {
-    /// Tells its file whether it is set-uid, set-gid with group execute, or has
-    /// capabilities; called wherever a mode or attribute is set.
+    /// Tells its file whether it is set-uid or set-gid or has capabilities, which
+    /// a write may have to take away; called wherever a mode or attribute is set.
     fn note_privs(&self) {
         if let Kind::File(f) = &self.kind {
-            let setid = self.mode & 0o4000 != 0 || self.mode & 0o2010 == 0o2010;
+            let setid = self.mode & 0o6000 != 0;
             f.privs.store(setid || self.xattrs.get("security.capability").is_ok(), Ordering::Release);
         }
     }

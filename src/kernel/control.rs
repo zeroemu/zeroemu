@@ -556,7 +556,16 @@ impl Kernel {
         // The image the check below lets us into: an execve after it (which may
         // give the target more privilege) ends the transfer, as Linux's pins the
         // mm it checked.
-        let image = target.execs.load(Ordering::Acquire);
+        // An odd count is an execve between publishing its credentials and
+        // putting the new image in place: wait for it to finish.
+        let image = loop {
+            let n = target.execs.load(Ordering::Acquire);
+            if n % 2 == 0 {
+                break n;
+            }
+            super::vcpus::blocking();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        };
         if !Arc::ptr_eq(&target, &t.proc) {
             let me = self.creds(t);
             let c = target.creds.lock().unwrap().clone();

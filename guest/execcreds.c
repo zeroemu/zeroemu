@@ -15,6 +15,7 @@ typedef unsigned int u32;
 #define NR_setxattr 5
 #define NR_getxattr 8
 #define NR_mkdirat 34
+#define NR_unlinkat 35
 #define NR_mount 40
 #define NR_ftruncate 46
 #define NR_fchmodat 53
@@ -33,6 +34,7 @@ typedef unsigned int u32;
 #define NR_execve 221
 #define NR_wait4 260
 #define AT_FDCWD -100
+#define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2
 #define O_CREAT 0100
@@ -95,12 +97,14 @@ static int has_caps(const char *p) {
 }
 struct stat { u64 dev, ino; u32 mode, nlink, uid, gid; u64 rdev, pad; i64 size; int blksize, pad2; i64 blocks, at[2], mt[2], ct[2]; u32 unused[2]; };
 static u32 mode_of(const char *p) { struct stat st; memset(&st, 0, sizeof st); sys(NR_newfstatat, AT_FDCWD, p, &st, 0); return st.mode & 07777; }
+static i64 size_of(const char *p) { struct stat st; memset(&st, 0, sizeof st); st.size = -1; sys(NR_newfstatat, AT_FDCWD, p, &st, 0); return st.size; }
 
 enum { AS_ROOT = 1, NNP = 2, NO_SETGID = 4 };
-enum { EXEC, WRITE, TRUNCATE, OPEN_TRUNC };
+enum { EXEC, WRITE, TRUNCATE, OPEN_TRUNC, READ_TRUNC, WRITE_UNLINKED };
 
 // In a child: drops to uid and gid 10001 (no capabilities left) unless AS_ROOT,
-// then does `op` to `path` (a write appends, so a program still runs after). Returns the child's exit status: for EXEC the
+// then does `op` to `path` (a write appends, so a program still runs after;
+// WRITE_UNLINKED removes the file's only name between opening and writing it). Returns the child's exit status: for EXEC the
 // program's, or 200 + errno if execve failed; for the others 0 if it worked.
 static int child(int op, const char *path, int flags) {
     i64 pid = sys(NR_clone, 17 /* SIGCHLD */, 0, 0, 0, 0);
@@ -115,9 +119,11 @@ static int child(int op, const char *path, int flags) {
             i64 r = sys(NR_execve, path, argv, envp);
             sys(NR_exit_group, 200 + (-r & 0x3f));
         }
-        i64 fd = sys(NR_openat, AT_FDCWD, path, (op == OPEN_TRUNC ? O_WRONLY | O_TRUNC : op == WRITE ? O_WRONLY | O_APPEND : O_WRONLY) | O_CLOEXEC, 0);
+        i64 how = op == OPEN_TRUNC ? O_WRONLY | O_TRUNC : op == READ_TRUNC ? O_RDONLY | O_TRUNC : op == TRUNCATE ? O_WRONLY : O_WRONLY | O_APPEND;
+        i64 fd = sys(NR_openat, AT_FDCWD, path, how | O_CLOEXEC, 0);
         if (fd < 0) sys(NR_exit_group, 98);
-        i64 r = op == WRITE ? sys(NR_write, fd, "x", 1) - 1 : op == TRUNCATE ? sys(NR_ftruncate, fd, 0) : 0;
+        if (op == WRITE_UNLINKED && sys(NR_unlinkat, AT_FDCWD, path, 0)) sys(NR_exit_group, 96);
+        i64 r = op == WRITE || op == WRITE_UNLINKED ? sys(NR_write, fd, "x", 1) - 1 : op == TRUNCATE ? sys(NR_ftruncate, fd, 0) : 0;
         sys(NR_exit_group, r ? 97 : 0);
     }
     int st = 0;
@@ -168,8 +174,16 @@ static int cmain(void) {
     check(mode_of("/tmp/x/w1") == 0777 && !has_caps("/tmp/x/w1"), "... and it is no longer set-uid nor has capabilities");
     check(run("/tmp/x/w1", 0) == 16, "... so it runs with nothing");
     check(helper("/tmp/x/w2", 02777) == 0 && child(TRUNCATE, "/tmp/x/w2", 0) == 0 && mode_of("/tmp/x/w2") == 0777, "ftruncate by an app takes set-gid away");
-    check(helper("/tmp/x/w3", 02767) == 0 && child(WRITE, "/tmp/x/w3", 0) == 0 && mode_of("/tmp/x/w3") == 02767, "set-gid without group execute stays");
+    check(helper("/tmp/x/w3", 02767) == 0 && sys(NR_fchownat, AT_FDCWD, "/tmp/x/w3", 0, 10001, 0) == 0 && sys(NR_fchmodat, AT_FDCWD, "/tmp/x/w3", 02767) == 0 &&
+              child(WRITE, "/tmp/x/w3", 0) == 0 && mode_of("/tmp/x/w3") == 02767,
+          "set-gid without group execute stays for a writer in the file's group");
+    check(helper("/tmp/x/w3b", 02767) == 0 && child(WRITE, "/tmp/x/w3b", 0) == 0 && mode_of("/tmp/x/w3b") == 0767,
+          "... and goes for one outside it");
     check(helper("/tmp/x/w4", 04777) == 0 && child(OPEN_TRUNC, "/tmp/x/w4", 0) == 0 && mode_of("/tmp/x/w4") == 0777, "O_TRUNC by an app takes set-uid away");
+    check(helper("/tmp/x/w4b", 04766) == 0 && child(READ_TRUNC, "/tmp/x/w4b", 0) == 0 && mode_of("/tmp/x/w4b") == 0766 && size_of("/tmp/x/w4b") == 0,
+          "O_RDONLY | O_TRUNC truncates too, and takes set-uid away");
+    check(sys(NR_mkdirat, AT_FDCWD, "/tmp/x/ww", 0777) == 0 && helper("/tmp/x/ww/gone", 04777) == 0 && child(WRITE_UNLINKED, "/tmp/x/ww/gone", 0) == 0,
+          "a set-uid file can still be written once its last name is gone");
     check(helper("/tmp/x/w5", 04755) == 0 && setcap("/tmp/x/w5", RUN_AS, sizeof RUN_AS) == 0 && child(WRITE, "/tmp/x/w5", AS_ROOT) == 0,
           "root writes its set-uid program with capabilities");
     check(mode_of("/tmp/x/w5") == 04755 && !has_caps("/tmp/x/w5"), "... CAP_FSETID keeps set-uid, the capabilities go anyway");

@@ -106,6 +106,12 @@ impl Kernel {
             // One step: a move of the whole process to another cgroup either sees this
             // thread in the list or happens before it copies its creator's group.
             let mut threads = t.proc.threads.lock().unwrap();
+            // And an execve or exit that has marked the threads it found (under this
+            // lock) would wait for this one too, unmarked: the creator is going, so
+            // no thread is made (copy_process's fatal_signal_pending check).
+            if t.dying.load(Ordering::Acquire) || t.proc.exec_tid.load(Ordering::Acquire) != 0 {
+                return Err(EAGAIN);
+            }
             th.inherit_sched(t);
             threads.push(th.clone());
         }
@@ -222,6 +228,13 @@ impl Kernel {
         }
         self.exit_group_others(t);
         t.proc.exec_tid.store(0, Ordering::Release);
+        // The image is being replaced: `execs` is odd from here until the new one is
+        // in place, so process_vm waits rather than check new credentials against
+        // the old image (Linux's exec_update_lock).
+        {
+            let _mm = t.proc.mm.lock().unwrap();
+            t.proc.execs.fetch_add(1, Ordering::AcqRel);
+        }
         {
             let mut files = t.files();
             files.set_traced(super::files::fd_trace_wanted(&exe).then_some(t.proc.pid));
@@ -350,8 +363,13 @@ impl Kernel {
     /// The credentials execve of `node` gives `t`'s process: its set-id bits
     /// and capabilities, unless its mount is nosuid. A file without
     /// security.capability, or on a filesystem without attributes, has none.
+    /// Set-id bits count only if the caller may still run the file as they now
+    /// stand (bprm_fill_uid looks again): its mode may have changed since open.
     fn exec_creds(&self, t: &Thread, vfs: &crate::vfs::Vfs, node: &Node) -> Result<(Creds, bool), i64> {
-        let st = vfs.stat(node)?;
+        let mut st = vfs.stat(node)?;
+        if st.mode & (super::perm::S_ISUID | super::perm::S_ISGID) != 0 && self.may_exec(t, node, &st).is_err() {
+            st.mode &= !(super::perm::S_ISUID | super::perm::S_ISGID);
+        }
         let nosuid = vfs.mount_flags(node) & crate::vfs::MS_NOSUID != 0;
         let caps = if nosuid {
             None

@@ -100,6 +100,12 @@ impl MemFile {
         self.privs.load(Ordering::Acquire)
     }
 
+    /// EFBIG for a file that would end past `end` (a write's or truncation's), the
+    /// check Linux makes before it takes a file's privileges away.
+    pub fn fits(end: Option<u64>) -> Result<(), i64> {
+        if end.is_some_and(|e| e <= MAX_FILE) { Ok(()) } else { Err(EFBIG) }
+    }
+
     /// A file's length, with its pages to be read from where they were saved. It is
     /// charged as writing them would have been, up to the furthest.
     fn set_saved_size(&self, size: u64, charge: u64) {
@@ -735,6 +741,11 @@ impl FileSystem for Tmpfs {
             if gid != u32::MAX {
                 n.gid = gid;
             }
+            // As chown's ATTR_KILL_PRIV: a file's capabilities don't pass to its
+            // new owner, and go in the same step, so nothing sees both.
+            if n.mode & S_IFMT != S_IFDIR {
+                let _ = n.xattrs.remove("security.capability");
+            }
         }
         if let Some(t) = mtime {
             n.mtime = t;
@@ -766,6 +777,15 @@ impl FileSystem for Tmpfs {
         let mut nodes = self.nodes.lock().unwrap();
         let n = nodes.get_mut(&ino).ok_or(ENOENT)?;
         n.xattrs.remove(name)?;
+        n.note_privs();
+        Ok(())
+    }
+
+    fn remove_privs(&self, ino: u64, kill: &dyn Fn(u32, u32) -> u32) -> Result<(), i64> {
+        let mut nodes = self.nodes.lock().unwrap();
+        let n = nodes.get_mut(&ino).ok_or(ENOENT)?;
+        n.mode &= !(kill(n.mode, n.gid) & 0o6000);
+        let _ = n.xattrs.remove("security.capability");
         n.note_privs();
         Ok(())
     }

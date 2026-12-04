@@ -23,6 +23,7 @@ typedef unsigned int u32;
 #define NR_openat 56
 #define NR_close 57
 #define NR_write 64
+#define NR_pwrite64 68
 #define NR_newfstatat 79
 #define NR_exit_group 94
 #define NR_setresuid 147
@@ -48,6 +49,7 @@ typedef unsigned int u32;
 #define EPERM 1
 #define ENOEXEC 8
 #define EINVAL 22
+#define EFBIG 27
 #define ENODATA 61
 
 static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
@@ -100,11 +102,12 @@ static u32 mode_of(const char *p) { struct stat st; memset(&st, 0, sizeof st); s
 static i64 size_of(const char *p) { struct stat st; memset(&st, 0, sizeof st); st.size = -1; sys(NR_newfstatat, AT_FDCWD, p, &st, 0); return st.size; }
 
 enum { AS_ROOT = 1, NNP = 2, NO_SETGID = 4 };
-enum { EXEC, WRITE, TRUNCATE, OPEN_TRUNC, READ_TRUNC, WRITE_UNLINKED };
+enum { EXEC, WRITE, TRUNCATE, OPEN_TRUNC, READ_TRUNC, WRITE_UNLINKED, CREATE_TRUNC, WRITE_FAR };
 
 // In a child: drops to uid and gid 10001 (no capabilities left) unless AS_ROOT,
 // then does `op` to `path` (a write appends, so a program still runs after;
-// WRITE_UNLINKED removes the file's only name between opening and writing it). Returns the child's exit status: for EXEC the
+// WRITE_UNLINKED removes the file's only name between opening and writing it;
+// CREATE_TRUNC makes it 04700 with O_TRUNC; WRITE_FAR writes past the largest file). Returns the child's exit status: for EXEC the
 // program's, or 200 + errno if execve failed; for the others 0 if it worked.
 static int child(int op, const char *path, int flags) {
     i64 pid = sys(NR_clone, 17 /* SIGCHLD */, 0, 0, 0, 0);
@@ -119,8 +122,12 @@ static int child(int op, const char *path, int flags) {
             i64 r = sys(NR_execve, path, argv, envp);
             sys(NR_exit_group, 200 + (-r & 0x3f));
         }
-        i64 how = op == OPEN_TRUNC ? O_WRONLY | O_TRUNC : op == READ_TRUNC ? O_RDONLY | O_TRUNC : op == TRUNCATE ? O_WRONLY : O_WRONLY | O_APPEND;
-        i64 fd = sys(NR_openat, AT_FDCWD, path, how | O_CLOEXEC, 0);
+        i64 how = op == OPEN_TRUNC ? O_WRONLY | O_TRUNC
+                : op == READ_TRUNC ? O_RDONLY | O_TRUNC
+                : op == CREATE_TRUNC ? O_CREAT | O_RDONLY | O_TRUNC
+                : op == TRUNCATE || op == WRITE_FAR ? O_WRONLY : O_WRONLY | O_APPEND;
+        i64 fd = sys(NR_openat, AT_FDCWD, path, how | O_CLOEXEC, 04700);
+        if (op == WRITE_FAR) sys(NR_exit_group, sys(NR_pwrite64, fd, "x", 1, 1L << 62) == -EFBIG ? 0 : 95);
         if (fd < 0) sys(NR_exit_group, 98);
         if (op == WRITE_UNLINKED && sys(NR_unlinkat, AT_FDCWD, path, 0)) sys(NR_exit_group, 96);
         i64 r = op == WRITE || op == WRITE_UNLINKED ? sys(NR_write, fd, "x", 1) - 1 : op == TRUNCATE ? sys(NR_ftruncate, fd, 0) : 0;
@@ -158,10 +165,10 @@ static int cmain(void) {
     check(run("/tmp/x/caps", NO_SETGID) == 200 + EPERM, "effective capabilities the bounding set holds back: EPERM");
     check(helper("/tmp/x/permitted", 0755) == 0 && setcap("/tmp/x/permitted", PERMITTED, sizeof PERMITTED) == 0, "a program with them only permitted");
     check(run("/tmp/x/permitted", 0) == (4 | 16), "they aren't in force, and it is a secure exec");
-    check(helper("/tmp/x/bad", 0755) == 0 && setcap("/tmp/x/bad", BAD, sizeof BAD) == 0, "a program whose capabilities have the wrong size");
-    check(run("/tmp/x/bad", 0) == 200 + EINVAL, "execve of it is EINVAL");
-    check(put("/tmp/x/text", "hello\n", 6, 0755) == 0 && setcap("/tmp/x/text", BAD, sizeof BAD) == 0 && run("/tmp/x/text", 0) == 200 + ENOEXEC,
-          "a file that isn't a program is ENOEXEC before its capabilities are read");
+    check(helper("/tmp/x/bad", 0755) == 0 && setcap("/tmp/x/bad", BAD, sizeof BAD) == -EINVAL && !has_caps("/tmp/x/bad"),
+          "setxattr refuses capabilities of the wrong size");
+    check(put("/tmp/x/text", "hello\n", 6, 0755) == 0 && setcap("/tmp/x/text", RUN_AS, sizeof RUN_AS) == 0 && run("/tmp/x/text", NO_SETGID) == 200 + ENOEXEC,
+          "a file that isn't a program is ENOEXEC before its capabilities are looked at");
     check(helper("/tmp/x/ns/caps", 0755) == 0 && setcap("/tmp/x/ns/caps", RUN_AS, sizeof RUN_AS) == 0 && run("/tmp/x/ns/caps", 0) == 16,
           "nosuid: capabilities do nothing");
     const char script[] = "#!/tmp/x/caps\n";
@@ -184,6 +191,9 @@ static int cmain(void) {
           "O_RDONLY | O_TRUNC truncates too, and takes set-uid away");
     check(sys(NR_mkdirat, AT_FDCWD, "/tmp/x/ww", 0777) == 0 && helper("/tmp/x/ww/gone", 04777) == 0 && child(WRITE_UNLINKED, "/tmp/x/ww/gone", 0) == 0,
           "a set-uid file can still be written once its last name is gone");
+    check(child(CREATE_TRUNC, "/tmp/x/ww/made", 0) == 0 && mode_of("/tmp/x/ww/made") == 04700, "O_TRUNC doesn't touch a file open just made");
+    check(helper("/tmp/x/w8", 04777) == 0 && child(WRITE_FAR, "/tmp/x/w8", 0) == 0 && mode_of("/tmp/x/w8") == 04777,
+          "a write past the largest file is EFBIG and takes nothing away");
     check(helper("/tmp/x/w5", 04755) == 0 && setcap("/tmp/x/w5", RUN_AS, sizeof RUN_AS) == 0 && child(WRITE, "/tmp/x/w5", AS_ROOT) == 0,
           "root writes its set-uid program with capabilities");
     check(mode_of("/tmp/x/w5") == 04755 && !has_caps("/tmp/x/w5"), "... CAP_FSETID keeps set-uid, the capabilities go anyway");

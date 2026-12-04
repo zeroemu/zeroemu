@@ -113,7 +113,9 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
   where the default ACL vold sets would let `ext_data_rw` (adb's shell) read it.
 - A program that is running can still be opened for writing (no ETXTBSY), and one
   that can be run but not read stays dumpable. A thread other than the first that
-  calls `execve` keeps its own thread id, where Linux gives it the process id. AT_SECURE comes only from set-id bits
+  calls `execve` keeps its own thread id, where Linux gives it the process id.
+  `process_vm_readv`/`writev` stop at a target's `execve` (a short count, or EFAULT
+  if nothing was copied) where Linux finishes against the old image. AT_SECURE comes only from set-id bits
   and capabilities, not from an SELinux domain change, as policy is never enforced.
 - memfds have Linux's seals (mm/memfd.c), but a memfd can't be reopened through
   `/proc/<pid>/fd/<n>` (ENOENT), fchmod and fchown on one return EBADF, and MFD_HUGETLB

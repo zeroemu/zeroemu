@@ -149,6 +149,12 @@ pub trait FileSystem: Send + Sync {
     fn removexattr(&self, _ino: u64, _name: &str) -> Result<(), i64> {
         Err(if self.writable() { EOPNOTSUPP } else { EROFS })
     }
+    /// file_remove_privs, in one step: clears the mode bits `kill(mode, gid)`
+    /// names and removes security.capability. Only tmpfs has files a write can
+    /// take privileges from.
+    fn remove_privs(&self, _ino: u64, _kill: &dyn Fn(u32, u32) -> u32) -> Result<(), i64> {
+        Ok(())
+    }
     /// ext4's inode flags and quota project id (FS_IOC_GETFLAGS, FS_IOC_FSGETXATTR):
     /// tmpfs keeps them, since /data is ext4 on a device and vold sets them there.
     fn fs_flags(&self, _ino: u64) -> Result<(u32, u32), i64> {
@@ -1481,6 +1487,10 @@ impl Vfs {
 
     pub fn removexattr(&self, node: &Node, name: &str) -> Result<(), i64> {
         self.fs(node).removexattr(node.ino, name)
+    }
+
+    pub fn remove_privs(&self, node: &Node, kill: &dyn Fn(u32, u32) -> u32) -> Result<(), i64> {
+        self.fs(node).remove_privs(node.ino, kill)
     }
 
     pub fn fs_flags(&self, node: &Node) -> Result<(u32, u32), i64> {

@@ -1314,6 +1314,11 @@ impl Kernel {
         // A file open() made is the caller's to use however it asked; a path-only
         // descriptor opens nothing. Links and directories opened for writing fail below first.
         let refused_anyway = stat.mode & S_IFMT == S_IFLNK || (stat.mode & S_IFMT == S_IFDIR && access != 0);
+        // Truncating needs a writable mount whatever the access mode (do_open's
+        // mnt_want_write).
+        if flags & O_TRUNC != 0 && flags & O_PATH == 0 && !created && stat.mode & S_IFMT == S_IFREG && vfs.readonly(&node) {
+            return Err(EROFS);
+        }
         if !created && flags & O_PATH == 0 && !refused_anyway {
             self.may_open(t, &node, &stat, access, flags & O_TRUNC != 0)?;
         }
@@ -1356,8 +1361,8 @@ impl Kernel {
             S_IFREG if vfs.writable(&node) => {
                 let file = vfs.mem_file(&node).ok_or(EIO)?;
                 // O_RDONLY | O_TRUNC truncates too, as on Linux: may_open asked
-                // for write permission.
-                if flags & O_TRUNC != 0 {
+                // for write permission. A file open just made isn't truncated.
+                if flags & O_TRUNC != 0 && !created {
                     self.remove_privs(t, &node, &file)?;
                     file.truncate(0)?;
                 }
@@ -1505,16 +1510,7 @@ impl Kernel {
             return Ok(());
         }
         let mode = self.chown_check(t, node, uid, gid)?;
-        // As Linux's chown (ATTR_KILL_PRIV): a file's capabilities don't pass to
-        // its new owner, so they go before the owner changes. Only looked for where
-        // they can be: asking every filesystem to remove them would fail chown
-        // where they can't (cgroupfs, sysfs).
-        if vfs.stat(node)?.mode & S_IFMT != S_IFDIR && vfs.getxattr(node, "security.capability").is_ok() {
-            match vfs.removexattr(node, "security.capability") {
-                Ok(()) | Err(ENODATA) => {}
-                Err(e) => return Err(e),
-            }
-        }
+        // tmpfs takes a file's capabilities away in the same step (ATTR_KILL_PRIV).
         vfs.set_attr(node, mode, Some((uid, gid)), None)
     }
 
@@ -1527,30 +1523,25 @@ impl Kernel {
     /// last name is gone can't be run by name, while its descriptors still
     /// write it.
     fn remove_privs(&self, t: &Thread, node: &Node, file: &crate::tmpfs::MemFile) -> Result<(), i64> {
+        use super::perm::{S_ISGID, S_ISUID};
         if !file.privileged() {
             return Ok(());
         }
-        let gone = |r: Result<(), i64>| match r {
-            Err(ENOENT) | Err(ENODATA) => Ok(()),
-            r => r,
-        };
-        let vfs = self.vfs()?;
-        let st = match vfs.stat(node) {
-            Err(ENOENT) => return Ok(()),
-            r => r?,
-        };
         let c = self.creds(t);
-        if !c.capable(super::perm::CAP_FSETID) {
-            let mut mode = st.mode & 0o7777 & !super::perm::S_ISUID;
-            if st.mode & 0o010 != 0 || !c.in_group(st.gid) {
-                mode &= !super::perm::S_ISGID;
+        let fsetid = c.capable(super::perm::CAP_FSETID);
+        // Decided on the mode and group as they are when tmpfs clears the bits,
+        // under its lock, so a chmod meanwhile isn't undone.
+        let kill = |mode: u32, gid: u32| -> u32 {
+            if fsetid {
+                return 0;
             }
-            if mode != st.mode & 0o7777 {
-                gone(vfs.set_attr(node, Some(mode), None, None))?;
-            }
+            let sgid = mode & S_ISGID != 0 && (mode & 0o010 != 0 || !c.in_group(gid));
+            mode & S_ISUID | if sgid { S_ISGID } else { 0 }
+        };
+        match self.vfs()?.remove_privs(node, &kill) {
+            Err(ENOENT) => Ok(()),
+            r => r,
         }
-        // Only tmpfs files get here, which can always hold the attribute.
-        gone(vfs.removexattr(node, "security.capability"))
     }
 
     /// may_linkat with fs.protected_hardlinks: a hard link to someone else's file
@@ -1705,6 +1696,7 @@ impl Kernel {
                 }
                 self.permission(t, &self.creds(t), &node, &st, super::perm::MAY_WRITE)?;
                 let file = vfs.mem_file(&node).ok_or(EISDIR)?;
+                crate::tmpfs::MemFile::fits(Some(a[1]))?;
                 self.remove_privs(t, &node, &file)?;
                 file.truncate(a[1])?;
                 inotify::notify(&node.path, inotify::IN_MODIFY, 0);
@@ -1726,6 +1718,7 @@ impl Kernel {
                         return Err(EINVAL);
                     }
                     if let Some(n) = &m.node {
+                        crate::tmpfs::MemFile::fits(Some(a[1]))?;
                         self.remove_privs(t, n, &m.file)?;
                     }
                     m.file.truncate(a[1])?;
@@ -2205,15 +2198,6 @@ impl Kernel {
                 {
                     return Err(EROFS);
                 }
-                // Before the write, and again after it: there is no inode lock
-                // to hold across both, and privileges given while the data went in
-                // mustn't apply to it. Ones given after the second look stay, as
-                // Linux keeps those given after a write.
-                if let Some(n) = &m.node
-                    && !data.is_empty()
-                {
-                    self.remove_privs(t, n, &m.file)?;
-                }
                 let mut pos = m.pos.lock().unwrap();
                 let append = f.flags.load(Ordering::Relaxed) & O_APPEND != 0;
                 let off = match at {
@@ -2221,6 +2205,17 @@ impl Kernel {
                     None if append => m.file.size(),
                     None => *pos,
                 };
+                // Before the write, and again after it: there is no inode lock
+                // to hold across both, and privileges given while the data went in
+                // mustn't apply to it. Ones given after the second look stay, as
+                // Linux keeps those given after a write. A write that can't happen
+                // takes nothing away.
+                if let Some(n) = &m.node
+                    && !data.is_empty()
+                {
+                    crate::tmpfs::MemFile::fits(off.checked_add(data.len() as u64))?;
+                    self.remove_privs(t, n, &m.file)?;
+                }
                 let n = m.file.write_at(off, &data)?;
                 if at.is_none() {
                     *pos = off + n as u64;

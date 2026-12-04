@@ -563,6 +563,10 @@ impl Kernel {
             if n % 2 == 0 {
                 break n;
             }
+            // Our own process may be going meanwhile (an exit, or an execve of its own).
+            if t.dying.load(Ordering::Acquire) {
+                return Err(EINTR);
+            }
             super::vcpus::blocking();
             std::thread::sleep(std::time::Duration::from_millis(1));
         };

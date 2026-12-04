@@ -90,15 +90,6 @@ impl Kernel {
         let th = Thread::new(tid, t.proc.clone(), t.mask.load(Ordering::Relaxed), own_files);
         *th.attrs.lock().unwrap() = t.attrs.lock().unwrap().fork();
         th.sec.inherit(&t.sec);
-        {
-            let mut mm = t.proc.mm();
-            if flags & CLONE_PARENT_SETTID != 0 {
-                mm.write_u32(ptid, tid as u32)?;
-            }
-            if flags & CLONE_CHILD_SETTID != 0 {
-                mm.write_u32(ctid, tid as u32)?;
-            }
-        }
         if flags & CLONE_CHILD_CLEARTID != 0 {
             th.clear_child_tid.store(ctid, Ordering::Relaxed);
         }
@@ -110,10 +101,21 @@ impl Kernel {
             // lock) would wait for this one too, unmarked: the creator is going, so
             // no thread is made (copy_process's fatal_signal_pending check).
             if t.dying.load(Ordering::Acquire) || t.proc.exec_tid.load(Ordering::Acquire) != 0 {
-                return Err(EAGAIN);
+                return Err(EINTR);
             }
             th.inherit_sched(t);
             threads.push(th.clone());
+        }
+        // The new id is told only once the thread exists, and before it runs. As
+        // on Linux, an address that can't be written is no error.
+        {
+            let mut mm = t.proc.mm();
+            if flags & CLONE_PARENT_SETTID != 0 {
+                let _ = mm.write_u32(ptid, tid as u32);
+            }
+            if flags & CLONE_CHILD_SETTID != 0 {
+                let _ = mm.write_u32(ctid, tid as u32);
+            }
         }
         self.spawn(th, state).inspect_err(|_| {
             t.proc.threads.lock().unwrap().retain(|x| x.tid != tid);
@@ -303,7 +305,11 @@ impl Kernel {
         let mut path = path.to_string();
         for _ in 0..4 {
             let node = open_exec(cwd, &path)?;
-            let size = vfs.stat(&node)?.size;
+            // What decides the credentials, as the file is when opened: exec_creds
+            // looks again, and falls back to this if the file's last name goes meanwhile.
+            let opened = vfs.stat(&node)?;
+            let size = opened.size;
+            let early = (opened, if who.is_some() { vfs.getxattr(&node, "security.capability") } else { Err(ENODATA) });
             let src = vfs.page_source(&node)?;
             let data = src.read_bytes(0, size.min(PAGE) as usize)?;
             if data.starts_with(b"#!") {
@@ -345,7 +351,7 @@ impl Kernel {
             // first; still before execve's point of no return, as a file whose
             // capabilities can't all be had isn't run.
             let creds = match who {
-                Some(t) => Some(self.exec_creds(t, vfs, &node)?),
+                Some(t) => Some(self.exec_creds(t, vfs, &node, &early)?),
                 None => None,
             };
             let ids = creds.as_ref().map_or_else(elf::AuxIds::default, |(c, secure)| elf::AuxIds { uid: c.uid, euid: c.euid, gid: c.gid, egid: c.egid, secure: *secure });
@@ -365,8 +371,13 @@ impl Kernel {
     /// security.capability, or on a filesystem without attributes, has none.
     /// Set-id bits count only if the caller may still run the file as they now
     /// stand (bprm_fill_uid looks again): its mode may have changed since open.
-    fn exec_creds(&self, t: &Thread, vfs: &crate::vfs::Vfs, node: &Node) -> Result<(Creds, bool), i64> {
-        let mut st = vfs.stat(node)?;
+    /// `early` is what the file had when execve opened it, for a file whose last
+    /// name has gone since: it is still the one being run.
+    fn exec_creds(&self, t: &Thread, vfs: &crate::vfs::Vfs, node: &Node, early: &(crate::vfs::Stat, Result<Vec<u8>, i64>)) -> Result<(Creds, bool), i64> {
+        let mut st = match vfs.stat(node) {
+            Err(ENOENT) => early.0.clone(),
+            r => r?,
+        };
         if st.mode & (super::perm::S_ISUID | super::perm::S_ISGID) != 0 && self.may_exec(t, node, &st).is_err() {
             st.mode &= !(super::perm::S_ISUID | super::perm::S_ISGID);
         }
@@ -374,7 +385,11 @@ impl Kernel {
         let caps = if nosuid {
             None
         } else {
-            match vfs.getxattr(node, "security.capability") {
+            let attr = match vfs.getxattr(node, "security.capability") {
+                Err(ENOENT) => early.1.clone(),
+                r => r,
+            };
+            match attr {
                 Ok(v) => super::creds::FileCaps::parse(&v)?,
                 Err(e) if e == ENODATA || e == EOPNOTSUPP => None,
                 Err(e) => return Err(e),

@@ -43,6 +43,19 @@ enum Op {
 }
 
 /// xattr_resolve_name: a known namespace with a non-empty suffix.
+/// cap_convert_nscap's first check: file capabilities set from user space
+/// are revision 2 or 3 at their exact sizes (an empty value is left to the
+/// filesystem). Revision 3's root id stays as given: there is one user namespace.
+fn valid_caps(name: &str, value: &[u8]) -> Result<(), i64> {
+    if name != "security.capability" || value.is_empty() {
+        return Ok(());
+    }
+    match (value.len(), value.get(3)) {
+        (20, Some(2)) | (24, Some(3)) => Ok(()),
+        _ => Err(EINVAL),
+    }
+}
+
 fn check_namespace(name: &str) -> Result<(), i64> {
     match ["security.", "system.", "trusted.", "user."].into_iter().find(|p| name.starts_with(p)) {
         Some(p) if name.len() == p.len() && p != "system." => Err(EINVAL),
@@ -112,6 +125,7 @@ impl Kernel {
                 // A read-only mount fails before the name is looked at (mnt_want_write).
                 if vfs.writable(&n) {
                     check_namespace(&name)?;
+                    valid_caps(&name, &value)?;
                     if !user_allowed(vfs, &n, &name)? {
                         return Err(EPERM);
                     }
@@ -121,6 +135,7 @@ impl Kernel {
             }
             (Op::Set, Target::Memfd(f)) => {
                 check_namespace(&name)?;
+                valid_caps(&name, &value)?;
                 f.xattrs.lock().unwrap().set(&name, &value, a[4] as u32).map(|_| 0)
             }
             (Op::Set, Target::Socket) => {

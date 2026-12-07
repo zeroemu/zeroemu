@@ -43,27 +43,33 @@ enum Op {
 }
 
 /// xattr_resolve_name: a known namespace with a non-empty suffix.
-/// cap_convert_nscap: file capabilities set from user space are revision 2 or
-/// 3 at their exact sizes (an empty value is left to the filesystem). Revision
-/// 3 names a root uid, which must be a valid one, -1 not; it is stored with
-/// only its revision and effective flag, as Linux rewrites it. There is one
-/// user namespace, so the uid stays as given.
-fn valid_caps(name: &str, value: &mut Vec<u8>) -> Result<(), i64> {
+/// cap_convert_nscap, first: file capabilities set from user space are
+/// revision 2 or 3 at their exact sizes (an empty value is left to the
+/// filesystem). Checked before CAP_SETFCAP is.
+fn valid_caps(name: &str, value: &[u8]) -> Result<(), i64> {
     if name != "security.capability" || value.is_empty() {
         return Ok(());
     }
     match (value.len(), value.get(3)) {
-        (20, Some(2)) => Ok(()),
-        (24, Some(3)) => {
-            if value[20..24] == [0xff; 4] {
-                return Err(EINVAL);
-            }
-            let magic = 0x0300_0000 | u32::from_le_bytes(value[0..4].try_into().unwrap()) & 1;
-            value[0..4].copy_from_slice(&magic.to_le_bytes());
-            Ok(())
-        }
+        (20, Some(2)) | (24, Some(3)) => Ok(()),
         _ => Err(EINVAL),
     }
+}
+
+/// cap_convert_nscap, after CAP_SETFCAP: revision 3 names a root uid, which
+/// must be a valid one, -1 not; it is stored with only its revision and
+/// effective flag, as Linux rewrites it. There is one user namespace, so the
+/// uid stays as given.
+fn convert_caps(name: &str, value: &mut [u8]) -> Result<(), i64> {
+    if name != "security.capability" || value.len() != 24 {
+        return Ok(());
+    }
+    if value[20..24] == [0xff; 4] {
+        return Err(EINVAL);
+    }
+    let magic = 0x0300_0000 | u32::from_le_bytes(value[0..4].try_into().unwrap()) & 1;
+    value[0..4].copy_from_slice(&magic.to_le_bytes());
+    Ok(())
 }
 
 /// cap_inode_getsecurity: file capabilities read back as the reader's user
@@ -151,18 +157,20 @@ impl Kernel {
                 // A read-only mount fails before the name is looked at (mnt_want_write).
                 if vfs.writable(&n) {
                     check_namespace(&name)?;
-                    valid_caps(&name, &mut value)?;
+                    valid_caps(&name, &value)?;
                     if !user_allowed(vfs, &n, &name)? {
                         return Err(EPERM);
                     }
                     self.xattr_permission(t, vfs, &n, &name, true)?;
+                    convert_caps(&name, &mut value)?;
                 }
                 vfs.setxattr(&n, &name, &value, a[4] as u32).map(|_| 0)
             }
             (Op::Set, Target::Memfd(f)) => {
                 let mut value = value;
                 check_namespace(&name)?;
-                valid_caps(&name, &mut value)?;
+                valid_caps(&name, &value)?;
+                convert_caps(&name, &mut value)?;
                 f.xattrs.lock().unwrap().set(&name, &value, a[4] as u32).map(|_| 0)
             }
             (Op::Set, Target::Socket) => {

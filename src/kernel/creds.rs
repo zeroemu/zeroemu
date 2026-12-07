@@ -112,21 +112,25 @@ impl Creds {
     }
 
     /// The credentials execve gives the program it runs from `file`
-    /// (bprm_fill_uid, then cap_bprm_creds_from_file), and whether it is a
-    /// secure exec (AT_SECURE: the dynamic linker then ignores LD_* variables).
-    /// `nnp` is the caller's no_new_privs. Fails as Linux does when the file's
-    /// capabilities are set effective but the bounding set holds back some.
-    pub fn exec(&self, file: &ExecFile, nnp: bool) -> Result<(Creds, bool), i64> {
+    /// (bprm_fill_uid, then cap_bprm_creds_from_file), and what else the exec
+    /// does ([Exec]). `nnp` is the caller's no_new_privs. Fails as Linux does
+    /// when the file's capabilities are set effective but the bounding set
+    /// holds back some.
+    pub fn exec(&self, file: &ExecFile, nnp: bool) -> Result<(Creds, Exec), i64> {
         let old = self;
         let mut new = self.clone();
+        let mut per_clear = false;
         // A set-user-id file runs as its owner, a set-group-id file that its
-        // group can run as its group, unless the mount or no_new_privs says not.
+        // group can run as its group, unless the mount or no_new_privs says not;
+        // either clears the personality flags, even with the ids unchanged.
         if !file.nosuid && !nnp {
             if file.mode & S_ISUID != 0 {
                 new.euid = file.uid;
+                per_clear = true;
             }
             if file.mode & (S_ISGID | 0o010) == S_ISGID | 0o010 {
                 new.egid = file.gid;
+                per_clear = true;
             }
         }
         // pP' = (X & fP) | (pI & fI), and the file's effective bit.
@@ -154,6 +158,9 @@ impl Creds {
                 effective = true;
             }
         }
+        // Capabilities the file would add clear them too, judged before
+        // no_new_privs takes them back.
+        per_clear |= new.prm & !old.prm != 0;
         let setid = new.euid != old.uid || new.egid != old.gid;
         // With no_new_privs, nothing is gained: the ids stay the real ones and
         // the permitted set stays inside the old one. (Without ptrace, nothing
@@ -174,7 +181,7 @@ impl Creds {
         new.eff = if effective { new.prm } else { new.amb };
         new.securebits &= !SECURE_KEEP_CAPS;
         let secure = setid || new.uid != 0 && (effective || new.prm & !new.amb != 0);
-        Ok((new, secure))
+        Ok((new, Exec { secure, per_clear }))
     }
 
     /// What a [res]uid change does to the capability sets (cap_emulate_setxuid).
@@ -226,6 +233,17 @@ impl Creds {
     pub fn safe_nice(&self, target: &Creds) -> bool {
         target.prm & !self.prm == 0 || self.capable(CAP_SYS_NICE)
     }
+}
+
+/// What execve does besides giving new credentials.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Exec {
+    /// A secure exec (AT_SECURE: the dynamic linker then ignores LD_*
+    /// variables, and the stack limit is held to 8 MiB).
+    pub secure: bool,
+    /// The personality flags that weaken an address space go
+    /// (PER_CLEAR_ON_SETID, bprm->per_clear).
+    pub per_clear: bool,
 }
 
 /// What execve takes from the file it runs: owner, group and mode for the
@@ -685,26 +703,26 @@ mod tests {
         let run_as = ExecFile { uid: 0, gid: 2000, mode: 0o750, caps, nosuid: false };
         let shell = Creds { gid: 2000, egid: 2000, sgid: 2000, fsgid: 2000, ..user(2000) };
         let setids = 1 << CAP_SETUID | 1 << CAP_SETGID;
-        let (c, secure) = shell.exec(&run_as, false).unwrap();
+        let (c, Exec { secure, .. }) = shell.exec(&run_as, false).unwrap();
         assert_eq!((c.prm, c.eff, c.euid, secure), (setids, setids, 2000, true));
         // ambient capabilities don't survive a file with its own
         let (c, _) = Creds { inh: 1 << 10, amb: 1 << 10, prm: 1 << 10, ..shell.clone() }.exec(&run_as, false).unwrap();
         assert_eq!((c.prm, c.amb), (setids, 0));
         // not on a nosuid mount, nor with no_new_privs
-        let (c, secure) = shell.exec(&ExecFile { nosuid: true, ..run_as }, false).unwrap();
+        let (c, Exec { secure, .. }) = shell.exec(&ExecFile { nosuid: true, ..run_as }, false).unwrap();
         assert_eq!((c.prm, c.eff, secure), (0, 0, false));
         // the file's effective bit still makes it a secure exec
-        let (c, secure) = shell.exec(&run_as, true).unwrap();
+        let (c, Exec { secure, .. }) = shell.exec(&run_as, true).unwrap();
         assert_eq!((c.prm, c.eff, secure), (0, 0, true));
         // effective, but the bounding set holds one back: not run at all
         let held = Creds { bnd: CAP_ALL & !(1 << CAP_SETGID), ..shell.clone() };
         assert_eq!(held.exec(&run_as, false), Err(EPERM));
         // only permitted: run, with what the bounding set allows
         let permitted = ExecFile { caps: caps.map(|c| FileCaps { eff: false, ..c }), ..run_as };
-        let (c, secure) = held.exec(&permitted, false).unwrap();
+        let (c, Exec { secure, .. }) = held.exec(&permitted, false).unwrap();
         assert_eq!((c.prm, c.eff, secure), (1 << CAP_SETUID, 0, true));
         // root keeps everything; the file's caps add nothing
-        let (c, secure) = Creds::root().exec(&run_as, false).unwrap();
+        let (c, Exec { secure, .. }) = Creds::root().exec(&run_as, false).unwrap();
         assert_eq!((c.prm, c.eff, secure), (CAP_ALL, CAP_ALL, false));
     }
 
@@ -712,7 +730,7 @@ mod tests {
     fn set_id_files_run_as_their_owner() {
         let app = Creds { gid: 10100, egid: 10100, sgid: 10100, fsgid: 10100, ..user(10100) };
         let su = ExecFile { uid: 0, gid: 0, mode: 0o4755, caps: None, nosuid: false };
-        let (c, secure) = app.exec(&su, false).unwrap();
+        let (c, Exec { secure, .. }) = app.exec(&su, false).unwrap();
         assert_eq!((c.uid, c.euid, c.suid, c.fsuid, c.prm, c.eff, secure), (10100, 0, 0, 0, CAP_ALL, CAP_ALL, true));
         // set-group-id needs group execute (otherwise it means mandatory locking)
         let sgid = ExecFile { uid: 1000, gid: 1007, mode: 0o2755, ..su };
@@ -721,7 +739,7 @@ mod tests {
         let (c, _) = app.exec(&ExecFile { mode: 0o2745, ..sgid }, false).unwrap();
         assert_eq!(c.egid, 10100);
         for (file, nnp) in [(ExecFile { nosuid: true, ..su }, false), (su, true)] {
-            let (c, secure) = app.exec(&file, nnp).unwrap();
+            let (c, Exec { secure, .. }) = app.exec(&file, nnp).unwrap();
             assert_eq!((c.euid, c.prm, secure), (10100, 0, false));
         }
         // set-user-id root with capabilities, run by someone else: just the caps
@@ -730,7 +748,7 @@ mod tests {
         assert_eq!((c.euid, c.prm), (0, 1 << CAP_SETUID | 1 << CAP_SETGID));
         // a process whose ids already differ loses its ambient set
         let mixed = Creds { euid: 1000, inh: 1 << 10, amb: 1 << 10, prm: 1 << 10, ..app.clone() };
-        let (c, secure) = mixed.exec(&ExecFile::default(), false).unwrap();
+        let (c, Exec { secure, .. }) = mixed.exec(&ExecFile::default(), false).unwrap();
         assert_eq!((c.suid, c.amb, secure), (1000, 0, true));
     }
 

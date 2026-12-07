@@ -627,14 +627,15 @@ impl Kernel {
     }
 
     /// execve's effect on identity and per-thread state: the credentials
-    /// load_program worked out (`secure` if set-id or capabilities were gained).
+    /// load_program worked out and what else the exec does (`how`).
     /// As in begin_new_exec and commit_creds, a process that ran with effective
     /// ids other than its real ones, whose effective or filesystem ids change,
     /// or that gains capabilities, is dumpable only as fs.suid_dumpable says,
     /// so its old peers can't read it; a change, or a secure exec, clears its
-    /// parent-death signal. Dumpable is stored before the new ids are
-    /// published, as `commit` does.
-    pub(super) fn exec_attrs(&self, t: &Thread, path: &str, new: Creds, secure: bool) {
+    /// parent-death signal. A secure exec also holds its stack limit to 8 MiB
+    /// (_STK_LIM). Dumpable is stored before the new ids are published, as
+    /// `commit` does.
+    pub(super) fn exec_attrs(&self, t: &Thread, path: &str, new: Creds, how: super::creds::Exec) {
         let suid_dumpable = self.sysctl.get("fs/suid_dumpable").trim().parse().unwrap_or(0);
         {
             let mut c = t.proc.creds.lock().unwrap();
@@ -644,15 +645,20 @@ impl Kernel {
                 let mut pa = t.proc.attrs.lock().unwrap();
                 pa.execed = true;
                 pa.dumpable = if mixed || changed { suid_dumpable } else { 1 };
-                // PER_CLEAR_ON_SETID: a program that runs as someone else or
-                // gains capabilities loses the personality flags that would
-                // weaken its address space.
-                if c.euid != new.euid || c.egid != new.egid || new.prm & !c.prm != 0 {
+                // PER_CLEAR_ON_SETID: a set-id program, or one whose file
+                // would give capabilities, loses the personality flags that
+                // would weaken its address space.
+                if how.per_clear {
                     const PER_CLEAR_ON_SETID: u32 = 0x0040_0000 | 0x0004_0000 | 0x0020_0000 | 0x0010_0000;
                     pa.personality &= !PER_CLEAR_ON_SETID;
                 }
+                if how.secure {
+                    const RLIMIT_STACK: usize = 3;
+                    let soft = &mut pa.limits[RLIMIT_STACK].0;
+                    *soft = (*soft).min(8 << 20);
+                }
             }
-            if secure || changed {
+            if how.secure || changed {
                 t.attrs.lock().unwrap().pdeathsig = 0;
             }
             *c = new;

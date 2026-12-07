@@ -26,11 +26,13 @@ typedef unsigned int u32;
 #define NR_pwrite64 68
 #define NR_newfstatat 79
 #define NR_exit_group 94
+#define NR_personality 92
 #define NR_setresuid 147
 #define NR_setresgid 149
 #define NR_setgroups 159
 #define NR_umask 166
 #define NR_prctl 167
+#define NR_setrlimit 164
 #define NR_clone 220
 #define NR_execve 221
 #define NR_wait4 260
@@ -104,19 +106,24 @@ struct stat { u64 dev, ino; u32 mode, nlink, uid, gid; u64 rdev, pad; i64 size; 
 static u32 mode_of(const char *p) { struct stat st; memset(&st, 0, sizeof st); sys(NR_newfstatat, AT_FDCWD, p, &st, 0); return st.mode & 07777; }
 static i64 size_of(const char *p) { struct stat st; memset(&st, 0, sizeof st); st.size = -1; sys(NR_newfstatat, AT_FDCWD, p, &st, 0); return st.size; }
 
-enum { AS_ROOT = 1, NNP = 2, NO_SETGID = 4 };
-enum { EXEC, WRITE, TRUNCATE, OPEN_TRUNC, READ_TRUNC, WRITE_UNLINKED, CREATE_TRUNC, WRITE_FAR, CREATE_SGID };
+enum { AS_ROOT = 1, NNP = 2, NO_SETGID = 4, NO_RANDOM = 8, BIG_STACK = 16 };
+enum { EXEC, WRITE, TRUNCATE, OPEN_TRUNC, READ_TRUNC, WRITE_UNLINKED, CREATE_TRUNC, WRITE_FAR, CREATE_SGID, SETCAP_NO_ROOT };
 
-// In a child: drops to uid and gid 10001 (no capabilities left) unless AS_ROOT,
+// In a child: sets ADDR_NO_RANDOMIZE if NO_RANDOM, an unlimited stack if
+// BIG_STACK, drops to uid and gid 10001 (no capabilities left) unless AS_ROOT,
 // then does `op` to `path` (a write appends, so a program still runs after;
 // WRITE_UNLINKED removes the file's only name between opening and writing it;
 // CREATE_TRUNC makes it 04700 with O_TRUNC; WRITE_FAR writes past the largest file;
-// CREATE_SGID makes it 02755). Returns the child's exit status: for EXEC the
+// CREATE_SGID makes it 02755; SETCAP_NO_ROOT sets revision 3 capabilities for
+// root uid -1, which is EPERM without CAP_SETFCAP). Returns the child's exit status: for EXEC the
 // program's, or 200 + errno if execve failed; for the others 0 if it worked.
 static int child(int op, const char *path, int flags) {
     i64 pid = sys(NR_clone, 17 /* SIGCHLD */, 0, 0, 0, 0);
     if (pid == 0) {
         if (flags & NO_SETGID && sys(NR_prctl, PR_CAPBSET_DROP, CAP_SETGID, 0, 0, 0)) sys(NR_exit_group, 99);
+        if (flags & NO_RANDOM && sys(NR_personality, 0x0040000) < 0) sys(NR_exit_group, 99);
+        u64 unlimited[2] = {~0ul, ~0ul};
+        if (flags & BIG_STACK && sys(NR_setrlimit, 3 /* RLIMIT_STACK */, unlimited)) sys(NR_exit_group, 99);
         if (!(flags & AS_ROOT) && (sys(NR_setgroups, 0, 0) || sys(NR_setresgid, 10001, 10001, 10001) || sys(NR_setresuid, 10001, 10001, 10001)))
             sys(NR_exit_group, 99);
         if (flags & NNP && sys(NR_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) sys(NR_exit_group, 99);
@@ -126,6 +133,7 @@ static int child(int op, const char *path, int flags) {
             i64 r = sys(NR_execve, path, argv, envp);
             sys(NR_exit_group, 200 + (-r & 0x3f));
         }
+        if (op == SETCAP_NO_ROOT) sys(NR_exit_group, setcap(path, NO_ROOT, sizeof NO_ROOT) == -EPERM ? 0 : 95);
         i64 how = op == OPEN_TRUNC ? O_WRONLY | O_TRUNC
                 : op == READ_TRUNC ? O_RDONLY | O_TRUNC
                 : op == CREATE_TRUNC ? O_CREAT | O_RDONLY | O_TRUNC
@@ -181,6 +189,13 @@ static int cmain(void) {
     check(put("/tmp/x/script", script, sizeof script - 1, 04755) == 0 && run("/tmp/x/script", 0) == (2 | 4 | 16),
           "a #! script runs with its interpreter's capabilities, not its own set-uid bit");
 
+    // --- personality flags and the stack limit
+    check(run("/tmp/x/plain", NO_RANDOM) == (16 | 32), "a plain program keeps the personality flags");
+    check(run("/tmp/x/suid", AS_ROOT | NO_RANDOM) == (1 | 2 | 8 | 16), "set-uid clears them, even for root running a root-owned file");
+    check(run("/tmp/x/caps", NNP | NO_RANDOM) == (4 | 16), "capabilities the file would give clear them, even under no_new_privs");
+    check(run("/tmp/x/plain", BIG_STACK) == (16 | 64), "an unlimited stack stays for a plain program");
+    check(run("/tmp/x/suid", BIG_STACK) == (1 | 2 | 4 | 16), "a secure exec holds it to 8 MiB");
+
     // --- what a write takes away
     check(helper("/tmp/x/w1", 04777) == 0 && setcap("/tmp/x/w1", RUN_AS, sizeof RUN_AS) == 0, "a world-writable set-uid program with capabilities");
     check(child(WRITE, "/tmp/x/w1", 0) == 0, "an app writes it");
@@ -203,6 +218,7 @@ static int cmain(void) {
     check(helper("/tmp/x/w9", 0755) == 0 && setcap("/tmp/x/w9", RUN_AS, 0) == 0 && child(WRITE, "/tmp/x/w9", AS_ROOT) == 0 && has_caps("/tmp/x/w9"),
           "an empty capability value is none, and a write leaves it");
     check(helper("/tmp/x/w10", 0755) == 0 && setcap("/tmp/x/w10", NO_ROOT, sizeof NO_ROOT) == -EINVAL, "revision 3 for root uid -1 is EINVAL");
+    check(child(SETCAP_NO_ROOT, "/tmp/x/w10", 0) == 0, "... but EPERM for an app without CAP_SETFCAP");
     check(sys(NR_mkdirat, AT_FDCWD, "/tmp/x/sg", 0777) == 0 && sys(NR_fchmodat, AT_FDCWD, "/tmp/x/sg", 02777) == 0 && child(CREATE_SGID, "/tmp/x/sg/f", 0) == 0 &&
               mode_of("/tmp/x/sg/f") == 0745,
           "a set-gid, group-executable file made in a set-gid directory of a group its maker isn't in isn't set-gid");

@@ -255,8 +255,8 @@ impl Kernel {
         *t.altstack.lock().unwrap() = (0, 0, super::signal::SS_DISABLE);
         *t.proc.exe.lock().unwrap() = exe;
         *t.proc.cmdline.lock().unwrap() = cmdline;
-        if let Some((creds, secure)) = creds {
-            self.exec_attrs(t, &comm_path, creds, secure);
+        if let Some((creds, how)) = creds {
+            self.exec_attrs(t, &comm_path, creds, how);
         }
         if let Some(vfs) = self.vfs.as_deref() {
             self.selinux.exec(t, vfs, &cwd, &path);
@@ -293,7 +293,7 @@ impl Kernel {
     /// `who`, the thread calling execve, the credentials the program gets and
     /// whether the exec is a secure one. `who` is held to its permissions;
     /// zeroemu's own first program isn't, and runs as root.
-    pub fn load_program(&self, who: Option<&Thread>, mm: &mut AddressSpace, cwd: &str, path: &str, mut argv: Vec<String>, envp: &[String]) -> Result<(CpuState, String, Option<(Creds, bool)>), i64> {
+    pub fn load_program(&self, who: Option<&Thread>, mm: &mut AddressSpace, cwd: &str, path: &str, mut argv: Vec<String>, envp: &[String]) -> Result<(CpuState, String, Option<(Creds, super::creds::Exec)>), i64> {
         let vfs = self.vfs.as_deref().ok_or(ENOENT)?;
         // open_exec: the walk, a regular file, then noexec and the x bits.
         let open_exec = |base: &str, path: &str| -> Result<Node, i64> {
@@ -359,7 +359,7 @@ impl Kernel {
                 Some(t) => Some(self.exec_creds(t, vfs, &node, &opened)?),
                 None => None,
             };
-            let ids = creds.as_ref().map_or_else(elf::AuxIds::default, |(c, secure)| elf::AuxIds { uid: c.uid, euid: c.euid, gid: c.gid, egid: c.egid, secure: *secure });
+            let ids = creds.as_ref().map_or_else(elf::AuxIds::default, |(c, how)| elf::AuxIds { uid: c.uid, euid: c.euid, gid: c.gid, egid: c.egid, secure: how.secure });
             mm.set_brk_start(main.end);
             let sp = elf::build_stack(mm, &main, base, &argv, envp, ids)?;
             mm.set_name(main.lo, main.end - main.lo, &node.path);
@@ -380,7 +380,7 @@ impl Kernel {
     /// more (tmpfs keeps no inode for it): it runs with no set-id bits or
     /// capabilities, where Linux would read them from the inode it holds.
     /// `opened` is its attributes when execve opened it.
-    fn exec_creds(&self, t: &Thread, vfs: &crate::vfs::Vfs, node: &Node, opened: &crate::vfs::Stat) -> Result<(Creds, bool), i64> {
+    fn exec_creds(&self, t: &Thread, vfs: &crate::vfs::Vfs, node: &Node, opened: &crate::vfs::Stat) -> Result<(Creds, super::creds::Exec), i64> {
         let mut vanished = false;
         let mut st = match vfs.stat(node) {
             Err(ENOENT) => {

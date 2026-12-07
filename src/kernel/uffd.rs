@@ -113,7 +113,10 @@ impl Uffd {
                 let (dst, src, len, mode) = (mm.read_u64(arg)?, mm.read_u64(arg + 8)?, mm.read_u64(arg + 16)?, mm.read_u64(arg + 24)?);
                 mm.write_u64(arg + 32, -EINVAL as u64)?;
                 page_range(dst, len)?;
-                page_range(src, len)?;
+                // The source needn't be on a page (validate_unaligned_range): only its
+                // length is whole pages.
+                page_range(0, len)?;
+                src.checked_add(len).ok_or(EINVAL)?;
                 if mode & !(UFFDIO_COPY_MODE_DONTWAKE | UFFDIO_COPY_MODE_WP) != 0 || (src < dst + len && dst < src + len) {
                     return Err(EINVAL);
                 }

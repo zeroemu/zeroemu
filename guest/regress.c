@@ -712,11 +712,12 @@ int cmain(void) {
     sys(NR_munmap, src, 3 * PAGE);
     sys(NR_close, sm2);
 
-    // --- an mmap hint off a page is rounded up, and munmap of nothing is EINVAL
+    // --- an mmap hint off a page is rounded down (round_hint_to_min), and munmap of
+    // nothing is EINVAL
     char *gap = (char *)sys(NR_mmap, 0, 4 * PAGE, 0, 0x22, -1, 0);
     sys(NR_munmap, gap, 4 * PAGE);
     char *hinted = (char *)sys(NR_mmap, gap + PAGE + 1, PAGE, 3, 0x22, -1, 0);
-    check(hinted == gap + 2 * PAGE, "an mmap hint off a page is rounded up");
+    check(hinted == gap + PAGE, "an mmap hint off a page is rounded down");
     check(sys(NR_munmap, hinted, 0) == -22, "munmap of no bytes is EINVAL");
     sys(NR_munmap, hinted, PAGE);
 

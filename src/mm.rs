@@ -1202,8 +1202,8 @@ impl AddressSpace {
                 a
             }
             Placement::Hint(h) => {
-                // Rounded up, as get_unmapped_area rounds a hint (PAGE_ALIGN).
-                let h = self.up(h);
+                // Rounded down, as do_mmap's round_hint_to_min does.
+                let h = self.down(h);
                 if h != 0 && self.is_free(h, h.saturating_add(len)) { h } else { self.gap(len)? }
             }
         };
@@ -1737,10 +1737,20 @@ impl AddressSpace {
         let frame = match src {
             // From the source's frame straight into the new one, which needn't be zeroed
             // first: each page is copied once.
-            Some(src) => {
+            Some(src) if src.is_multiple_of(PAGE) => {
                 let from = self.host_ptr(src, false, false)?;
                 let frame = self.phys.alloc_for_overwrite(owner)?;
                 unsafe { std::ptr::copy_nonoverlapping(from, self.phys.host(frame), PAGE as usize) };
+                frame
+            }
+            // A source off a page spans two of its frames.
+            Some(src) => {
+                let frame = self.phys.alloc_for_overwrite(owner)?;
+                let to = unsafe { std::slice::from_raw_parts_mut(self.phys.host(frame), PAGE as usize) };
+                if let Err(e) = self.read(src, to) {
+                    self.phys.free(frame);
+                    return Err(e);
+                }
                 frame
             }
             None => self.phys.alloc_for(owner)?,

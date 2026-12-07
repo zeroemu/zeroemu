@@ -246,8 +246,14 @@ int cmain(void) {
     c = (struct copy_args){ (u64)space + 1 * PAGE, (u64)src, 3 * PAGE, 0, 0 };
     check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == -EAGAIN && c.copy == 2 * PAGE, "COPY up to a mapped page: EAGAIN and how far it got");
     check(space[PAGE] == 0x77 && space[2 * PAGE] == 0x77, "those pages are in");
-    c = (struct copy_args){ (u64)space + 4 * PAGE, (u64)src + 1, PAGE, 0, 0 };
-    check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == -EINVAL, "COPY from an unaligned source: EINVAL");
+    // Only the destination must be on a page (validate_unaligned_range for the source).
+    src[1] = 0x12;
+    src[PAGE] = 0x34;
+    c = (struct copy_args){ (u64)space + 6 * PAGE, (u64)src + 1, PAGE, 0, 0 };
+    check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == 0 && c.copy == PAGE && space[6 * PAGE] == 0x12 && space[7 * PAGE - 1] == 0x34,
+          "COPY from a source off a page copies from there");
+    c = (struct copy_args){ (u64)space + 7 * PAGE + 1, (u64)src, PAGE, 0, 0 };
+    check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == -EINVAL, "COPY to a destination off a page: EINVAL");
     c = (struct copy_args){ (u64)src, (u64)buffers, PAGE, 0, 0 };
     check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == -ENOENT, "COPY to unregistered memory: ENOENT");
     c = (struct copy_args){ (u64)space + 4 * PAGE, (u64)0x10000, PAGE, 0, 0 };

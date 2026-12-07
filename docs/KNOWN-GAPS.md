@@ -29,8 +29,9 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
     - A write to a page copies 4 KB of it, not 16 KB. In a private mapping of a file,
       the rest of the page still shows what is written to the file afterwards, where
       on a device it keeps what it had; after `fork`, the rest stays shared.
-    - A page of a file is counted in `/proc`'s resident pages once all of it is in
-      memory: parts the file has nothing for yet (a hole, or past its end), or that
+    - `/proc`'s resident pages count a process's 4 KB frames, rounded down to whole
+      pages, so they can be fewer than the pages `mincore` says are in memory: parts of
+      a file's page that the file has nothing for yet (a hole, or past its end), or that
       weren't read in with the rest, come in only when touched.
     - `statfs`'s block size and `st_blksize` are 4096 on every filesystem and file,
       where Linux with 16 KB pages gives 16384 for tmpfs, `/proc`, pipes and the like

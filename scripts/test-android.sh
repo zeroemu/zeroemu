@@ -93,7 +93,10 @@ check "block device mount"  "mounted apex_manifest.pb, detached" /system/bin/sh 
 check "apexd --bootstrap"   "/apex/com.android.runtime/bin/linker64" /system/bin/sh -c 'mount -t tmpfs tmpfs /apex && apexd --bootstrap 2>/dev/null && ls /apex/com.android.runtime/bin/linker64'
 # properties and binder
 check "getprop"             "16"                  /system/bin/getprop ro.build.version.release
-check "derived fingerprint" "release-keys"        /system/bin/getprop ro.build.fingerprint
+# Derived as init does it: the same as the product partition's own (release-keys in the
+# tested image, dev-keys in its 16 KB build).
+FP=$("$BIN" --system "$IMG" --cat /product/etc/build.prop | sed -n 's/^ro.product.build.fingerprint=//p')
+check "derived fingerprint" "${FP:-no fingerprint in /product/etc/build.prop}" /system/bin/getprop ro.build.fingerprint
 check "setprop round trip"  "value=world"         /system/bin/sh -c 'setprop debug.zeroemu.t world && echo "value=$(getprop debug.zeroemu.t)"'
 check "ro.* is read-only"   "still 36"            /system/bin/sh -c 'setprop ro.build.version.sdk 1 2>/dev/null; echo "still $(getprop ro.build.version.sdk)"'
 check "servicemanager"      "manager: [android.os.IServiceManager]" /system/bin/sh -c 'servicemanager 2>/dev/null & sleep 0.5; service list; kill %1'

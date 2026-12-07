@@ -126,7 +126,7 @@ impl Ashmem {
         if st.size == 0 {
             return Err(EINVAL);
         }
-        if offset.checked_add(len).is_none_or(|end| end > st.size.next_multiple_of(4096)) {
+        if offset.checked_add(len).is_none_or(|end| end > st.size.next_multiple_of(crate::mm::program_page_size())) {
             return Err(EINVAL);
         }
         if prot & PROT_ALL & !st.prot_mask != 0 {

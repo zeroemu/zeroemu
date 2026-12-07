@@ -24,6 +24,20 @@ fn rss_check() -> bool {
     *ON
 }
 
+/// The page size programs see (AT_PAGESZ) in the address spaces the kernel makes:
+/// set once, before the first, from the image (16 KiB for one built for 16 KiB
+/// pages) or ZEROEMU_PAGE_SIZE. Frames stay 4 KiB (`PAGE`).
+static PROGRAM_PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(PAGE);
+
+pub fn set_program_page_size(page: u64) {
+    assert!(page.is_power_of_two() && page >= PAGE, "a page size is a power of two of at least 4 KiB");
+    PROGRAM_PAGE.store(page, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn program_page_size() -> u64 {
+    PROGRAM_PAGE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn page_down(v: u64) -> u64 {
     v & !(PAGE - 1)
 }
@@ -1033,6 +1047,11 @@ pub struct AddressSpace {
     /// Between a fault that answered FAULT_READ and its next try: what it wants read,
     /// then what was read. Never set while the address space is unlocked.
     read: Option<PageRead>,
+    /// The page size the program sees (AT_PAGESZ): 4 KiB, or 16 KiB for an image
+    /// built for 16 KiB pages. Frames and page tables stay 4 KiB either way; what
+    /// the program asks for is aligned and rounded to this, as Android's kernels
+    /// with page size emulation do (x86_64's 16 KB images).
+    page: u64,
 }
 
 impl AddressSpace {
@@ -1064,7 +1083,34 @@ impl AddressSpace {
             stale: Stale::default(),
             resident: 0,
             read: None,
+            page: PAGE,
         })
+    }
+
+    /// The page size the program sees.
+    pub fn page_size(&self) -> u64 {
+        self.page
+    }
+
+    /// Sets the page size the program sees: a power of two, at least 4 KiB.
+    /// Before anything is mapped.
+    pub fn set_page_size(&mut self, page: u64) {
+        debug_assert!(page.is_power_of_two() && page >= PAGE && self.vmas.is_empty());
+        self.page = page;
+    }
+
+    /// `v` rounded down to the program's page size.
+    fn down(&self, v: u64) -> u64 {
+        v & !(self.page - 1)
+    }
+
+    /// `v` rounded up to the program's page size, saturating.
+    fn up(&self, v: u64) -> u64 {
+        v.saturating_add(self.page - 1) & !(self.page - 1)
+    }
+
+    fn aligned(&self, v: u64) -> bool {
+        v & (self.page - 1) == 0
     }
 
     /// Who to allocate frames as, so that a process's sit together.
@@ -1073,7 +1119,7 @@ impl AddressSpace {
     }
 
     pub fn set_brk_start(&mut self, at: u64) {
-        self.brk_start = page_up(at);
+        self.brk_start = self.up(at);
         self.brk = self.brk_start;
     }
 
@@ -1119,19 +1165,21 @@ impl AddressSpace {
         self.vmas.insert(at, right);
     }
 
+    /// The highest free range of `len` (a multiple of the program's page size)
+    /// below MMAP_BASE, starting on a page of that size.
     fn gap(&self, len: u64) -> Result<u64, i64> {
-        let mut top = MMAP_BASE;
+        let mut top = self.down(MMAP_BASE);
         for (&start, vma) in self.vmas.range(..MMAP_BASE).rev() {
             if vma.end <= top && top - vma.end >= len {
                 return Ok(top - len);
             }
-            top = top.min(start);
+            top = self.down(top.min(start));
         }
         if top >= MIN_ADDR + len { Ok(top - len) } else { Err(ENOMEM) }
     }
 
     pub fn map(&mut self, place: Placement, len: u64, prot: u32, backing: Backing) -> Result<u64, i64> {
-        let len = page_up(len);
+        let len = self.up(len);
         if len == 0 {
             return Err(EINVAL);
         }
@@ -1141,14 +1189,14 @@ impl AddressSpace {
         }
         let start = match place {
             Placement::Fixed(a) => {
-                if a % PAGE != 0 || a < MIN_ADDR || a.saturating_add(len) > USER_TOP {
+                if !self.aligned(a) || a < MIN_ADDR || a.saturating_add(len) > USER_TOP {
                     return Err(EINVAL);
                 }
                 self.unmap(a, len)?;
                 a
             }
             Placement::NoReplace(a) => {
-                if a % PAGE != 0 {
+                if !self.aligned(a) {
                     return Err(EINVAL);
                 }
                 if !self.is_free(a, a.saturating_add(len)) {
@@ -1157,7 +1205,7 @@ impl AddressSpace {
                 a
             }
             Placement::Hint(h) => {
-                let h = page_down(h);
+                let h = self.down(h);
                 if h != 0 && self.is_free(h, h.saturating_add(len)) { h } else { self.gap(len)? }
             }
         };
@@ -1305,8 +1353,8 @@ impl AddressSpace {
     }
 
     pub fn unmap(&mut self, start: u64, len: u64) -> Result<(), i64> {
-        let end = start.saturating_add(page_up(len)).min(USER_TOP);
-        if !start.is_multiple_of(PAGE) {
+        let end = start.saturating_add(self.up(len)).min(USER_TOP);
+        if !self.aligned(start) {
             return Err(EINVAL);
         }
         if start >= end {
@@ -1336,10 +1384,10 @@ impl AddressSpace {
     /// Drops the pages of [start, start+len) but keeps the mappings, so later
     /// accesses see fresh zeros (or the file) — MADV_DONTNEED semantics.
     pub fn discard(&mut self, start: u64, len: u64) -> Result<(), i64> {
-        if !start.is_multiple_of(PAGE) {
+        if !self.aligned(start) {
             return Err(EINVAL);
         }
-        let end = start.saturating_add(page_up(len));
+        let end = start.saturating_add(self.up(len));
         if self.clear_pages(start, end) {
             self.tlb_changed(TlbChange::Discard, (end - start == PAGE).then_some(start));
         }
@@ -1432,16 +1480,18 @@ impl AddressSpace {
         Ok(!paging::is_valid(e) || !paging::permits(e, write, false))
     }
 
-    /// mincore: one byte per page of [start, end), 1 for one in memory.
+    /// mincore: one byte per page of [start, end) (the program's pages, which
+    /// `start` and `end` are on), 1 for one with any of its frames in memory.
     pub fn residency(&self, start: u64, end: u64) -> Vec<u8> {
-        let mut out = vec![0u8; ((end - start) / PAGE) as usize];
-        self.visit(start, end, &mut |_, _, va, _| out[((va - start) / PAGE) as usize] = 1);
+        let page = self.page;
+        let mut out = vec![0u8; ((end - start) / page) as usize];
+        self.visit(start, end, &mut |_, _, va, _| out[((va - start) / page) as usize] = 1);
         // Not mapped here yet, but in memory all the same: shared pages others touched.
         for (&s, v) in self.vmas.range(..end) {
             if let Backing::Shared { obj, offset } = &v.backing {
                 for va in (s.max(start)..v.end.min(end)).step_by(PAGE as usize) {
                     if obj.in_memory_now(offset + (va - s)) {
-                        out[((va - start) / PAGE) as usize] = 1;
+                        out[((va - start) / page) as usize] = 1;
                     }
                 }
             }
@@ -1480,8 +1530,8 @@ impl AddressSpace {
 
     /// madvise's fork policies. Only private anonymous memory can be wiped.
     pub fn set_on_fork(&mut self, start: u64, len: u64, on_fork: OnFork) -> Result<(), i64> {
-        let end = start.saturating_add(page_up(len));
-        if !start.is_multiple_of(PAGE) || end > USER_TOP {
+        let end = start.saturating_add(self.up(len));
+        if !self.aligned(start) || end > USER_TOP {
             return Err(EINVAL);
         }
         if !self.covered(start, end) {
@@ -1500,8 +1550,8 @@ impl AddressSpace {
     }
 
     pub fn protect(&mut self, start: u64, len: u64, prot: u32) -> Result<(), i64> {
-        let end = start.saturating_add(page_up(len));
-        if !start.is_multiple_of(PAGE) || end > USER_TOP {
+        let end = start.saturating_add(self.up(len));
+        if !self.aligned(start) || end > USER_TOP {
             return Err(EINVAL);
         }
         // Linux fails with ENOMEM if any part of the range is unmapped.
@@ -1533,8 +1583,8 @@ impl AddressSpace {
     /// Moves (or resizes) a mapping, carrying its pages along. With `dont_unmap`
     /// (MREMAP_DONTUNMAP) the source stays mapped, without its pages.
     pub fn remap(&mut self, old: u64, old_len: u64, new_len: u64, may_move: bool, fixed: Option<u64>, dont_unmap: bool) -> Result<u64, i64> {
-        let (old_len, new_len) = (page_up(old_len), page_up(new_len));
-        if !old.is_multiple_of(PAGE) || new_len == 0 {
+        let (old_len, new_len) = (self.up(old_len), self.up(new_len));
+        if !self.aligned(old) || new_len == 0 {
             return Err(EINVAL);
         }
         let (vstart, vma) = self.find(old).ok_or(EFAULT)?;
@@ -1565,7 +1615,7 @@ impl AddressSpace {
         }
         let dst = match fixed {
             Some(a) => {
-                if !a.is_multiple_of(PAGE) || a < MIN_ADDR || a.saturating_add(new_len) > USER_TOP {
+                if !self.aligned(a) || a < MIN_ADDR || a.saturating_add(new_len) > USER_TOP {
                     return Err(EINVAL);
                 }
                 // mremap_to: source and destination may not overlap.
@@ -1705,7 +1755,7 @@ impl AddressSpace {
         if want < self.brk_start {
             return self.brk;
         }
-        let (old_end, new_end) = (page_up(self.brk), page_up(want));
+        let (old_end, new_end) = (self.up(self.brk), self.up(want));
         if new_end > old_end {
             if !self.is_free(old_end, new_end) || self.map(Placement::Fixed(old_end), new_end - old_end, PROT_READ | PROT_WRITE, Backing::Anon).is_err() {
                 return self.brk;
@@ -1806,7 +1856,43 @@ impl AddressSpace {
         // Counted here, not through `install`: `vma` borrows the mappings until
         // fault_around is done with it.
         self.resident += 1 + around as u64;
+        self.fill_program_page(page);
         Ok(())
+    }
+
+    /// Where the program's pages are bigger than a frame, fills the rest of the one
+    /// holding `page`, just filled: a fault maps a whole page, as on a kernel with
+    /// that page size, so that what /proc counts and mincore shows are whole pages.
+    /// A frame that would have to be read in first is left for its own fault, and
+    /// so are a userfaultfd's, which it supplies a whole page at a time.
+    fn fill_program_page(&mut self, page: u64) {
+        if self.page == PAGE {
+            return;
+        }
+        let owner = self.owner();
+        let first = page & !(self.page - 1);
+        // A read this asks for is let go of; one the fault took stays as it was.
+        let kept = self.read.take();
+        let mut filled = 0;
+        if let Some((start, vma)) = find_in(&self.vmas, page).filter(|(_, v)| v.uffd().is_none()) {
+            let shared = matches!(vma.backing, Backing::Shared { .. } | Backing::Dev { .. });
+            for at in (first..first + self.page).step_by(PAGE as usize) {
+                if at == page || at < start || at >= vma.end {
+                    continue;
+                }
+                let Ok(Some(slot)) = walk(&self.phys, owner, &mut self.tables, self.root.root, 0, at, true) else { continue };
+                if paging::is_valid(self.phys.read_u64(slot)) {
+                    continue;
+                }
+                let Ok(frame) = (Filler { phys: &self.phys, owner, read: &mut self.read }).populate(start, vma, at, false, false) else { continue };
+                // Not present before, so no TLB holds it.
+                self.phys.write_pte(slot, self.entry_for(frame, vma.prot, shared));
+                filled += 1;
+            }
+        }
+        self.resident += filled;
+        self.forget_read();
+        self.read = kept;
     }
 
     /// Makes the empty entry at `slot` present, and counts the page (`resident`).
@@ -1969,6 +2055,7 @@ impl AddressSpace {
             let frame = Filler { phys: &self.phys, owner, read: &mut self.read }.populate(start, vma, page, write, true)?;
             e = self.entry_for(frame, prot, shared);
             self.install(slot, e);
+            self.fill_program_page(page);
         } else if write && !shared && !self.phys.is_sole_owner(paging::addr(e)) {
             // The kernel writes past the page tables: it must not reach a frame
             // another process still shares.
@@ -2108,6 +2195,7 @@ impl AddressSpace {
         let mut child = AddressSpace::new(self.phys.clone(), kernel, asid).inspect_err(|_| self.phys.free_asid(asid))?;
         // A userfaultfd is the parent's: the child's pages are its own to fault in.
         child.vmas = self.vmas.iter().filter(|(_, v)| v.on_fork != OnFork::Drop).map(|(&s, v)| (s, Vma { uffd: None, ..v.clone() })).collect();
+        child.page = self.page;
         child.brk_start = self.brk_start;
         child.start_stack = self.start_stack;
         (child.arg_start, child.arg_end) = (self.arg_start, self.arg_end);

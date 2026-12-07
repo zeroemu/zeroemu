@@ -39,6 +39,16 @@ void *memcpy(void *d, const void *s, u64 n) { char *p = d; const char *q = s; wh
 static u64 slen(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
 static void puts_(const char *s) { sys(NR_write, 1, s, slen(s)); }
 
+// The page size programs see (AT_PAGESZ): 4 KiB, or 16 KiB when zeroemu
+// emulates bigger pages. Found on the initial stack, past argv and envp.
+static u64 PAGE;
+static void find_page_size(u64 *sp) {
+    u64 *p = sp + sp[0] + 2; // past argc, argv and its null
+    while (*p) p++;          // past envp
+    for (p++; p[0]; p += 2)
+        if (p[0] == 6 /* AT_PAGESZ */) PAGE = p[1];
+}
+
 static int failures;
 static void check(int cond, const char *name) {
     puts_(cond ? "ok   " : "FAIL ");
@@ -47,7 +57,6 @@ static void check(int cond, const char *name) {
     if (!cond) failures++;
 }
 
-#define PAGE 4096ul
 #define EFAULT 14
 #define EBUSY 16
 #define EEXIST 17
@@ -103,7 +112,7 @@ static i64 unreg(int fd, char *p, u64 len) {
 static int uffd;
 static char *space;
 static u64 space_pages;
-static char buffers[64][PAGE] __attribute__((aligned(4096)));
+static char *buffers; // 64 pages, mapped in cmain since the page size is only known then
 static volatile int sigbus_count, bad_sigbus, eexist_seen;
 static volatile int next_buffer;
 
@@ -115,7 +124,7 @@ static void on_bus(int sig, struct siginfo_k *info, void *ctx) {
         bad_sigbus = 1;
         sys(NR_exit_group, 99);
     }
-    char *buf = buffers[__atomic_fetch_add(&next_buffer, 1, __ATOMIC_SEQ_CST) % 64];
+    char *buf = buffers + __atomic_fetch_add(&next_buffer, 1, __ATOMIC_SEQ_CST) % 64 * PAGE;
     memset(buf, (int)(page + 1), PAGE);
     struct copy_args c = { (u64)space + page * PAGE, (u64)buf, PAGE, 0, 0 };
     i64 r = sys(NR_ioctl, uffd, UFFDIO_COPY, &c);
@@ -214,6 +223,7 @@ int cmain(void) {
     // ---- a SIGBUS handler supplies pages
     struct sigaction_k act = { (void *)on_bus, 4 /* SA_SIGINFO */, 0, 0 };
     check(sys(NR_rt_sigaction, SIGBUS, &act, 0, 8) == 0, "rt_sigaction(SIGBUS)");
+    buffers = map_anon(64 * PAGE);
     space_pages = 512;
     u64 size = space_pages * PAGE;
     space = map_anon(size);
@@ -238,7 +248,7 @@ int cmain(void) {
     check(space[PAGE] == 0x77 && space[2 * PAGE] == 0x77, "those pages are in");
     c = (struct copy_args){ (u64)space + 4 * PAGE, (u64)src + 1, PAGE, 0, 0 };
     check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == -EINVAL, "COPY from an unaligned source: EINVAL");
-    c = (struct copy_args){ (u64)src, (u64)buffers[0], PAGE, 0, 0 };
+    c = (struct copy_args){ (u64)src, (u64)buffers, PAGE, 0, 0 };
     check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == -ENOENT, "COPY to unregistered memory: ENOENT");
     c = (struct copy_args){ (u64)space + 4 * PAGE, (u64)0x10000, PAGE, 0, 0 };
     check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == -EFAULT, "COPY from nowhere: EFAULT");
@@ -295,9 +305,11 @@ int cmain(void) {
     return failures;
 }
 
-void __attribute__((noreturn)) cstart(void) {
+void __attribute__((noreturn)) cstart(u64 *sp) {
+    find_page_size(sp);
     sys(NR_exit_group, cmain());
     __builtin_unreachable();
 }
 
-__asm__(".global _start\n_start:\n bl cstart\n");
+// Entry: hand the initial stack (argc, argv, envp, auxv) to C.
+__asm__(".global _start\n_start:\n mov x0, sp\n bl cstart\n");

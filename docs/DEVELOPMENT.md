@@ -67,7 +67,7 @@ behind other windows without taking focus, which the boot tests use.
 |---|---|---|
 | `cargo test --release` | Unit tests: the image readers (EROFS, ext4, zip, inflate, LZ4), page tables, the page cache, tmpfs, the SELinux policy parser, DNS, netlink and more. They don't create a VM | Any Mac that builds zeroemu. Tests that read an SDK image skip when the tested image isn't installed |
 | `scripts/build-guests.sh` | Builds the static Linux test programs in `guest/` for arm64 and x86_64, with the host clang and the `rust-lld` that ships with rustup (no Linux toolchain needed) | Xcode Command Line Tools |
-| `scripts/test-guests.sh` | Builds and signs zeroemu, builds the guests, and runs each one under zeroemu | Apple Silicon |
+| `scripts/test-guests.sh` | Builds and signs zeroemu, builds the guests, and runs each one under zeroemu, with 4 KB pages and then with 16 KB ones | Apple Silicon |
 | `scripts/test-android.sh [system.img]` | End-to-end checks against a real image: runs bionic's dynamic linker, toybox and mksh from it | Apple Silicon and an SDK image: by default the tested one, in the SDK found as zeroemu finds it (`ANDROID_HOME`, `ANDROID_SDK_ROOT`, then `~/Library/Android/sdk`). Its expected outputs are the tested image's |
 | `scripts/test-net.py` | zeroemu's host connections, which adb uses, from the host side | Apple Silicon, a signed `target/release/zeroemu` and the guests |
 | `scripts/test-tcp.py` | Guest sockets against real servers on the host, reached through 10.0.2.2 | Apple Silicon, a signed `target/release/zeroemu` and the guests |
@@ -156,6 +156,8 @@ Behaviour:
   default; 0 for none while zeroemu runs, though an exit still takes one into a log it
   went on with). At `ZEROEMU_LOG=I`, each says how much it wrote and how long guest code
   stopped for it.
+- `ZEROEMU_PAGE_SIZE=16384` shows programs 16 KB pages whatever the image (4096 for 4 KB
+  pages). Without it, an image built for 16 KB pages gets them and others 4 KB.
 - `ZEROEMU_DAC=0` turns file permissions off altogether, as before zeroemu had them,
   to tell whether one is behind a failure.
 - `ZEROEMU_PROPS="name=value ..."` adds Android properties at boot (`ro.lmk.debug=true`

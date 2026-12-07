@@ -9,7 +9,8 @@
 //!
 //! The image is vdso/vdso.S, built into vdso/vdso.so by scripts/build-vdso.sh and
 //! checked in. As on Linux (arch/arm64/kernel/vdso.c), every process maps the same
-//! pages of it, and [vvar] is the page just below. x86_64 guests get none, and
+//! pages of it, and [vvar] is just below: 16 KiB of it, whose first page is the
+//! data, so that both start on a page whatever page size the program sees. x86_64 guests get none, and
 //! ZEROEMU_NO_VDSO=1 leaves it out, so that strace and ZEROEMU_SYSCOUNT see clock
 //! calls again.
 
@@ -17,7 +18,7 @@ use super::clock;
 use crate::arch::Arch;
 use crate::mm::{AddressSpace, Backing, Placement, SharedObject};
 use crate::paging::{PROT_EXEC, PROT_READ, USER_TOP};
-use crate::phys::{PAGE, PhysMem};
+use crate::phys::PhysMem;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering, fence};
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -25,9 +26,11 @@ static IMAGE: &[u8] = include_bytes!("vdso/vdso.so");
 
 /// Where [vvar] is, with the image above it. The same in every process, as fork
 /// keeps them where bionic found them; below where the signal page is in processes
-/// without them.
-pub const VVAR: u64 = USER_TOP - 8 * PAGE;
-pub const BASE: u64 = VVAR + PAGE;
+/// without them. Both on 16 KiB boundaries (vdso.lds puts the data 16 KiB below
+/// the image).
+pub const VVAR: u64 = BASE - VVAR_LEN;
+pub const BASE: u64 = USER_TOP - (64 << 10);
+const VVAR_LEN: u64 = 16 << 10;
 
 // The [vvar] page, as vdso.S reads it.
 /// A sequence count, odd while the host changes what follows (include/vdso/helpers.h).
@@ -118,9 +121,9 @@ impl Vdso {
         // Private file mappings of the objects map their own frames until written,
         // so every process reads the one [vvar] the host writes, and a process that
         // makes it writable and writes it changes only its own copy.
-        mm.map(Placement::Fixed(VVAR), PAGE, PROT_READ, Backing::File { src: self.vvar.clone(), offset: 0 })?;
-        mm.set_name(VVAR, PAGE, "[vvar]");
-        let len = (IMAGE.len() as u64).next_multiple_of(PAGE);
+        mm.map(Placement::Fixed(VVAR), VVAR_LEN, PROT_READ, Backing::File { src: self.vvar.clone(), offset: 0 })?;
+        mm.set_name(VVAR, VVAR_LEN, "[vvar]");
+        let len = (IMAGE.len() as u64).next_multiple_of(VVAR_LEN);
         mm.map(Placement::Fixed(BASE), len, PROT_READ | PROT_EXEC, Backing::File { src: self.image.clone(), offset: 0 })?;
         mm.set_name(BASE, len, "[vdso]");
         Ok(())
@@ -191,7 +194,9 @@ mod tests {
         assert_eq!((b[4], b[5]), (2, 1), "ELFCLASS64, little-endian");
         assert_eq!(u16_at(b, 16), 3, "ET_DYN");
         assert_eq!(u16_at(b, 18), 183, "EM_AARCH64");
-        assert!(b.len() as u64 <= 2 * PAGE, "it takes at most two pages");
+        // Below the signal page of processes without it, which is 16 KiB from the top.
+        let end = BASE + (b.len() as u64).next_multiple_of(VVAR_LEN);
+        assert!(end <= super::super::signal::SIGRETURN_TRAMPOLINE, "it ends below where the signal page would be");
         let (phoff, shoff) = (u64_at(b, 32) as usize, u64_at(b, 40) as usize);
         let (phnum, shnum) = (u16_at(b, 56) as usize, u16_at(b, 60) as usize);
         assert_eq!(u16_at(b, 54), 56);

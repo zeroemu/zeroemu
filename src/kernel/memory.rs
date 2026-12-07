@@ -2,8 +2,17 @@
 
 use super::{Kernel, Mm, Process, Thread};
 use crate::errno::*;
-use crate::mm::{Backing, FAULT_READ, OnFork, PROT_ALL, Placement, SharedObject, page_up};
+use crate::mm::{Backing, FAULT_READ, OnFork, PROT_ALL, Placement, SharedObject};
 use crate::phys::PAGE;
+
+/// The program's page size, which what it asks for is aligned to (mm::program_page_size).
+fn page() -> u64 {
+    crate::mm::program_page_size()
+}
+
+fn page_up(v: u64) -> u64 {
+    v.saturating_add(page() - 1) & !(page() - 1)
+}
 
 const MAP_SHARED: u64 = 0x01;
 const PROT_READ: u32 = 1;
@@ -80,7 +89,7 @@ impl Kernel {
 
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sys_mmap(&self, t: &Thread, addr: u64, len: u64, prot: u32, flags: u64, fd: i64, offset: u64) -> i64 {
-        if len == 0 || !offset.is_multiple_of(PAGE) {
+        if len == 0 || !offset.is_multiple_of(page()) {
             return -EINVAL;
         }
         let place = if flags & MAP_FIXED_NOREPLACE != 0 {
@@ -269,10 +278,10 @@ impl Kernel {
         const MS_INVALIDATE: u64 = 2;
         const MS_SYNC: u64 = 4;
         let start = crate::arch::untag(addr);
-        if !start.is_multiple_of(PAGE) || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0 || flags & (MS_ASYNC | MS_SYNC) == MS_ASYNC | MS_SYNC {
+        if !start.is_multiple_of(page()) || flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0 || flags & (MS_ASYNC | MS_SYNC) == MS_ASYNC | MS_SYNC {
             return -EINVAL;
         }
-        let end = start.saturating_add(len.next_multiple_of(PAGE));
+        let end = start.saturating_add(page_up(len));
         if t.proc.mm().covered(start, end) { 0 } else { -ENOMEM }
     }
 
@@ -284,8 +293,8 @@ impl Kernel {
             return -EINVAL;
         }
         let va = crate::arch::untag(addr);
-        let start = va & !(PAGE - 1);
-        let end = va.saturating_add(len).next_multiple_of(PAGE);
+        let start = va & !(page() - 1);
+        let end = page_up(va.saturating_add(len));
         if t.proc.mm().covered(start, end) { 0 } else { -ENOMEM }
     }
 
@@ -301,10 +310,10 @@ impl Kernel {
 
     pub(super) fn sys_mincore(&self, t: &Thread, addr: u64, len: u64, vec: u64) -> i64 {
         let start = crate::arch::untag(addr);
-        if !start.is_multiple_of(PAGE) {
+        if !start.is_multiple_of(page()) {
             return -EINVAL;
         }
-        let end = start.saturating_add(len.next_multiple_of(PAGE));
+        let end = start.saturating_add(page_up(len));
         let mut mm = t.proc.mm();
         if !mm.covered(start, end) {
             return -ENOMEM;
@@ -331,7 +340,7 @@ impl Kernel {
         }
         if matches!(advice, MADV_POPULATE_READ | MADV_POPULATE_WRITE) {
             let start = crate::arch::untag(addr);
-            let Some(end) = start.checked_add(page_up(len)).filter(|_| start.is_multiple_of(PAGE)) else { return -EINVAL };
+            let Some(end) = start.checked_add(page_up(len)).filter(|_| start.is_multiple_of(page())) else { return -EINVAL };
             return match self.populate(t, start, end, advice == MADV_POPULATE_WRITE, false) {
                 Ok(()) => 0,
                 Err(e) => -e,

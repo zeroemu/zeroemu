@@ -11,7 +11,6 @@
 use super::Thread;
 use crate::errno::*;
 use crate::mm::UffdCtx;
-use crate::phys::PAGE;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -56,9 +55,10 @@ pub fn create(flags: u64) -> Result<Arc<Uffd>, i64> {
     Ok(Arc::new(Uffd { ctx, features: AtomicU64::new(NO_API) }))
 }
 
-/// A range the ioctls accept: whole pages, and something of them.
+/// A range the ioctls accept: whole pages (the program's), and something of them.
 fn page_range(start: u64, len: u64) -> Result<(), i64> {
-    if !start.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) || len == 0 || start.checked_add(len).is_none() {
+    let page = crate::mm::program_page_size();
+    if !start.is_multiple_of(page) || !len.is_multiple_of(page) || len == 0 || start.checked_add(len).is_none() {
         return Err(EINVAL);
     }
     Ok(())

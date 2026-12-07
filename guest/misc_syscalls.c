@@ -62,6 +62,16 @@ static u64 slen(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
 static void puts_(const char *s) { sys(NR_write, 1, s, slen(s)); }
 static int same(const char *a, const char *b, u64 n) { while (n--) if (*a++ != *b++) return 0; return 1; }
 
+// The page size programs see (AT_PAGESZ): 4 KiB, or 16 KiB when zeroemu
+// emulates bigger pages. Found on the initial stack, past argv and envp.
+static u64 PAGE;
+static void find_page_size(u64 *sp) {
+    u64 *p = sp + sp[0] + 2; // past argc, argv and its null
+    while (*p) p++;          // past envp
+    for (p++; p[0]; p += 2)
+        if (p[0] == 6 /* AT_PAGESZ */) PAGE = p[1];
+}
+
 static int failures;
 static void check(int cond, const char *name) {
     puts_(cond ? "ok   " : "FAIL ");
@@ -71,25 +81,30 @@ static void check(int cond, const char *name) {
 }
 
 int cmain(void) {
-    char *m = (char *)sys(NR_mmap, 0, 16384, 3, 0x22, -1, 0);
-    sys(NR_munmap, m + 8192, 4096); // a hole in the middle
+    // Four pages, with a hole in the third.
+    char *m = (char *)sys(NR_mmap, 0, 4 * PAGE, 3, 0x22, -1, 0);
+    sys(NR_munmap, m + 2 * PAGE, PAGE);
 
-    check(sys(NR_msync, m + 1, 4096, 4) == -EINVAL, "msync: unaligned EINVAL");
-    check(sys(NR_msync, m, 4096, 4 | 1) == -EINVAL, "msync: MS_SYNC with MS_ASYNC EINVAL");
-    check(sys(NR_msync, m, 4096, 8) == -EINVAL, "msync: unknown flag EINVAL");
-    check(sys(NR_msync, m, 16384, 4) == -ENOMEM, "msync: a hole ENOMEM");
-    check(sys(NR_msync, m, 8192, 4) == 0, "msync: mapped memory");
+    check(sys(NR_msync, m + 1, PAGE, 4) == -EINVAL, "msync: unaligned EINVAL");
+    check(sys(NR_msync, m, PAGE, 4 | 1) == -EINVAL, "msync: MS_SYNC with MS_ASYNC EINVAL");
+    check(sys(NR_msync, m, PAGE, 8) == -EINVAL, "msync: unknown flag EINVAL");
+    check(sys(NR_msync, m, 4 * PAGE, 4) == -ENOMEM, "msync: a hole ENOMEM");
+    check(sys(NR_msync, m, 2 * PAGE, 4) == 0, "msync: mapped memory");
 
-    check(sys(NR_mlock, m, 8192) == 0 && sys(NR_munlock, m, 8192) == 0, "mlock and munlock");
-    check(sys(NR_mlock, m, 16384) == -ENOMEM, "mlock: a hole ENOMEM");
-    check(sys(NR_mlock2, m, 4096, 1) == 0 && sys(NR_mlock2, m, 4096, 2) == -EINVAL, "mlock2: MLOCK_ONFAULT only");
+    check(sys(NR_mlock, m, 2 * PAGE) == 0 && sys(NR_munlock, m, 2 * PAGE) == 0, "mlock and munlock");
+    check(sys(NR_mlock, m, 4 * PAGE) == -ENOMEM, "mlock: a hole ENOMEM");
+    check(sys(NR_mlock2, m, PAGE, 1) == 0 && sys(NR_mlock2, m, PAGE, 2) == -EINVAL, "mlock2: MLOCK_ONFAULT only");
     check(sys(NR_mlockall, 1) == 0 && sys(NR_mlockall, 0) == -EINVAL && sys(NR_mlockall, 4) == -EINVAL, "mlockall flags");
 
     static unsigned char vec[4];
-    m[4096] = 1;
-    check(sys(NR_mincore, m, 8192, vec) == 0 && (vec[0] & 1) == 0 && (vec[1] & 1) == 1, "mincore: touched page in, untouched out");
-    check(sys(NR_mincore, m, 16384, vec) == -ENOMEM, "mincore: a hole ENOMEM");
-    check(sys(NR_mincore, m + 1, 4096, vec) == -EINVAL, "mincore: unaligned EINVAL");
+    m[PAGE] = 1;
+    check(sys(NR_mincore, m, 2 * PAGE, vec) == 0 && (vec[0] & 1) == 0 && (vec[1] & 1) == 1, "mincore: touched page in, untouched out");
+    check(sys(NR_mincore, m, 4 * PAGE, vec) == -ENOMEM, "mincore: a hole ENOMEM");
+    check(sys(NR_mincore, m + 1, PAGE, vec) == -EINVAL, "mincore: unaligned EINVAL");
+    if (PAGE > 4096)
+        check(sys(NR_mincore, m + 4096, 4096, vec) == -EINVAL && sys(NR_msync, m + 4096, 4096, 4) == -EINVAL
+                  && sys(NR_mlock, m + 4096, 4096) == 0,
+              "big pages: mincore and msync 4 KiB into a page are EINVAL; mlock rounds down");
 
     int in = (int)sys(NR_memfd_create, "in", 0), out = (int)sys(NR_memfd_create, "out", 0);
     sys(NR_write, in, "hello world", 11);
@@ -240,9 +255,11 @@ int cmain(void) {
     return failures;
 }
 
-void __attribute__((noreturn)) cstart(void) {
+void __attribute__((noreturn)) cstart(u64 *sp) {
+    find_page_size(sp);
     sys(NR_exit_group, cmain());
     __builtin_unreachable();
 }
 
-__asm__(".global _start\n_start:\n bl cstart\n");
+// Entry: hand the initial stack (argc, argv, envp, auxv) to C.
+__asm__(".global _start\n_start:\n mov x0, sp\n bl cstart\n");

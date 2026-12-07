@@ -346,7 +346,7 @@ androidboot.hardware.gralloc=minigbm androidboot.hardware.gltransport=virtio-gpu
 androidboot.qemu.gltransport.name=virtio-gpu-asg androidboot.qemu.gltransport.drawFlushInterval=800 \
 androidboot.hardware.vulkan=ranchu androidboot.opengles.version=196609 androidboot.qemu.vsync=60 \
 androidboot.debug.hwui.renderer=skiagl \
-androidboot.hardware.cpu.pagesize=4096 androidboot.qemu.avd_name=zeroemu";
+androidboot.qemu.avd_name=zeroemu";
 
 impl ProcFs {
     pub fn new(kernel: Weak<Kernel>) -> Arc<ProcFs> {
@@ -496,7 +496,8 @@ impl ProcFs {
             K::Pressure => Ok(Content::Dir(PSI.iter().enumerate().map(|(i, n)| (n.to_string(), mk(K::PressureFile, 0, i as u64))).collect())),
             K::PressureFile => text("some avg10=0.00 avg60=0.00 avg300=0.00 total=0\nfull avg10=0.00 avg60=0.00 avg300=0.00 total=0\n".into()),
             K::Filesystems => text(mount::filesystems()),
-            K::Cmdline => text(format!("{BOOT_ARGS}\n")),
+            // The page size as the emulator passes it (ro.boot.hardware.cpu.pagesize).
+            K::Cmdline => text(format!("{BOOT_ARGS} androidboot.hardware.cpu.pagesize={}\n", crate::mm::program_page_size())),
             K::Mounts | K::PMounts | K::PMountinfo => {
                 if pid != 0 {
                     self.proc(pid)?;
@@ -615,12 +616,15 @@ impl ProcFs {
                             ta.sched.proc_priority(),
                             ta.sched.nice,
                             ticks(p.started_ns),
-                            rss / PAGE,
+                            rss / crate::mm::program_page_size(),
                             ta.sched.prio,
                             ta.sched.policy
                         ))
                     }
-                    _ => text(format!("{} {} 0 0 0 0 0\n", virt / PAGE, rss / PAGE)),
+                    _ => {
+                        let page = crate::mm::program_page_size();
+                        text(format!("{} {} 0 0 0 0 0\n", virt / page, rss / page))
+                    }
                 }
             }
             K::PTask => {

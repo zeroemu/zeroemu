@@ -91,6 +91,16 @@ static u64 slen(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
 static void puts_(const char *s) { sys(NR_write, 1, s, slen(s)); }
 static int starts(const char *s, const char *prefix) { while (*prefix && *s == *prefix) s++, prefix++; return !*prefix; }
 
+// The page size programs see (AT_PAGESZ): 4 KiB, or 16 KiB when zeroemu
+// emulates bigger pages. Found on the initial stack, past argv and envp.
+static u64 PAGE;
+static void find_page_size(u64 *sp) {
+    u64 *p = sp + sp[0] + 2; // past argc, argv and its null
+    while (*p) p++;          // past envp
+    for (p++; p[0]; p += 2)
+        if (p[0] == 6 /* AT_PAGESZ */) PAGE = p[1];
+}
+
 static int failures;
 static void check(int cond, const char *name) {
     puts_(cond ? "ok   " : "FAIL ");
@@ -172,13 +182,13 @@ int cmain(void) {
     check(sys(NR_pwrite64, fd, buf, 16, 0) == -EPERM, "future write: pwrite is refused");
     check(sys(NR_write, fd, buf, 16) == -EPERM, "future write: write is refused");
     check(sys(NR_write, fd, buf, 0) == 0, "an empty write still returns 0");
-    check(sys(NR_ftruncate, fd, 4096) == -EPERM, "shrink: a smaller ftruncate is refused");
-    check(sys(NR_ftruncate, fd, SIZE + 4096) == -EPERM, "grow: a larger ftruncate is refused");
+    check(sys(NR_ftruncate, fd, PAGE) == -EPERM, "shrink: a smaller ftruncate is refused");
+    check(sys(NR_ftruncate, fd, SIZE + PAGE) == -EPERM, "grow: a larger ftruncate is refused");
     check(sys(NR_ftruncate, fd, SIZE) == 0, "an ftruncate to the same size is allowed");
     check(sys(NR_fallocate, fd, 0, 0, SIZE + 8192) == -EPERM, "grow: fallocate past the end is refused");
     check(sys(NR_fallocate, fd, FALLOC_FL_KEEP_SIZE, 0, SIZE + 8192) == -EPERM, "grow: even keeping the size");
-    check(sys(NR_fallocate, fd, 0, 0, 4096) == 0, "fallocate inside the file is allowed");
-    check(sys(NR_fallocate, fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, 4096) == -EPERM, "future write: punching a hole is refused");
+    check(sys(NR_fallocate, fd, 0, 0, PAGE) == 0, "fallocate inside the file is allowed");
+    check(sys(NR_fallocate, fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, PAGE) == -EPERM, "future write: punching a hole is refused");
     check(sys(NR_mmap, 0, SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == -EPERM, "future write: a writable shared mapping is refused");
 
     // hwui's reader: a shared read-only mapping of the received fd.
@@ -206,48 +216,52 @@ int cmain(void) {
     // forks, then F_SEAL_SHRINK | GROW | SEAL | FUTURE_WRITE. The writable view keeps
     // working; after the seal only read-only and executable views can be added, and
     // the executable one replaces part of a read-only one.
+    // Two pages, and a byte in the second.
+    u64 two = 2 * PAGE, at = PAGE + 904;
     fd = (int)sys(NR_memfd_create, "jit-zygote-cache", MFD_ALLOW_SEALING);
-    check(sys(NR_ftruncate, fd, 8192) == 0, "a second memfd, sized with ftruncate");
-    unsigned char *w = (unsigned char *)sys(NR_mmap, 0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-    check((i64)w > 0 && sys(NR_madvise, w, 8192, MADV_DONTFORK) == 0
+    check(sys(NR_ftruncate, fd, two) == 0, "a second memfd, sized with ftruncate");
+    unsigned char *w = (unsigned char *)sys(NR_mmap, 0, two, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    check((i64)w > 0 && sys(NR_madvise, w, two, MADV_DONTFORK) == 0
               && sys(NR_fcntl, fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL | F_SEAL_FUTURE_WRITE) == 0
               && sys(NR_fcntl, fd, F_GET_SEALS) == (F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_SEAL | F_SEAL_FUTURE_WRITE),
           "map it writable and out of children, then seal it as ART does");
     if ((i64)w > 0) {
-        w[5000] = 42;
+        w[at] = 42;
         unsigned char b = 0;
-        check(sys(NR_pread64, fd, &b, 1, 5000) == 1 && b == 42, "the earlier mapping can still write");
-        unsigned char *ro = (unsigned char *)sys(NR_mmap, 0, 8192, PROT_READ, MAP_SHARED, fd, 0);
-        check((i64)ro > 0 && ro[5000] == 42, "a read-only view made after the seal sees it");
+        check(sys(NR_pread64, fd, &b, 1, at) == 1 && b == 42, "the earlier mapping can still write");
+        unsigned char *ro = (unsigned char *)sys(NR_mmap, 0, two, PROT_READ, MAP_SHARED, fd, 0);
+        check((i64)ro > 0 && ro[at] == 42, "a read-only view made after the seal sees it");
         if ((i64)ro > 0) {
-            unsigned char *rx = (unsigned char *)sys(NR_mmap, ro + 4096, 4096, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, fd, 4096);
-            check(rx == ro + 4096 && rx[5000 - 4096] == 42 && sys(NR_mprotect, rx, 4096, PROT_READ | PROT_WRITE) == -EACCES,
+            unsigned char *rx = (unsigned char *)sys(NR_mmap, ro + PAGE, PAGE, PROT_READ | PROT_EXEC, MAP_SHARED | MAP_FIXED, fd, PAGE);
+            check(rx == ro + PAGE && rx[at - PAGE] == 42 && sys(NR_mprotect, rx, PAGE, PROT_READ | PROT_WRITE) == -EACCES,
                   "an executable view over part of it, which can't be made writable");
+            if (PAGE > 4096)
+                check(sys(NR_mmap, 0, 4096, PROT_READ, MAP_SHARED, fd, 4096) == -EINVAL, "big pages: a file offset 4 KiB into a page is EINVAL");
             i64 child = fork_();
             if (child == 0) {
                 // The writable view's range is free in the child: NOREPLACE takes it.
-                i64 there = sys(NR_mmap, w, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-                sys(NR_exit, !(there == (i64)w && rx[5000 - 4096] == 42));
+                i64 there = sys(NR_mmap, w, PAGE, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+                sys(NR_exit, !(there == (i64)w && rx[at - PAGE] == 42));
             }
             check(child > 0 && wait_status(child) == 0, "a forked child has the executable view and not the writable one");
-            sys(NR_munmap, ro, 8192);
+            sys(NR_munmap, ro, two);
         }
-        sys(NR_munmap, w, 8192);
+        sys(NR_munmap, w, two);
     }
     sys(NR_close, fd);
 
     // F_SEAL_WRITE waits until no shared mapping may write, in any process, read-only
     // ones of a writable descriptor too (Linux 6.7 and later count those).
     fd = (int)sys(NR_memfd_create, "write", MFD_ALLOW_SEALING);
-    sys(NR_ftruncate, fd, 8192);
-    w = (unsigned char *)sys(NR_mmap, 0, 8192, PROT_READ, MAP_SHARED, fd, 0);
+    sys(NR_ftruncate, fd, two);
+    w = (unsigned char *)sys(NR_mmap, 0, two, PROT_READ, MAP_SHARED, fd, 0);
     check((i64)w > 0 && sys(NR_fcntl, fd, F_ADD_SEALS, F_SEAL_WRITE) == -EBUSY, "F_SEAL_WRITE with a shared mapping that may write: EBUSY");
     // Something just past it, so that growing it has to move it.
-    i64 blocker = sys(NR_mmap, w + 8192, 4096, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
-    unsigned char *moved = (unsigned char *)sys(NR_mremap, w, 8192, 16384, MREMAP_MAYMOVE);
+    i64 blocker = sys(NR_mmap, w + two, PAGE, 0, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    unsigned char *moved = (unsigned char *)sys(NR_mremap, w, two, 2 * two, MREMAP_MAYMOVE);
     check((i64)moved > 0 && moved != w && sys(NR_fcntl, fd, F_ADD_SEALS, F_SEAL_WRITE) == -EBUSY, "still EBUSY once mremap has moved it");
     if ((i64)moved > 0) w = moved;
-    if (blocker > 0) sys(NR_munmap, blocker, 4096);
+    if (blocker > 0) sys(NR_munmap, blocker, PAGE);
     int p[2];
     sys(NR_pipe2, p, 0);
     pid = fork_();
@@ -256,19 +270,19 @@ int cmain(void) {
         sys(NR_read, p[0], &c, 1); // keep the inherited mapping until told
         sys(NR_exit, 0);
     }
-    sys(NR_munmap, w, 16384);
+    sys(NR_munmap, w, 2 * two);
     check(sys(NR_fcntl, fd, F_ADD_SEALS, F_SEAL_WRITE) == -EBUSY, "EBUSY while a forked child still has the mapping");
     sys(NR_write, p[1], "x", 1);
     wait_status(pid);
     sys(NR_close, p[0]);
     sys(NR_close, p[1]);
-    unsigned char *pw = (unsigned char *)sys(NR_mmap, 0, 8192, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    unsigned char *pw = (unsigned char *)sys(NR_mmap, 0, two, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
     check(sys(NR_fcntl, fd, F_ADD_SEALS, F_SEAL_WRITE) == 0, "once it has exited, F_SEAL_WRITE is added; private mappings don't count");
-    if ((i64)pw > 0) sys(NR_munmap, pw, 8192);
-    check(sys(NR_mmap, 0, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == -EPERM, "write: a writable shared mapping is refused");
-    r = (unsigned char *)sys(NR_mmap, 0, 8192, PROT_READ, MAP_SHARED, fd, 0);
-    check((i64)r > 0 && sys(NR_mprotect, r, 8192, PROT_READ | PROT_WRITE) == -EACCES, "a read-only one is allowed, and stays so");
-    if ((i64)r > 0) sys(NR_munmap, r, 8192);
+    if ((i64)pw > 0) sys(NR_munmap, pw, two);
+    check(sys(NR_mmap, 0, two, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == -EPERM, "write: a writable shared mapping is refused");
+    r = (unsigned char *)sys(NR_mmap, 0, two, PROT_READ, MAP_SHARED, fd, 0);
+    check((i64)r > 0 && sys(NR_mprotect, r, two, PROT_READ | PROT_WRITE) == -EACCES, "a read-only one is allowed, and stays so");
+    if ((i64)r > 0) sys(NR_munmap, r, two);
     check(sys(NR_pwrite64, fd, buf, 1, 0) == -EPERM && sys(NR_ftruncate, fd, 0) == 0, "write: no writes, but it can still shrink");
 
     // F_SEAL_SEAL, unknown bits.
@@ -282,13 +296,16 @@ int cmain(void) {
     sys(NR_close, fd);
 
     // F_SEAL_GROW alone: writes inside the file still work; past the end they don't.
+    // The end is 1808 bytes into the third page, so the last page boundary before it
+    // is two pages in whether the kernel writes in 4 KiB pieces or whole pages.
+    i64 end = (i64)two + 1808;
     fd = (int)sys(NR_memfd_create, "grow", MFD_ALLOW_SEALING);
-    sys(NR_ftruncate, fd, 10000);
+    sys(NR_ftruncate, fd, end);
     check(sys(NR_fcntl, fd, F_ADD_SEALS, F_SEAL_GROW) == 0, "seal a memfd against growing only");
-    check(sys(NR_pwrite64, fd, buf, 100, 4096) == 100, "grow: a write inside the file works");
-    check(sys(NR_pwrite64, fd, buf, 100, 10000) == -EPERM, "grow: a write at the end is refused");
-    check(sys(NR_pwrite64, fd, buf, 12000, 0) == 8192 && size_of(fd) == 10000, "grow: a write over the end stops at the last page boundary before it");
-    check(sys(NR_pwrite64, fd, buf, 1, 20000) == -EPERM && size_of(fd) == 10000, "grow: one past the end, and the size stays");
+    check(sys(NR_pwrite64, fd, buf, 100, PAGE) == 100, "grow: a write inside the file works");
+    check(sys(NR_pwrite64, fd, buf, 100, end) == -EPERM, "grow: a write at the end is refused");
+    check(sys(NR_pwrite64, fd, buf, end + 2000, 0) == (i64)two && size_of(fd) == end, "grow: a write over the end stops at the last page boundary before it");
+    check(sys(NR_pwrite64, fd, buf, 1, end + 10000) == -EPERM && size_of(fd) == end, "grow: one past the end, and the size stays");
     sys(NR_close, fd);
 
     // MFD_NOEXEC_SEAL; F_SEAL_EXEC on an executable memfd seals writing too, without
@@ -298,15 +315,15 @@ int cmain(void) {
     check(sys(NR_fcntl, fd, F_ADD_SEALS, F_SEAL_SHRINK) == 0, "and sealing is allowed without MFD_ALLOW_SEALING");
     sys(NR_close, fd);
     fd = (int)sys(NR_memfd_create, "exec", MFD_ALLOW_SEALING);
-    sys(NR_ftruncate, fd, 4096);
-    w = (unsigned char *)sys(NR_mmap, 0, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    sys(NR_ftruncate, fd, PAGE);
+    w = (unsigned char *)sys(NR_mmap, 0, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     check(sys(NR_fcntl, fd, F_ADD_SEALS, F_SEAL_EXEC) == 0, "F_SEAL_EXEC with a writable mapping");
     check(sys(NR_fcntl, fd, F_GET_SEALS) == (F_SEAL_EXEC | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE), "on an executable memfd it brings the write seals");
     if ((i64)w > 0) {
         w[10] = 7;
         unsigned char b = 0;
         check(sys(NR_pread64, fd, &b, 1, 10) == 1 && b == 7, "and the mapping still writes");
-        sys(NR_munmap, w, 4096);
+        sys(NR_munmap, w, PAGE);
     }
     sys(NR_close, fd);
 
@@ -361,9 +378,11 @@ int cmain(void) {
     return 0;
 }
 
-void __attribute__((noreturn)) cstart(void) {
+void __attribute__((noreturn)) cstart(u64 *sp) {
+    find_page_size(sp);
     sys(NR_exit_group, cmain());
     __builtin_unreachable();
 }
 
-__asm__(".global _start\n_start:\n bl cstart\n");
+// Entry: hand the initial stack (argc, argv, envp, auxv) to C.
+__asm__(".global _start\n_start:\n mov x0, sp\n bl cstart\n");

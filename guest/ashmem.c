@@ -42,6 +42,16 @@ static u64 slen(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
 static void puts_(const char *s) { sys(NR_write, 1, s, slen(s)); }
 static int streq(const char *a, const char *b) { while (*a && *a == *b) a++, b++; return *a == *b; }
 
+// The page size programs see (AT_PAGESZ): 4 KiB, or 16 KiB when zeroemu
+// emulates bigger pages. Found on the initial stack, past argv and envp.
+static u64 PAGE;
+static void find_page_size(u64 *sp) {
+    u64 *p = sp + sp[0] + 2; // past argc, argv and its null
+    while (*p) p++;          // past envp
+    for (p++; p[0]; p += 2)
+        if (p[0] == 6 /* AT_PAGESZ */) PAGE = p[1];
+}
+
 static int failures;
 static void check(int cond, const char *name) {
     puts_(cond ? "ok   " : "FAIL ");
@@ -56,20 +66,22 @@ int cmain(void) {
     static char name[256];
     check(sys(NR_ioctl, fd, ASHMEM_SET_NAME, "test-region") == 0 && sys(NR_ioctl, fd, ASHMEM_GET_NAME, name) == 0 && streq(name, "test-region"),
           "name a region");
-    check(sys(NR_ioctl, fd, ASHMEM_SET_SIZE, 8192) == 0 && sys(NR_ioctl, fd, ASHMEM_GET_SIZE) == 8192, "size it");
+    // Two pages, and a byte in the second.
+    u64 size = 2 * PAGE, second = PAGE + 4;
+    check(sys(NR_ioctl, fd, ASHMEM_SET_SIZE, size) == 0 && sys(NR_ioctl, fd, ASHMEM_GET_SIZE) == (i64)size, "size it");
 
-    char *a = (char *)sys(NR_mmap, 0, 8192, 3, 1 /* MAP_SHARED */, fd, 0);
-    char *b = (char *)sys(NR_mmap, 0, 8192, 3, 1, fd, 0);
+    char *a = (char *)sys(NR_mmap, 0, size, 3, 1 /* MAP_SHARED */, fd, 0);
+    char *b = (char *)sys(NR_mmap, 0, size, 3, 1, fd, 0);
     check((i64)a > 0 && (i64)b > 0 && a != b, "map it twice");
-    a[4100] = 42;
-    check(b[4100] == 42, "both mappings share the pages");
-    check(sys(NR_ioctl, fd, ASHMEM_SET_SIZE, 4096) == -EINVAL, "the size is fixed once mapped");
-    check(sys(NR_mmap, 0, 16384, 3, 1, fd, 0) == -EINVAL, "no mapping past the size");
+    a[second] = 42;
+    check(b[second] == 42, "both mappings share the pages");
+    check(sys(NR_ioctl, fd, ASHMEM_SET_SIZE, PAGE) == -EINVAL, "the size is fixed once mapped");
+    check(sys(NR_mmap, 0, size + PAGE, 3, 1, fd, 0) == -EINVAL, "no mapping past the size");
 
     check(sys(NR_ioctl, fd, ASHMEM_SET_PROT_MASK, 1 /* PROT_READ */) == 0 && sys(NR_ioctl, fd, ASHMEM_GET_PROT_MASK) == 1, "drop PROT_WRITE from the mask");
-    check(sys(NR_mmap, 0, 8192, 3, 1, fd, 0) == -EPERM, "then writable mappings are refused");
-    char *r = (char *)sys(NR_mmap, 0, 8192, 1, 1, fd, 0);
-    check((i64)r > 0 && r[4100] == 42, "a read-only one still sees the data");
+    check(sys(NR_mmap, 0, size, 3, 1, fd, 0) == -EPERM, "then writable mappings are refused");
+    char *r = (char *)sys(NR_mmap, 0, size, 1, 1, fd, 0);
+    check((i64)r > 0 && r[second] == 42, "a read-only one still sees the data");
     check(sys(NR_ioctl, fd, ASHMEM_SET_PROT_MASK, 3) == -EINVAL, "the mask never grows back");
 
     static u64 st[16];
@@ -83,9 +95,11 @@ int cmain(void) {
     return 0;
 }
 
-void __attribute__((noreturn)) cstart(void) {
+void __attribute__((noreturn)) cstart(u64 *sp) {
+    find_page_size(sp);
     sys(NR_exit_group, cmain());
     __builtin_unreachable();
 }
 
-__asm__(".global _start\n_start:\n bl cstart\n");
+// Entry: hand the initial stack (argc, argv, envp, auxv) to C.
+__asm__(".global _start\n_start:\n mov x0, sp\n bl cstart\n");

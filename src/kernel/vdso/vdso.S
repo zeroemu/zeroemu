@@ -28,7 +28,7 @@
 
 	.text
 
-// x2 = the [vvar] page. It is the page below this image, wherever that is mapped.
+// x2 = the [vvar] page. It is 16 KiB below this image, wherever that is mapped.
 .macro	vvar_page
 	adrp	x2, _vvar
 	add	x2, x2, :lo12:_vvar

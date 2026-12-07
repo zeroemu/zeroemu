@@ -330,6 +330,17 @@ impl Image {
         tested && self.abi == host_abi()
     }
 
+    /// The tested image's 16 KB page-size build (`google_apis_playstore_ps16k`):
+    /// tested too, though the other is the one zeroemu boots when none is named.
+    pub fn is_tested_16k(&self) -> bool {
+        let tested = if self.in_sdk {
+            self.level == TESTED_LEVEL && self.tag == format!("{TESTED_TAG}_ps16k")
+        } else {
+            self.level == TESTED_LEVEL && self.tags == [TESTED_TAG, "page_size_16kb"]
+        };
+        tested && self.abi == host_abi()
+    }
+
     /// Built for 16 KB pages: "ps16k" in the package's tag, or page_size_16kb among
     /// SystemImage.TagId's.
     pub fn page_size_16k(&self) -> bool {
@@ -395,9 +406,6 @@ fn unsupported_by_properties(img: &Image) -> Option<String> {
     if img.abi != host_abi() {
         return Some(format!("{} image; {} runs {} images", img.abi, host_name(), host_abi()));
     }
-    if img.page_size_16k() {
-        return Some("16 KB page size isn't supported yet".into());
-    }
     None
 }
 
@@ -408,7 +416,7 @@ pub fn classify(img: &Image) -> Support {
     }
     match probe(&img.system_img()) {
         Err(why) => Support::Unsupported(why),
-        Ok(()) if img.is_tested() => Support::Tested,
+        Ok(()) if img.is_tested() || img.is_tested_16k() => Support::Tested,
         Ok(()) => Support::Untested,
     }
 }
@@ -515,7 +523,13 @@ pub fn pick(spec: &str, images: &[Image], classify: impl Fn(&Image) -> Support) 
     let mut found: Vec<(&Image, Support)> = here.into_iter().map(|i| (i, classify(i))).collect();
     if found.len() > 1 {
         let boots: Vec<usize> = (0..found.len()).filter(|&i| found[i].1.boots()).collect();
-        let chosen = boots.iter().copied().find(|&i| found[i].1 == Support::Tested).or_else(|| (boots.len() == 1).then(|| boots[0]));
+        // The tested image before its 16 KB build, which is tested too.
+        let chosen = boots
+            .iter()
+            .copied()
+            .find(|&i| found[i].1 == Support::Tested && found[i].0.is_tested())
+            .or_else(|| boots.iter().copied().find(|&i| found[i].1 == Support::Tested))
+            .or_else(|| (boots.len() == 1).then(|| boots[0]));
         if let Some(i) = chosen {
             let (img, s) = found.swap_remove(i);
             return Ok((img.clone(), s));
@@ -753,7 +767,7 @@ mod tests {
         let want = |name: &str, abi: &str, s: &str| assert_eq!(got.get(&format!("{name} {abi}")).map(String::as_str), Some(s), "{name} {abi}: {got:?}");
         want("android-36.1/google_apis_playstore", host, "tested");
         want("android-36/google_apis", host, "unsupported: ext4 partitions aren't supported yet");
-        want("android-36/google_apis_ps16k", host, "unsupported: 16 KB page size isn't supported yet");
+        want("android-36/google_apis_ps16k", host, "untested");
         want("android-35/google_apis_playstore", host, "untested");
         want("android-35/google_apis_playstore", other, &format!("unsupported: {other} image; {} runs {host} images", host_name()));
         want("android-34/default", host, "unsupported: its system partition isn't EROFS");
@@ -804,12 +818,12 @@ mod tests {
         assert_eq!(img.name(), format!("{TESTED_LEVEL}/google_apis_playstore_ps16k"));
         assert_eq!(img.package(), format!("system-images;{TESTED_LEVEL};google_apis_playstore_ps16k;{host}"));
         assert_eq!(img.tags, ["google_apis_playstore", "page_size_16kb"]);
-        assert!(!img.is_tested());
-        let sixteen = Support::Unsupported("16 KB page size isn't supported yet".into());
-        assert_eq!(classify(img), sixteen);
+        assert!(!img.is_tested() && img.is_tested_16k() && img.page_size_16k());
+        assert_eq!(classify(img), Support::Tested);
         let other = images.iter().find(|i| i.dir == other).unwrap();
         assert_eq!(other.name(), "android-35/google_apis_playstore");
-        assert_eq!(classify(other), sixteen);
+        assert!(other.page_size_16k() && !other.is_tested_16k());
+        assert_eq!(classify(other), Support::Untested);
         let ext = images.iter().find(|i| i.dir == ext).unwrap();
         assert!(!ext.is_tested());
         assert_eq!(classify(ext), Support::Untested);
@@ -818,9 +832,10 @@ mod tests {
 
         let pick_ = |s: &str| pick(s, &images, classify).map(|(i, s)| (i.package(), s));
         assert_eq!(pick_(TESTED_LEVEL), Ok((tested_package(), Support::Tested)));
-        assert!(pick_(&format!("{TESTED_LEVEL}/google_apis_playstore_ps16k")).unwrap_err().contains("16 KB page size"));
-        assert!(pick_(&format!("system-images;{TESTED_LEVEL};google_apis_playstore_ps16k;{host}")).unwrap_err().contains("16 KB page size"));
-        assert!(pick_("android-35").unwrap_err().contains("16 KB page size"));
+        let ps16k_package = format!("system-images;{TESTED_LEVEL};google_apis_playstore_ps16k;{host}");
+        assert_eq!(pick_(&format!("{TESTED_LEVEL}/google_apis_playstore_ps16k")), Ok((ps16k_package.clone(), Support::Tested)));
+        assert_eq!(pick_(&ps16k_package), Ok((ps16k_package.clone(), Support::Tested)));
+        assert_eq!(pick_("android-35"), Ok((format!("system-images;android-35;google_apis_playstore;{host}"), Support::Untested)));
 
         // A copy outside an SDK: its properties are all there is.
         let copy = d.0.join("copies/ps16k");
@@ -828,7 +843,7 @@ mod tests {
         put(&copy.join("system.img"), &fake_system_img("erofs"));
         let (img, s) = classify_file(&copy.join("system.img"));
         let img = img.unwrap();
-        assert_eq!((img.name(), img.in_sdk, s), (format!("{TESTED_LEVEL}/google_apis_playstore"), false, sixteen));
+        assert_eq!((img.name(), img.in_sdk, s), (format!("{TESTED_LEVEL}/google_apis_playstore"), false, Support::Tested));
         let tested = d.0.join("copies/tested");
         put(&tested.join("source.properties"), props(TESTED_LEVEL, TESTED_TAG, host).as_bytes());
         put(&tested.join("system.img"), &fake_system_img("erofs"));

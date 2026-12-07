@@ -70,8 +70,17 @@ signals use Linux-compatible frames, so mksh pipelines, `$(...)`, background
 jobs, `trap`, and `kill` all work. 40 rounds of `$(ls /system/bin | wc -l)`
 (120 processes) take ~1 s.
 
-Guest pages are 4 KB. There is no 16 KB mode, so images built for 16 KB pages
-(tags containing `ps16k`) aren't supported.
+Guest frames and page tables are 4 KB. For an image built for 16 KB pages (a tag
+containing `ps16k`, or `page_size_16kb` in `SystemImage.TagId`) programs see 16 KB
+pages, as on Android's own x86_64 16 KB emulator kernels, which emulate the page
+size the same way: `AT_PAGESZ` and `androidboot.hardware.cpu.pagesize` say 16384,
+and what `mmap`, `munmap`, `mprotect`, `madvise`, `mremap`, `msync`, `mlock`,
+`mincore`, `brk` and userfaultfd take or give is aligned and rounded to 16 KB
+(`AddressSpace::page_size`, `mm::program_page_size`). A fault fills the whole 16 KB
+page, so what `/proc` counts and `mincore` shows are whole pages, as on a device;
+copy-on-write still copies 4 KB at a time. `ZEROEMU_PAGE_SIZE=16384` runs any guest that way (the test guests run under
+both). The vDSO's data page and code, and the signal page, are on 16 KB boundaries
+whichever size programs see.
 
 ## IPC and system services (M3)
 

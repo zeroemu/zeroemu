@@ -319,7 +319,7 @@ impl Resource {
 
     fn backing(self: &Arc<Self>, delta: u64, len: u64) -> Result<Backing, i64> {
         let end = delta.checked_add(len).ok_or(EINVAL)?;
-        if self.size == 0 || end > self.size.div_ceil(phys::PAGE) * phys::PAGE {
+        if self.size == 0 || end > self.size.next_multiple_of(crate::mm::program_page_size()) {
             return Err(EINVAL);
         }
         if self.blob_mem == gpu::BLOB_MEM_HOST3D || self.blob_mem == gpu::BLOB_MEM_HOST3D_GUEST {
@@ -479,7 +479,7 @@ impl Device {
             dev: self.clone(),
             card: block::minor(rdev) == 0,
             st: Mutex::new(OpenSt { ctx: 0, capset: 0, poll_mask: 0, atomic_cap: false }),
-            gems: Mutex::new(Gems { next: 1, off: phys::PAGE, map: HashMap::new() }),
+            gems: Mutex::new(Gems { next: 1, off: crate::mm::program_page_size(), map: HashMap::new() }),
             events: Arc::new(Evq { q: Mutex::new(VecDeque::new()) }),
             name: if block::minor(rdev) == 0 { "/dev/dri/card0" } else { "/dev/dri/renderD128" },
         }
@@ -536,7 +536,7 @@ struct Gems {
 impl Gems {
     fn alloc_off(&mut self, size: u64) -> u64 {
         let off = self.off;
-        self.off = off + size.div_ceil(phys::PAGE) * phys::PAGE;
+        self.off = off + size.next_multiple_of(crate::mm::program_page_size());
         off
     }
 
@@ -629,7 +629,7 @@ impl Open {
         let gem = gems
             .map
             .values()
-            .find(|g| offset >= g.mmap_off && offset - g.mmap_off < g.res.size.div_ceil(phys::PAGE) * phys::PAGE)
+            .find(|g| offset >= g.mmap_off && offset - g.mmap_off < g.res.size.next_multiple_of(crate::mm::program_page_size()))
             .cloned()
             .ok_or(EINVAL)?;
         let delta = offset - gem.mmap_off;

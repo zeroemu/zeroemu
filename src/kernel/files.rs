@@ -894,7 +894,7 @@ impl Kernel {
                             if want > 1 << 31 {
                                 return Err(EINVAL);
                             }
-                            let size = want.max(phys::PAGE as usize).next_power_of_two();
+                            let size = want.max(crate::mm::program_page_size() as usize).next_power_of_two();
                             if size > st.cap && size > self.sysctl.pipe_max_size() && !self.creds(t).capable(super::creds::CAP_SYS_RESOURCE) {
                                 return Err(EPERM);
                             }

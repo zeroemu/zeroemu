@@ -4,7 +4,7 @@
 
 use crate::arch::Arch;
 use crate::errno::*;
-use crate::mm::{AddressSpace, Backing, Placement, STACK_SIZE, STACK_TOP, page_down, page_up};
+use crate::mm::{AddressSpace, Backing, Placement, STACK_SIZE, STACK_TOP};
 use crate::pagecache::PageSource;
 use crate::paging::{PROT_EXEC, PROT_READ, PROT_WRITE};
 use crate::phys::{self, PAGE};
@@ -105,6 +105,11 @@ pub fn load(mm: &mut AddressSpace, src: &Arc<dyn PageSource>, size: u64, name: &
             _ => {}
         }
     }
+    // Pages are the program's (AddressSpace::page_size), as a kernel with that page
+    // size would load it.
+    let page = mm.page_size();
+    let page_down = |v: u64| v & !(page - 1);
+    let page_up = |v: u64| v.saturating_add(page - 1) & !(page - 1);
     let lo = page_down(segs.iter().map(|s| s.vaddr).min().ok_or_else(|| bad("no loadable segments"))?);
     let hi = page_up(segs.iter().map(|s| s.vaddr + s.memsz).max().unwrap());
     let span = hi - lo;
@@ -117,7 +122,7 @@ pub fn load(mm: &mut AddressSpace, src: &Arc<dyn PageSource>, size: u64, name: &
     // Gaps between segments are inaccessible, as with Linux's loader.
     mm.map(Placement::Fixed(lo + bias), span, 0, Backing::Anon)
         .map_err(|e| bad(&format!("cannot map at {:#x} (errno {e})", lo + bias)))?;
-    let in_step = segs.iter().all(|s| (s.vaddr ^ s.offset).is_multiple_of(PAGE));
+    let in_step = segs.iter().all(|s| (s.vaddr ^ s.offset).is_multiple_of(page));
     let apart = segs.windows(2).all(|w| page_up(w[0].vaddr + w[0].memsz) <= page_down(w[1].vaddr));
     if in_step && apart {
         for s in &segs {
@@ -143,18 +148,18 @@ pub fn load(mm: &mut AddressSpace, src: &Arc<dyn PageSource>, size: u64, name: &
         // contents and both's protection.
         let mut prot_of: BTreeMap<u64, u32> = BTreeMap::new();
         for s in &segs {
-            for page in (page_down(s.vaddr)..page_up(s.vaddr + s.memsz)).step_by(PAGE as usize) {
-                *prot_of.entry(page).or_insert(0) |= s.prot;
+            for at in (page_down(s.vaddr)..page_up(s.vaddr + s.memsz)).step_by(page as usize) {
+                *prot_of.entry(at).or_insert(0) |= s.prot;
             }
         }
-        for &page in prot_of.keys() {
-            mm.protect(page + bias, PAGE, PROT_READ | PROT_WRITE).map_err(|e| bad(&format!("mprotect errno {e}")))?;
+        for &at in prot_of.keys() {
+            mm.protect(at + bias, page, PROT_READ | PROT_WRITE).map_err(|e| bad(&format!("mprotect errno {e}")))?;
         }
         for s in &segs {
             mm.write_force(s.vaddr + bias, &read(s.offset, s.filesz as usize)?).map_err(|e| bad(&format!("errno {e}")))?;
         }
-        for (&page, &prot) in &prot_of {
-            mm.protect(page + bias, PAGE, prot).map_err(|e| bad(&format!("mprotect errno {e}")))?;
+        for (&at, &prot) in &prot_of {
+            mm.protect(at + bias, page, prot).map_err(|e| bad(&format!("mprotect errno {e}")))?;
         }
     }
 
@@ -241,7 +246,7 @@ pub fn build_stack(mm: &mut AddressSpace, main: &Image, interp_base: u64, argv: 
         (AT_PHDR, main.phdr),
         (AT_PHENT, 56),
         (AT_PHNUM, main.phnum),
-        (AT_PAGESZ, 4096),
+        (AT_PAGESZ, mm.page_size()),
         (AT_BASE, interp_base),
         (AT_ENTRY, main.entry),
         (AT_UID, ids.uid as u64),

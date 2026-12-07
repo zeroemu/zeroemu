@@ -55,7 +55,9 @@ pub fn open_system_image(path: &Path, apexes: bool) -> io::Result<Vfs> {
     Ok(vfs)
 }
 
-/// Mounts each `<dir>/*.apex` at /apex/<name>, opened lazily on first access.
+/// Mounts each `<dir>/*.apex` and `<dir>/*.capex` (a compressed APEX, as some images
+/// name them; others call those `.apex` too) at /apex/<name>, opened lazily on first
+/// access.
 fn mount_apexes(vfs: &mut Vfs, dir: &str) -> io::Result<()> {
     let Ok(node) = vfs.resolve("/", dir, true) else {
         return Ok(());
@@ -64,7 +66,7 @@ fn mount_apexes(vfs: &mut Vfs, dir: &str) -> io::Result<()> {
         .readdir(&node)
         .map_err(|e| io::Error::other(format!("readdir {dir}: errno {e}")))?;
     for e in entries {
-        let Some(stem) = e.name.strip_suffix(".apex") else {
+        let Some(stem) = e.name.strip_suffix(".apex").or_else(|| e.name.strip_suffix(".capex")) else {
             continue;
         };
         // Google-signed builds ship com.google.android.X; it mounts as com.android.X.

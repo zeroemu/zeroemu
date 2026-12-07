@@ -319,9 +319,11 @@ static int run(u64 *sp) {
     u64 argc = sp[0];
     char **envp = (char **)(sp + 1 + argc + 1);
     while (*envp) envp++;
-    u64 sysinfo_ehdr = 0;
-    for (u64 *a = (u64 *)(envp + 1); a[0]; a += 2)
+    u64 sysinfo_ehdr = 0, page = 0;
+    for (u64 *a = (u64 *)(envp + 1); a[0]; a += 2) {
         if (a[0] == 33) sysinfo_ehdr = a[1];
+        if (a[0] == 6) page = a[1]; // AT_PAGESZ: 4 KiB, or 16 KiB with bigger pages
+    }
 
     // The virtual counter: CLOCK_MONOTONIC on every vCPU, from its first read.
     check(cntfrq() != 0, "CNTFRQ_EL0 is readable at EL0");
@@ -391,7 +393,7 @@ static int run(u64 *sp) {
     check(sys(NR_getcpu, 8, 0, 0) == -EFAULT, "getcpu to a bad address is EFAULT");
 
     // The vDSO.
-    check(sysinfo_ehdr != 0 && sysinfo_ehdr % 4096 == 0, "AT_SYSINFO_EHDR is a page");
+    check(sysinfo_ehdr != 0 && page >= 4096 && sysinfo_ehdr % page == 0, "AT_SYSINFO_EHDR is a page");
     if (!sysinfo_ehdr) {
         puts_(failures ? "SOME CHECKS FAILED\n" : "all checks passed\n");
         return failures;

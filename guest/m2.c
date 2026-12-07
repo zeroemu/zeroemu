@@ -76,6 +76,16 @@ void *memcpy(void *d, const void *s, u64 n) { char *p = d; const char *q = s; wh
 static u64 slen(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
 static void puts_(const char *s) { sys(NR_write, 1, s, slen(s)); }
 
+// The page size programs see (AT_PAGESZ): 4 KiB, or 16 KiB when zeroemu
+// emulates bigger pages. Found on the initial stack, past argv and envp.
+static u64 PAGE;
+static void find_page_size(u64 *sp) {
+    u64 *p = sp + sp[0] + 2; // past argc, argv and its null
+    while (*p) p++;          // past envp
+    for (p++; p[0]; p += 2)
+        if (p[0] == 6 /* AT_PAGESZ */) PAGE = p[1];
+}
+
 static int failures;
 static void check(int cond, const char *name) {
     puts_(cond ? "ok   " : "FAIL ");
@@ -185,10 +195,11 @@ static void on_segv(int sig, void *info, void *uc) {
     (void)sig; (void)uc;
     fault_addr = *(u64 *)((char *)info + 16); // si_addr
     faults++;
-    sys(NR_mprotect, fault_page, 4096, PROT_RW); // fix it; the store is retried
+    sys(NR_mprotect, fault_page, PAGE, PROT_RW); // fix it; the store is retried
 }
 
 int cmain(i64 *sp) {
+    find_page_size((u64 *)sp);
     // Threads + atomics + futex mutex + CLONE_CHILD_CLEARTID join.
     int tids[4];
     for (int i = 0; i < 4; i++) {
@@ -228,18 +239,18 @@ int cmain(i64 *sp) {
     // mprotect + SIGSEGV handler + rt_sigreturn (via the kernel trampoline).
     struct sigaction_k act = { (void *)on_segv, 4 /* SA_SIGINFO */, 0, 0 };
     check(sys(NR_rt_sigaction, 11, &act, 0, 8) == 0, "rt_sigaction(SIGSEGV)");
-    fault_page = map(4096, PROT_RW);
+    fault_page = map(PAGE, PROT_RW);
     fault_page[0] = 1;
-    sys(NR_mprotect, fault_page, 4096, 1 /* PROT_READ */);
+    sys(NR_mprotect, fault_page, PAGE, 1 /* PROT_READ */);
     fault_page[100] = 7; // faults, handler unprotects, store retried
     check(faults == 1 && fault_addr == (u64)(fault_page + 100) && fault_page[100] == 7, "fault -> handler -> sigreturn -> retry");
 
     // munmap then a fixed remap reads back zero.
-    char *p = map(8192, PROT_RW);
-    p[0] = 55; p[4096] = 66;
-    sys(NR_munmap, p, 8192);
-    char *q = (char *)sys(NR_mmap, p, 8192, PROT_RW, MAP_PRIV_ANON | 0x10 /* FIXED */, -1, 0);
-    check(q == p && q[0] == 0 && q[4096] == 0, "munmap discards contents");
+    char *p = map(2 * PAGE, PROT_RW);
+    p[0] = 55; p[PAGE] = 66;
+    sys(NR_munmap, p, 2 * PAGE);
+    char *q = (char *)sys(NR_mmap, p, 2 * PAGE, PROT_RW, MAP_PRIV_ANON | 0x10 /* FIXED */, -1, 0);
+    check(q == p && q[0] == 0 && q[PAGE] == 0, "munmap discards contents");
 
     // mremap grows and moves while keeping data.
     char *r = map(8192, PROT_RW);
@@ -251,18 +262,18 @@ int cmain(i64 *sp) {
 
     // A 64 GiB reservation costs nothing until touched.
     char *big = (char *)sys(NR_mmap, 0, 64ul << 30, 0, MAP_PRIV_ANON | 0x4000, -1, 0);
-    int ok = (i64)big > 0 && sys(NR_mprotect, big + (32ul << 30), 4096, PROT_RW) == 0;
+    int ok = (i64)big > 0 && sys(NR_mprotect, big + (32ul << 30), PAGE, PROT_RW) == 0;
     if (ok) big[32ul << 30] = 1;
     check(ok && big[32ul << 30] == 1, "64 GiB PROT_NONE reservation, one page used");
 
     // bionic's atexit array: mprotect one page read-only and back, which
     // splits the mapping, then grow it with mremap. Linux rejoins the
     // mapping, so the source is a single mapping again.
-    char *ax = (char *)sys(NR_mmap, 0, 8192, PROT_RW, MAP_PRIV_ANON, -1, 0);
+    char *ax = (char *)sys(NR_mmap, 0, 2 * PAGE, PROT_RW, MAP_PRIV_ANON, -1, 0);
     ax[0] = 5;
-    sys(NR_mprotect, ax + 4096, 4096, 1 /* PROT_READ */);
-    sys(NR_mprotect, ax, 8192, PROT_RW);
-    char *ax2 = (char *)sys(NR_mremap, ax, 8192, 16384, 1 /* MREMAP_MAYMOVE */, 0);
+    sys(NR_mprotect, ax + PAGE, PAGE, 1 /* PROT_READ */);
+    sys(NR_mprotect, ax, 2 * PAGE, PROT_RW);
+    char *ax2 = (char *)sys(NR_mremap, ax, 2 * PAGE, 4 * PAGE, 1 /* MREMAP_MAYMOVE */, 0);
     check((i64)ax2 > 0 && ax2[0] == 5, "mremap after mprotect splits and rejoins");
 
     // sigwaitinfo: a blocked signal is taken without its handler running.

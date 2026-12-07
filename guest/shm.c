@@ -47,6 +47,16 @@ static u64 slen(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
 static int seq(const char *a, const char *b, u64 n) { while (n--) if (*a++ != *b++) return 0; return 1; }
 static void puts_(const char *s) { sys(NR_write, 1, s, slen(s)); }
 
+// The page size programs see (AT_PAGESZ): 4 KiB, or 16 KiB when zeroemu
+// emulates bigger pages. Found on the initial stack, past argv and envp.
+static u64 PAGE;
+static void find_page_size(u64 *sp) {
+    u64 *p = sp + sp[0] + 2; // past argc, argv and its null
+    while (*p) p++;          // past envp
+    for (p++; p[0]; p += 2)
+        if (p[0] == 6 /* AT_PAGESZ */) PAGE = p[1];
+}
+
 static int failures;
 static void check(int cond, const char *name) {
     puts_(cond ? "ok   " : "FAIL ");
@@ -101,20 +111,20 @@ int cmain(void) {
     wait_status(pid);
     check(shared[0] == 42 && priv[0] == 1, "fork: MAP_SHARED shared, MAP_PRIVATE copied");
 
-    // ---- a tmpfs file mapped shared by two processes, coherent with write() ----
+    // ---- a tmpfs file of two pages mapped shared by two processes, coherent with write() ----
     int sf = (int)sys(NR_openat, AT_FDCWD, "/dev/shm-test", O_RDWR | O_CREAT | O_TRUNC, 0600);
-    sys(NR_ftruncate, sf, 8192);
-    char *m = mmap_(8192, MAP_SHARED, sf);
+    sys(NR_ftruncate, sf, 2 * PAGE);
+    char *m = mmap_(2 * PAGE, MAP_SHARED, sf);
     pid = fork_();
     if (pid == 0) {
-        char *cm = mmap_(8192, MAP_SHARED, sf); // a second, independent mapping
-        memcpy(cm + 4096, "from child", 10);
+        char *cm = mmap_(2 * PAGE, MAP_SHARED, sf); // a second, independent mapping
+        memcpy(cm + PAGE, "from child", 10);
         sys(NR_exit_group, 0);
     }
     wait_status(pid);
     char fbuf[16];
-    sys(NR_pread64, sf, fbuf, 10, 4096);
-    check(seq(m + 4096, "from child", 10) && seq(fbuf, "from child", 10), "file pages shared across processes and read()");
+    sys(NR_pread64, sf, fbuf, 10, PAGE);
+    check(seq(m + PAGE, "from child", 10) && seq(fbuf, "from child", 10), "file pages shared across processes and read()");
     sys(NR_lseek, sf, 0, 0);
     sys(NR_write, sf, "written", 7);
     check(seq(m, "written", 7), "write() shows up in an existing mapping");
@@ -151,17 +161,19 @@ int cmain(void) {
     }
 
     // ---- unmapping a shared view leaves the object intact ----
-    sys(NR_munmap, m, 8192);
-    char *again = mmap_(8192, MAP_SHARED, sf);
-    check(seq(again, "written", 7) && seq(again + 4096, "from child", 10), "remapping sees the same contents");
+    sys(NR_munmap, m, 2 * PAGE);
+    char *again = mmap_(2 * PAGE, MAP_SHARED, sf);
+    check(seq(again, "written", 7) && seq(again + PAGE, "from child", 10), "remapping sees the same contents");
 
     puts_(failures ? "SOME CHECKS FAILED\n" : "all checks passed\n");
     return failures;
 }
 
-void __attribute__((noreturn)) cstart(void) {
+void __attribute__((noreturn)) cstart(u64 *sp) {
+    find_page_size(sp);
     sys(NR_exit_group, cmain());
     __builtin_unreachable();
 }
 
-__asm__(".global _start\n_start:\n bl cstart\n");
+// Entry: hand the initial stack (argc, argv, envp, auxv) to C.
+__asm__(".global _start\n_start:\n mov x0, sp\n bl cstart\n");

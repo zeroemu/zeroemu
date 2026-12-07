@@ -41,7 +41,6 @@ typedef unsigned char u8;
 #define MADV_DONTNEED 4
 #define SIGCHLD 17
 #define EINVAL 22
-#define PAGE 4096L
 
 static inline i64 sc6(long n, long a, long b, long c, long d, long e, long f) {
     register long x8 __asm__("x8") = n;
@@ -58,6 +57,16 @@ static inline i64 sc6(long n, long a, long b, long c, long d, long e, long f) {
 
 static u64 slen(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
 static void print(const char *s) { sc(NR_write, 1, s, slen(s)); }
+// The page size programs see (AT_PAGESZ): 4 KiB, or 16 KiB when pages are bigger.
+// Found on the initial stack, past argv and envp.
+static long PAGE;
+static void find_page_size(u64 *sp) {
+    u64 *p = sp + sp[0] + 2; // past argc, argv and its null
+    while (*p) p++;          // past envp
+    for (p++; p[0]; p += 2)
+        if (p[0] == 6 /* AT_PAGESZ */) PAGE = (long)p[1];
+}
+
 static int failures;
 static void check(int ok, const char *what) {
     if (!ok) { print("FAIL "); print(what); print("\n"); failures++; }
@@ -70,12 +79,12 @@ static void fill(u8 *a, u8 v, long n) { for (long i = 0; i < n; i++) a[i] = v; }
 static long open_rw(const char *p) { return sc6(NR_openat, AT_FDCWD, (long)p, O_RDWR | O_CREAT | O_TRUNC, 0600, 0, 0); }
 static void *map(long len, int prot, int flags, long fd, long off) { return (void *)sc6(NR_mmap, 0, len, prot, flags, fd, off); }
 
-static u8 big[PAGE * 16];
+static u8 big[16384 * 16]; // 16 pages of up to 16 KiB
 
 static void private_mappings(const char *path) {
     long fd = open_rw(path);
-    fill(big, 7, sizeof big);
-    check(sc(NR_write, fd, big, sizeof big) == sizeof big, "write the file");
+    fill(big, 7, PAGE * 16);
+    check(sc(NR_write, fd, big, PAGE * 16) == PAGE * 16, "write the file");
     u8 *a = map(PAGE * 16, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
     u8 *b = map(PAGE * 16, PROT_READ, MAP_PRIVATE, fd, 0);
     check(same(a, 7, PAGE * 16), "a private mapping reads the file");
@@ -154,9 +163,13 @@ static void edges(const char *path) {
     sc(NR_close, fd, 0, 0);
 }
 
-__asm__(".global _start\n_start:\n bl cstart\n");
+// Entry: hand the initial stack (argc, argv, envp, auxv) to C.
+__asm__(".global _start\n_start:\n mov x0, sp\n bl cstart\n");
 
-void cstart(void) {
+void cstart(u64 *sp) {
+    find_page_size(sp);
+    check(PAGE >= 4096 && PAGE <= 16384, "AT_PAGESZ: 4 KiB to 16 KiB, which `big` has room for");
+    if (failures) sc(NR_exit_group, 1, 0, 0);
     private_mappings("/data/mapfile-a");
     shared_mappings("/data/mapfile-b");
     edges("/data/mapfile-c");

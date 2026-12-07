@@ -1490,6 +1490,7 @@ impl Kernel {
     pub fn new_address_space(&self) -> Result<AddressSpace, i64> {
         let asid = self.phys.alloc_asid()?;
         let mut mm = AddressSpace::new(self.phys.clone(), &self.kwin, asid).inspect_err(|_| self.phys.free_asid(asid))?;
+        mm.set_page_size(crate::mm::program_page_size());
         // Where signal handlers return to: the vDSO, as on Linux, or a page of its own.
         if let Some(v) = &self.vdso {
             v.map(&mut mm)?;

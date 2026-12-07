@@ -66,6 +66,16 @@ static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
 void *memset(void *d, int c, u64 n) { char *p = d; while (n--) *p++ = (char)c; return d; }
 static u64 slen(const char *s) { u64 n = 0; while (s[n]) n++; return n; }
 static void puts_(const char *s) { sys(NR_write, 1, s, slen(s)); }
+// The page size programs see (AT_PAGESZ): 4 KiB, or 16 KiB when zeroemu
+// emulates bigger pages. Found on the initial stack, past argv and envp.
+static u64 PAGE;
+static void find_page_size(u64 *sp) {
+    u64 *p = sp + sp[0] + 2; // past argc, argv and its null
+    while (*p) p++;          // past envp
+    for (p++; p[0]; p += 2)
+        if (p[0] == 6 /* AT_PAGESZ */) PAGE = p[1];
+}
+
 static int failures;
 static void check(int cond, const char *name) {
     puts_(cond ? "ok   " : "FAIL ");
@@ -226,14 +236,14 @@ static int queued(volatile int *w, int priv) {
 // flush_tlb_page and flush_tlb_range (arch/arm64/include/asm/tlbflush.h) reach every
 // CPU and wait for them.
 static void dropped_everywhere(u64 pages, int n, const char *name) {
-    char *m = (char *)sys(NR_mmap, 0, 4 * 4096, 3, 0x22, -1, 0);
-    watched = (volatile int *)(m + 4096);
+    char *m = (char *)sys(NR_mmap, 0, 4 * PAGE, 3, 0x22, -1, 0);
+    watched = (volatile int *)(m + PAGE);
     *watched = 1;
     watch_started = watch_dropped = watch_result = 0;
     spawn(stacks[n] + 16384, watch, 0, &ctid[n]);
     for (int i = 0; i < 200 && !watch_started; i++) nap_ms(5);
     nap_ms(20); // reading it through its TLB by now
-    sys(NR_madvise, (u64)watched, pages * 4096, 4 /* MADV_DONTNEED */);
+    sys(NR_madvise, (u64)watched, pages * PAGE, 4 /* MADV_DONTNEED */);
     watch_dropped = 1;
     for (int i = 0; i < 200 && !watch_result; i++) nap_ms(5);
     check(watch_result == 1, name);
@@ -354,31 +364,31 @@ int cmain(void) {
 
     // --- lengths that can't be
     check(sys(NR_mmap, 0, -1L, 1, 0x22, -1, 0) == -12, "mmap of (size_t)-1 bytes is ENOMEM");
-    i64 m = sys(NR_mmap, 0, 4 * 4096, 3, 0x22, -1, 0);
+    i64 m = sys(NR_mmap, 0, 4 * PAGE, 3, 0x22, -1, 0);
     i64 pid = fork_();
-    if (pid == 0) sys(NR_exit_group, sys(NR_mremap, m, -1L, 4096, 0, 0) == -14 ? 0 : 3);
+    if (pid == 0) sys(NR_exit_group, sys(NR_mremap, m, -1L, PAGE, 0, 0) == -14 ? 0 : 3);
     check(reap(pid, 3000) == 0, "mremap with an old length of (size_t)-1 is EFAULT, and unmaps nothing");
 
     // --- prefaulting maps pages without touching them
     unsigned char vec[4];
-    i64 pm = sys(NR_mmap, 0, 4 * 4096, 3, 0x22, -1, 0);
-    check(sys(NR_madvise, pm + 4096, 2 * 4096, 23 /* MADV_POPULATE_WRITE */) == 0 && sys(NR_mincore, pm, 4 * 4096, vec) == 0
+    i64 pm = sys(NR_mmap, 0, 4 * PAGE, 3, 0x22, -1, 0);
+    check(sys(NR_madvise, pm + PAGE, 2 * PAGE, 23 /* MADV_POPULATE_WRITE */) == 0 && sys(NR_mincore, pm, 4 * PAGE, vec) == 0
           && !vec[0] && vec[1] && vec[2] && !vec[3], "MADV_POPULATE_WRITE maps the pages it is given, and only those");
-    i64 pp = sys(NR_mmap, 0, 2 * 4096, 3, 0x8022 /* MAP_POPULATE */, -1, 0);
-    check(sys(NR_mincore, pp, 2 * 4096, vec) == 0 && vec[0] && vec[1], "MAP_POPULATE maps the pages at once");
-    i64 pn = sys(NR_mmap, 0, 2 * 4096, 3, 0x18022 /* MAP_POPULATE | MAP_NONBLOCK */, -1, 0);
-    check(sys(NR_mincore, pn, 2 * 4096, vec) == 0 && !vec[0] && !vec[1], "MAP_NONBLOCK cancels MAP_POPULATE");
+    i64 pp = sys(NR_mmap, 0, 2 * PAGE, 3, 0x8022 /* MAP_POPULATE */, -1, 0);
+    check(sys(NR_mincore, pp, 2 * PAGE, vec) == 0 && vec[0] && vec[1], "MAP_POPULATE maps the pages at once");
+    i64 pn = sys(NR_mmap, 0, 2 * PAGE, 3, 0x18022 /* MAP_POPULATE | MAP_NONBLOCK */, -1, 0);
+    check(sys(NR_mincore, pn, 2 * PAGE, vec) == 0 && !vec[0] && !vec[1], "MAP_NONBLOCK cancels MAP_POPULATE");
     // Linux reads these in too (FOLL_FORCE in populate_vma_page_range, mm/gup.c), but
     // MADV_POPULATE_READ wants PROT_READ.
-    i64 px = sys(NR_mmap, 0, 2 * 4096, 4 /* PROT_EXEC */, 0x8022 /* MAP_POPULATE */, -1, 0);
-    check(sys(NR_mincore, px, 2 * 4096, vec) == 0 && vec[0] && vec[1], "MAP_POPULATE maps an execute-only mapping");
-    i64 pw = sys(NR_mmap, 0, 2 * 4096, 2 /* PROT_WRITE */, 0x8021 /* MAP_POPULATE | MAP_SHARED */, -1, 0);
-    check(sys(NR_mincore, pw, 2 * 4096, vec) == 0 && vec[0] && vec[1], "MAP_POPULATE maps a shared write-only mapping");
-    check(sys(NR_madvise, px, 4096, 22) == -22 && sys(NR_madvise, pw, 4096, 22) == -22, "MADV_POPULATE_READ of either is EINVAL");
-    sys(NR_mprotect, pm, 4096, 0);
-    check(sys(NR_madvise, pm, 4096, 22 /* MADV_POPULATE_READ */) == -22, "MADV_POPULATE_READ of PROT_NONE is EINVAL");
-    sys(NR_munmap, pm + 3 * 4096, 4096);
-    check(sys(NR_madvise, pm + 2 * 4096, 2 * 4096, 22) == -12, "MADV_POPULATE_READ over a hole is ENOMEM");
+    i64 px = sys(NR_mmap, 0, 2 * PAGE, 4 /* PROT_EXEC */, 0x8022 /* MAP_POPULATE */, -1, 0);
+    check(sys(NR_mincore, px, 2 * PAGE, vec) == 0 && vec[0] && vec[1], "MAP_POPULATE maps an execute-only mapping");
+    i64 pw = sys(NR_mmap, 0, 2 * PAGE, 2 /* PROT_WRITE */, 0x8021 /* MAP_POPULATE | MAP_SHARED */, -1, 0);
+    check(sys(NR_mincore, pw, 2 * PAGE, vec) == 0 && vec[0] && vec[1], "MAP_POPULATE maps a shared write-only mapping");
+    check(sys(NR_madvise, px, PAGE, 22) == -22 && sys(NR_madvise, pw, PAGE, 22) == -22, "MADV_POPULATE_READ of either is EINVAL");
+    sys(NR_mprotect, pm, PAGE, 0);
+    check(sys(NR_madvise, pm, PAGE, 22 /* MADV_POPULATE_READ */) == -22, "MADV_POPULATE_READ of PROT_NONE is EINVAL");
+    sys(NR_munmap, pm + 3 * PAGE, PAGE);
+    check(sys(NR_madvise, pm + 2 * PAGE, 2 * PAGE, 22) == -12, "MADV_POPULATE_READ over a hole is ENOMEM");
 
     // --- nanosleep's remaining time
     i64 act[4] = {(i64)handler, 0, 0, 0};
@@ -442,11 +452,11 @@ int cmain(void) {
 
     // --- the condition flags come back from a syscall and a page fault as they went in:
     // Linux's kernel_exit puts back the PSTATE the exception saved (arch/arm64/kernel/entry.S)
-    char *fresh = (char *)sys(NR_mmap, 0, 16 * 4096, 3, 0x22, -1, 0);
+    char *fresh = (char *)sys(NR_mmap, 0, 16 * PAGE, 3, 0x22, -1, 0);
     int flags_kept = 1;
     for (u64 f = 0; f < 16; f++) {
         flags_kept &= flags_through_syscall(f << 28) == f << 28;
-        flags_kept &= flags_through_fault(f << 28, fresh + f * 4096) == f << 28;
+        flags_kept &= flags_through_fault(f << 28, fresh + f * PAGE) == f << 28;
     }
     check(flags_kept, "the condition flags survive a syscall and a page fault");
 
@@ -543,14 +553,14 @@ int cmain(void) {
     check(sys(NR_futex, (u64)&rq_word + 1, 0x7f | 128, 1) == -38, "an unknown futex command is ENOSYS before its word's alignment is looked at");
     // A word whose page isn't in yet: futex_wait faults the page in without its bucket
     // locked, then reads the word again.
-    char *cold = (char *)sys(NR_mmap, 0, 2 * 4096, 3, 0x22, -1, 0);
-    char *noprot = (char *)sys(NR_mmap, 0, 4096, 0, 0x22, -1, 0);
+    char *cold = (char *)sys(NR_mmap, 0, 2 * PAGE, 3, 0x22, -1, 0);
+    char *noprot = (char *)sys(NR_mmap, 0, PAGE, 0, 0x22, -1, 0);
     i64 cf = sys(NR_openat, -100, "/tmp/futex-word", 0102 /* O_RDWR|O_CREAT */, 0600);
     int fw = 0x12345678;
     sys(NR_write, cf, &fw, 4);
-    char *fm = (char *)sys(NR_mmap, 0, 4096, 1, 2 /* MAP_PRIVATE */, cf, 0);
+    char *fm = (char *)sys(NR_mmap, 0, PAGE, 1, 2 /* MAP_PRIVATE */, cf, 0);
     i64 ten_ms[2] = {0, 10000000};
-    check(sys(NR_futex, cold, 128, 1, 0) == -11 && sys(NR_futex, cold + 4096, 128, 0, ten_ms) == -110
+    check(sys(NR_futex, cold, 128, 1, 0) == -11 && sys(NR_futex, cold + PAGE, 128, 0, ten_ms) == -110
           && sys(NR_futex, fm, 128, 0x12345678, ten_ms) == -110 && sys(NR_futex, noprot, 128, 0, 0) == -14,
           "FUTEX_WAIT reads a word whose page isn't in yet, and EFAULT where it can't be read");
     sys(NR_close, cf);
@@ -638,29 +648,33 @@ int cmain(void) {
     // --- RSS: pages counted as they come and go, as Linux's mm counters count them
     memset(pbuf, 0, sizeof pbuf);
     i64 r0 = resident();
-    char *mem = (char *)sys(NR_mmap, 0, 64 * 4096, 3, 0x22, -1, 0);
-    for (int i = 0; i < 64; i++) mem[i * 4096] = 1;
+    char *mem = (char *)sys(NR_mmap, 0, 64 * PAGE, 3, 0x22, -1, 0);
+    for (int i = 0; i < 64; i++) mem[i * PAGE] = 1;
     i64 r1 = resident();
-    sys(NR_madvise, mem, 16 * 4096, 4 /* MADV_DONTNEED */);
+    sys(NR_madvise, mem, 16 * PAGE, 4 /* MADV_DONTNEED */);
     i64 r2 = resident();
-    char *grown = (char *)sys(NR_mremap, mem, 64 * 4096, 4096 * 4096, 1 /* MREMAP_MAYMOVE */);
+    char *grown = (char *)sys(NR_mremap, mem, 64 * PAGE, 4096 * PAGE, 1 /* MREMAP_MAYMOVE */);
     i64 r3 = resident();
     check(r1 - r0 == 64 && r1 - r2 == 16 && r3 == r2, "statm's resident pages follow touching, MADV_DONTNEED and mremap");
-    check(proc_num("/proc/self/status", "VmRSS:", 0) == r3 * 4 && proc_num("/proc/self/stat", 0, 23) == r3, "status's VmRSS and stat's rss say the same");
+    check(proc_num("/proc/self/status", "VmRSS:", 0) == r3 * (i64)(PAGE / 1024) && proc_num("/proc/self/stat", 0, 23) == r3, "status's VmRSS and stat's rss say the same");
     pid = fork_();
     if (pid == 0) {
         i64 c0 = resident();
-        char *more = (char *)sys(NR_mmap, 0, 8 * 4096, 3, 0x22, -1, 0);
-        for (int i = 0; i < 8; i++) more[i * 4096] = 1;
+        char *more = (char *)sys(NR_mmap, 0, 8 * PAGE, 3, 0x22, -1, 0);
+        for (int i = 0; i < 8; i++) more[i * PAGE] = 1;
         sys(NR_exit_group, c0 > 48 && resident() - c0 == 8 ? 0 : 3);
     }
     check(reap(pid, 3000) == 0, "a forked child has the pages it shares, and counts its own");
-    sys(NR_munmap, grown, 4096 * 4096);
+    sys(NR_munmap, grown, 4096 * PAGE);
     check(resident() == r0, "munmap gives them back");
 
     puts_(failures ? "SOME CHECKS FAILED\n" : "all checks passed\n");
     return failures;
 }
 
-void cstart(void) { sys(NR_exit_group, cmain()); }
-__asm__(".global _start\n_start:\n bl cstart\n");
+void cstart(u64 *sp) {
+    find_page_size(sp);
+    sys(NR_exit_group, cmain());
+}
+// Entry: hand the initial stack (argc, argv, envp, auxv) to C.
+__asm__(".global _start\n_start:\n mov x0, sp\n bl cstart\n");

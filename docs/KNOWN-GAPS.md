@@ -11,17 +11,22 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
   of processes and threads (signal frames, TLB shootdown) is written but untested. There
   is no backend for Windows on ARM.
 - On Windows, nothing saves `/data` on Ctrl-C or when the console closes.
-- One system image is tested: `system-images;android-36.1;google_apis_playstore;arm64-v8a`
-  (Android 16 QPR2 with Google Play), with emulator 37.1.11 and 37.2.13. The README's
-  supported images table lists the rest:
+- One system image is tested, in its 4 KB and 16 KB page-size builds:
+  `system-images;android-36.1;google_apis_playstore;arm64-v8a` and
+  `system-images;android-36.1;google_apis_playstore_ps16k;arm64-v8a` (Android 16 QPR2
+  with Google Play), with emulator 37.1.11 and 37.2.13. The README's supported images
+  table lists the rest:
   - Other `google_apis_playstore` `arm64-v8a` images with 4 KB pages are untested.
     `zeroemu images` says whether zeroemu can read each. One boot of `android-36`
     (Android 16) brought adb up, but its system services never started.
   - Images whose partitions are ext4 are refused: the partitions are opened as EROFS
     only. That is every Google APIs, AOSP, ATD, Wear OS, Android TV and Google TV image,
-    and the Google Play images for Android 12, 13 and 14 (API 31, 33 and 34).
+    and the Google Play images for Android 12, 13, 14 and 17 (API 31, 33, 34 and 37).
   - Images older than Android 10 (no `super` partition) aren't supported.
-  - 16 KB page-size images (`ps16k`) aren't supported: zeroemu assumes 4 KB pages.
+  - Under a 16 KB image, zeroemu still keeps 4 KB pages itself and shows programs 16 KB
+    ones, as Android's own x86_64 16 KB emulator kernels do. A program can't tell, but
+    one of its writes to a page shared with another process (after `fork`, say) copies
+    4 KB rather than 16 KB, so it uses a little less memory than on a device.
   - x86_64 images can't run on Apple Silicon: the guest's instruction set must be the
     host's.
 - zeroemu calls a few of the emulator renderer's internal functions by name, so an

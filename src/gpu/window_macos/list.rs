@@ -1801,7 +1801,7 @@ mod tests {
 
     #[test]
     fn the_form_chooses_the_tested_image_else_the_first_that_boots() {
-        let no = || Support::Unsupported("16 KB page size isn't supported yet".into());
+        let no = || Support::Unsupported("ext4 partitions aren't supported yet".into());
         assert_eq!(default_image(&[no(), Support::Untested, Support::Tested]), Some(2));
         assert_eq!(default_image(&[no(), Support::Untested, Support::Untested]), Some(1));
         // None boots: nothing to create, the form shows them from the first.

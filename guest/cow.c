@@ -49,6 +49,16 @@ static void putn(i64 v) {
     puts_(&b[i]);
 }
 
+// The page size programs see (AT_PAGESZ): 4 KiB, or 16 KiB when zeroemu
+// emulates bigger pages. Found on the initial stack, past argv and envp.
+static u64 PAGE;
+static void find_page_size(u64 *sp) {
+    u64 *p = sp + sp[0] + 2; // past argc, argv and its null
+    while (*p) p++;          // past envp
+    for (p++; p[0]; p += 2)
+        if (p[0] == 6 /* AT_PAGESZ */) PAGE = p[1];
+}
+
 static int failures;
 static void check(int cond, const char *name) {
     puts_(cond ? "ok   " : "FAIL ");
@@ -127,10 +137,10 @@ static int tids[3];
 int cmain(void) {
     char *m = (char *)sys(NR_mmap, 0, 1 << 20, 3, 0x22, -1, 0);
     m[0] = 'a';
-    m[4096] = 'b';
+    m[PAGE] = 'b';
     i64 pid = fork_();
     if (pid == 0) {
-        int bad = m[0] != 'a' || m[4096] != 'b';
+        int bad = m[0] != 'a' || m[PAGE] != 'b';
         m[0] = 'c'; // ours alone
         bad |= m[0] != 'c';
         sys(NR_exit, bad);
@@ -140,9 +150,9 @@ int cmain(void) {
     pid = fork_();
     if (pid == 0) {
         for (volatile int i = 0; i < 2000000; i++) {}
-        sys(NR_exit, m[4096] != 'b');
+        sys(NR_exit, m[PAGE] != 'b');
     }
-    m[4096] = 'd';
+    m[PAGE] = 'd';
     check(wait_status(pid) == 0, "a parent's write stays out of the child");
 
     // The kernel writes through its own view of guest memory: read() into a shared page.
@@ -151,40 +161,40 @@ int cmain(void) {
     pid = fork_();
     if (pid == 0) {
         sys(NR_write, p[1], "z", 1);
-        sys(NR_read, p[0], m + 8192, 1);
-        sys(NR_exit, m[8192] != 'z');
+        sys(NR_read, p[0], m + 2 * PAGE, 1);
+        sys(NR_exit, m[2 * PAGE] != 'z');
     }
     int kernel_ok = wait_status(pid) == 0;
-    check(kernel_ok && m[8192] == 0, "a page never touched stays clean for the parent");
-    m[12288] = 'p';
+    check(kernel_ok && m[2 * PAGE] == 0, "a page never touched stays clean for the parent");
+    m[3 * PAGE] = 'p';
     pid = fork_();
     if (pid == 0) {
         sys(NR_write, p[1], "z", 1);
-        sys(NR_read, p[0], m + 12288, 1);
-        sys(NR_exit, m[12288] != 'z');
+        sys(NR_read, p[0], m + 3 * PAGE, 1);
+        sys(NR_exit, m[3 * PAGE] != 'z');
     }
-    check(wait_status(pid) == 0 && m[12288] == 'p', "read() into a shared page writes the reader's copy");
+    check(wait_status(pid) == 0 && m[3 * PAGE] == 'p', "read() into a shared page writes the reader's copy");
 
     // mprotect must not make a shared frame writable.
-    m[16384] = 'x';
-    sys(NR_mprotect, m + 16384, 4096, 1 /* PROT_READ */);
+    m[4 * PAGE] = 'x';
+    sys(NR_mprotect, m + 4 * PAGE, PAGE, 1 /* PROT_READ */);
     pid = fork_();
     if (pid == 0) {
-        sys(NR_mprotect, m + 16384, 4096, 3);
-        m[16384] = 'y';
-        sys(NR_exit, m[16384] != 'y');
+        sys(NR_mprotect, m + 4 * PAGE, PAGE, 3);
+        m[4 * PAGE] = 'y';
+        sys(NR_exit, m[4 * PAGE] != 'y');
     }
-    check(wait_status(pid) == 0 && m[16384] == 'x', "mprotect then write in the child leaves the parent's page");
-    sys(NR_mprotect, m + 16384, 4096, 3);
-    m[16384] = 'w';
-    check(m[16384] == 'w', "the parent writes it too, now the child is gone");
+    check(wait_status(pid) == 0 && m[4 * PAGE] == 'x', "mprotect then write in the child leaves the parent's page");
+    sys(NR_mprotect, m + 4 * PAGE, PAGE, 3);
+    m[4 * PAGE] = 'w';
+    check(m[4 * PAGE] == 'w', "the parent writes it too, now the child is gone");
 
     pid = fork_();
     if (pid == 0) {
         sys(NR_munmap, m, 1 << 20);
         sys(NR_exit, 0);
     }
-    check(wait_status(pid) == 0 && m[4096] == 'd', "a child's munmap leaves the parent's pages");
+    check(wait_status(pid) == 0 && m[PAGE] == 'd', "a child's munmap leaves the parent's pages");
 
     // A big fork should cost page-table work, not a copy of the memory.
     u64 big = 512ul << 20;
@@ -201,7 +211,7 @@ int cmain(void) {
     check(sum_ok, "and the parent's pages are intact");
     sys(NR_munmap, b, big);
 
-    shared_page = (volatile u64 *)sys(NR_mmap, 0, 4096, 3, 0x22, -1, 0);
+    shared_page = (volatile u64 *)sys(NR_mmap, 0, PAGE, 3, 0x22, -1, 0);
     for (long i = 0; i < 2; i++) {
         tids[i] = 1;
         spawn(stacks[i] + sizeof stacks[i], writer, (void *)i, &tids[i]);
@@ -221,56 +231,58 @@ int cmain(void) {
     if (lost) puts_("     lost writes: "), putn(lost), puts_("\n");
 
     // A write-only private page stays readable through fork, as arm64 has it.
-    char *wo = (char *)sys(NR_mmap, 0, 4096, 2 /* PROT_WRITE */, 0x22, -1, 0);
+    char *wo = (char *)sys(NR_mmap, 0, PAGE, 2 /* PROT_WRITE */, 0x22, -1, 0);
     wo[0] = 'w';
     pid = fork_();
     if (pid == 0) sys(NR_exit, wo[0] != 'w');
     check(wait_status(pid) == 0, "a write-only page reads back after fork");
 
     // What fork does with a mapping.
-    char *df = (char *)sys(NR_mmap, 0, 8192, 3, 0x22, -1, 0);
+    char *df = (char *)sys(NR_mmap, 0, 2 * PAGE, 3, 0x22, -1, 0);
     df[0] = 'd';
-    df[4096] = 'k';
-    check(sys(NR_madvise, df, 4096, 10 /* MADV_DONTFORK */) == 0, "MADV_DONTFORK");
+    df[PAGE] = 'k';
+    check(sys(NR_madvise, df, PAGE, 10 /* MADV_DONTFORK */) == 0, "MADV_DONTFORK");
     pid = fork_();
     if (pid == 0) {
         // The page is gone: mapping there exactly must work, and it starts empty.
-        char *again = (char *)sys(NR_mmap, df, 4096, 3, 0x22 | 0x100000 /* MAP_FIXED_NOREPLACE */, -1, 0);
-        sys(NR_exit, !(again == df && again[0] == 0 && df[4096] == 'k'));
+        char *again = (char *)sys(NR_mmap, df, PAGE, 3, 0x22 | 0x100000 /* MAP_FIXED_NOREPLACE */, -1, 0);
+        sys(NR_exit, !(again == df && again[0] == 0 && df[PAGE] == 'k'));
     }
     check(wait_status(pid) == 0, "the child lacks a DONTFORK page and keeps the next one");
-    char *wipe = (char *)sys(NR_mmap, 0, 4096, 3, 0x22, -1, 0);
+    char *wipe = (char *)sys(NR_mmap, 0, PAGE, 3, 0x22, -1, 0);
     wipe[0] = 'w';
-    check(sys(NR_madvise, wipe, 4096, 18 /* MADV_WIPEONFORK */) == 0, "MADV_WIPEONFORK");
+    check(sys(NR_madvise, wipe, PAGE, 18 /* MADV_WIPEONFORK */) == 0, "MADV_WIPEONFORK");
     pid = fork_();
     if (pid == 0) sys(NR_exit, wipe[0] != 0);
     check(wait_status(pid) == 0 && wipe[0] == 'w', "the child reads zeros, the parent its data");
 
     // mremap: moving a touched shared mapping must not free frames its object owns.
     int shm = (int)sys(NR_memfd_create, "m", 0);
-    sys(NR_ftruncate, shm, 8192);
-    char *sm = (char *)sys(NR_mmap, 0, 8192, 3, 0x01 /* MAP_SHARED */, shm, 0);
+    sys(NR_ftruncate, shm, 2 * PAGE);
+    char *sm = (char *)sys(NR_mmap, 0, 2 * PAGE, 3, 0x01 /* MAP_SHARED */, shm, 0);
     sm[0] = 's';
-    sm[4096] = 't';
-    char *dst = (char *)sys(NR_mmap, 0, 8192, 3, 0x22, -1, 0);
-    char *moved = (char *)sys(NR_mremap, sm, 8192, 4096, 1 | 2 /* MAYMOVE|FIXED */, dst);
+    sm[PAGE] = 't';
+    char *dst = (char *)sys(NR_mmap, 0, 2 * PAGE, 3, 0x22, -1, 0);
+    char *moved = (char *)sys(NR_mremap, sm, 2 * PAGE, PAGE, 1 | 2 /* MAYMOVE|FIXED */, dst);
     check(moved == dst && moved[0] == 's', "shrink a shared mapping to a fixed address");
-    char *other = (char *)sys(NR_mmap, 0, 4096, 3, 0x01, shm, 4096);
-    for (int i = 0; i < 64; i++) ((volatile char *)sys(NR_mmap, 0, 4096, 3, 0x22, -1, 0))[0] = 'x';
+    char *other = (char *)sys(NR_mmap, 0, PAGE, 3, 0x01, shm, PAGE);
+    for (int i = 0; i < 64; i++) ((volatile char *)sys(NR_mmap, 0, PAGE, 3, 0x22, -1, 0))[0] = 'x';
     check(other[0] == 't', "the page it left behind still belongs to the object");
 
-    char *pv = (char *)sys(NR_mmap, 0, 8192, 3, 0x22, -1, 0);
-    check(sys(NR_mremap, pv, 4096, 4096, 1 | 2, 0x7fc0000000) == -22, "mremap into the kernel window: EINVAL");
-    check(sys(NR_mremap, pv + 4096, 4096, 8192, 1 | 2, pv) == -22, "mremap onto itself: EINVAL");
-    check(sys(NR_mremap, pv, 0, 4096, 1) == -22, "mremap of zero bytes of private memory: EINVAL");
+    char *pv = (char *)sys(NR_mmap, 0, 2 * PAGE, 3, 0x22, -1, 0);
+    check(sys(NR_mremap, pv, PAGE, PAGE, 1 | 2, 0x7fc0000000) == -22, "mremap into the kernel window: EINVAL");
+    check(sys(NR_mremap, pv + PAGE, PAGE, 2 * PAGE, 1 | 2, pv) == -22, "mremap onto itself: EINVAL");
+    check(sys(NR_mremap, pv, 0, PAGE, 1) == -22, "mremap of zero bytes of private memory: EINVAL");
 
     puts_(failures ? "SOME CHECKS FAILED\n" : "all checks passed\n");
     return failures;
 }
 
-void __attribute__((noreturn)) cstart(void) {
+void __attribute__((noreturn)) cstart(u64 *sp) {
+    find_page_size(sp);
     sys(NR_exit_group, cmain());
     __builtin_unreachable();
 }
 
-__asm__(".global _start\n_start:\n bl cstart\n");
+// Entry: hand the initial stack (argc, argv, envp, auxv) to C.
+__asm__(".global _start\n_start:\n mov x0, sp\n bl cstart\n");

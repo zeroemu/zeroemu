@@ -13,6 +13,9 @@ typedef long i64;
 #define NR_uname 160
 #define NR_brk 214
 #define NR_mmap 222
+#define NR_munmap 215
+#define NR_mprotect 226
+#define NR_mincore 232
 #define NR_clock_gettime 113
 #define NR_getrandom 278
 static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
@@ -33,6 +36,9 @@ static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
 #define NR_uname 63
 #define NR_brk 12
 #define NR_mmap 9
+#define NR_munmap 11
+#define NR_mprotect 10
+#define NR_mincore 27
 #define NR_clock_gettime 228
 #define NR_getrandom 318
 static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
@@ -84,7 +90,9 @@ int cmain(u64 *sp) {
     }
 
     check(argc == 3 && seq(argv[1], "alpha") && seq(argv[2], "beta"), "argv");
-    check(pagesz == 4096, "auxv AT_PAGESZ");
+    // 4 KiB, or 16 KiB when zeroemu emulates bigger pages; guests don't see which
+    // was asked for, so the checks below hold it to what mmap does.
+    check(pagesz >= 4096 && (pagesz & (pagesz - 1)) == 0, "auxv AT_PAGESZ");
     check(random != 0, "auxv AT_RANDOM");
 
     struct iovec iov[2] = {{"ok   writev ", 12}, {"(two iovecs)\n", 13}};
@@ -101,6 +109,28 @@ int cmain(u64 *sp) {
     int mmap_ok = m > 0;
     if (mmap_ok) { u64 *p = (u64 *)m; mmap_ok = p[1000] == 0; p[1000] = 42; mmap_ok &= p[1000] == 42; }
     check(mmap_ok, "mmap anonymous");
+    check(m > 0 && m % pagesz == 0, "mmap returns a page-aligned address");
+
+    // A fixed mapping one page in replaces part of it; one 4 KiB in is only
+    // allowed when that is the page size.
+    check(sys6(NR_mmap, m + pagesz, pagesz, 3, 0x32 /* PRIVATE|FIXED|ANON */, -1, 0) == m + (i64)pagesz, "MAP_FIXED one page in");
+    i64 at4k = sys6(NR_mmap, m + 4096, 4096, 3, 0x32, -1, 0);
+    check(pagesz == 4096 ? at4k == m + 4096 : at4k == -22, "MAP_FIXED 4 KiB in agrees with AT_PAGESZ");
+
+    if (pagesz > 4096) {
+        // Pages bigger than 4 KiB: what is only 4 KiB-aligned is not aligned.
+        check(sys6(NR_munmap, m + 4096, 4096, 0, 0, 0, 0) == -22, "big pages: munmap 4 KiB into a page is EINVAL");
+        check(sys6(NR_mprotect, m + 4096, 4096, 1, 0, 0, 0) == -22, "big pages: mprotect 4 KiB into a page is EINVAL");
+        // One byte per page, and no more: touch the first page only.
+        unsigned char vec[4] = {0xee, 0xee, 0xee, 0xee};
+        i64 fresh = sys6(NR_mmap, 0, 2 * pagesz, 3, 0x22, -1, 0);
+        if (fresh > 0) ((volatile char *)fresh)[pagesz - 1] = 1;
+        check(fresh > 0 && sys6(NR_mincore, fresh, 2 * pagesz, (i64)vec, 0, 0, 0) == 0
+              && vec[0] == 1 && vec[1] == 0 && vec[2] == 0xee, "big pages: mincore gives one byte per page");
+        // A length that is a multiple of 4 KiB covers the whole page it ends in.
+        check(fresh > 0 && sys6(NR_munmap, fresh, 4096, 0, 0, 0, 0) == 0
+              && sys6(NR_mincore, fresh, 1, (i64)vec, 0, 0, 0) == -12, "big pages: munmap of 4 KiB unmaps the whole page");
+    }
 
     struct utsname u;
     check(sys6(NR_uname, (i64)&u, 0, 0, 0, 0, 0) == 0 && seq(u.f[0], "Linux"), "uname");

@@ -58,6 +58,16 @@ static int contains(const char *hay, i64 n, const char *needle) {
     return 0;
 }
 
+// The page size programs see (AT_PAGESZ): 4 KiB, or 16 KiB when zeroemu
+// emulates bigger pages. Found on the initial stack, past argv and envp.
+static u64 PAGE;
+static void find_page_size(u64 *sp) {
+    u64 *p = sp + sp[0] + 2; // past argc, argv and its null
+    while (*p) p++;          // past envp
+    for (p++; p[0]; p += 2)
+        if (p[0] == 6 /* AT_PAGESZ */) PAGE = p[1];
+}
+
 static int failures;
 static void check(int cond, const char *name) {
     puts_(cond ? "ok   " : "FAIL ");
@@ -201,10 +211,10 @@ int cmain(void) {
     check(sys(NR_fcntl, p[0], F_SETPIPE_SZ, 100000) == 131072 && sys(NR_fcntl, p[1], F_GETPIPE_SZ) == 131072, "F_SETPIPE_SZ rounds up to a power of two");
     static char big[100000];
     check(sys(NR_write, p[1], big, sizeof big) == (i64)sizeof big, "the capacity really grew");
-    check(sys(NR_fcntl, p[1], F_SETPIPE_SZ, 4096) == -EBUSY, "shrinking below the queued bytes: EBUSY");
+    check(sys(NR_fcntl, p[1], F_SETPIPE_SZ, PAGE) == -EBUSY, "shrinking below the queued bytes: EBUSY");
     while (sys(NR_read, p[0], big, sizeof big) > 0) {}
-    check(sys(NR_fcntl, p[1], F_SETPIPE_SZ, 1) == 4096, "shrinks to one page once drained");
-    check(sys(NR_write, p[1], big, 8192) == 4096 && sys(NR_write, p[1], big, 1) == -EAGAIN, "a one-page pipe holds one page");
+    check(sys(NR_fcntl, p[1], F_SETPIPE_SZ, 1) == (i64)PAGE, "shrinks to one page once drained");
+    check(sys(NR_write, p[1], big, 2 * PAGE) == (i64)PAGE && sys(NR_write, p[1], big, 1) == -EAGAIN, "a one-page pipe holds one page");
     check(sys(NR_fcntl, p[1], F_SETPIPE_SZ, (1ul << 31) + 1) == -EINVAL, "F_SETPIPE_SZ above 2 GiB: EINVAL");
     check(sys(NR_fcntl, nfd, F_GETPIPE_SZ) == -EBADF, "F_GETPIPE_SZ on a non-pipe: EBADF");
 
@@ -212,9 +222,11 @@ int cmain(void) {
     return failures;
 }
 
-void __attribute__((noreturn)) cstart(void) {
+void __attribute__((noreturn)) cstart(u64 *sp) {
+    find_page_size(sp);
     sys(NR_exit_group, cmain());
     __builtin_unreachable();
 }
 
-__asm__(".global _start\n_start:\n bl cstart\n");
+// Entry: hand the initial stack (argc, argv, envp, auxv) to C.
+__asm__(".global _start\n_start:\n mov x0, sp\n bl cstart\n");

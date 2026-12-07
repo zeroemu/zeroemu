@@ -24,10 +24,11 @@ pub const SIGSTOP: u32 = 19;
 pub const SS_ONSTACK: i32 = 1;
 
 /// A user page holding `rt_sigreturn`, mapped in every address space without a
-/// vDSO just below the top of user space; handlers return there unless
+/// vDSO near the top of user space, on a 16 KiB boundary so that it is on a page
+/// whatever page size the program sees; handlers return there unless
 /// SA_RESTORER gives another address (arm64 bionic relies on the kernel's). With
 /// a vDSO they return to its __kernel_rt_sigreturn, as on Linux.
-pub const SIGRETURN_TRAMPOLINE: u64 = crate::paging::USER_TOP - crate::phys::PAGE;
+pub const SIGRETURN_TRAMPOLINE: u64 = crate::paging::USER_TOP - (16 << 10);
 
 pub fn trampoline_page() -> Arc<[u8]> {
     let mut page = vec![0u8; crate::phys::PAGE as usize];

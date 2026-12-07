@@ -458,6 +458,17 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         check_renderer()?;
     }
     let system = chosen.as_ref().map(|c| c.path.clone());
+    // The page size programs see: 16 KiB for an image built for 16 KiB pages, or
+    // ZEROEMU_PAGE_SIZE (4096 or 16384: the test guests run under both).
+    let page_size = match std::env::var("ZEROEMU_PAGE_SIZE").ok().filter(|v| !v.is_empty()) {
+        Some(v) => match v.parse::<u64>() {
+            Ok(p @ (4096 | 16384)) => p,
+            _ => return Err(format!("ZEROEMU_PAGE_SIZE={v}: it is 4096 or 16384")),
+        },
+        None if chosen.as_ref().and_then(|c| c.image.as_ref()).is_some_and(|i| i.page_size_16k()) => 16 << 10,
+        None => 4 << 10,
+    };
+    mm::set_program_page_size(page_size);
     let data = match &system {
         Some(img) if boot && !ephemeral => data.or_else(|| default_data_image(img)).map(|path| kernel::DataImage {
             path,

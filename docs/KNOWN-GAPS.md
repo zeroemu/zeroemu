@@ -25,12 +25,16 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
   - Images older than Android 10 (no `super` partition) aren't supported.
   - Under a 16 KB image, zeroemu still keeps 4 KB pages itself and shows programs 16 KB
     ones, as Android's own x86_64 16 KB emulator kernels do. What a program can still
-    notice: a write to a page shared with another process (after `fork`, say) copies
-    4 KB of it rather than 16 KB; a page of a file that hadn't been read in when its
-    neighbours were faulted in counts in `/proc`'s resident pages only once it is
-    touched itself; and `statfs` gives a block size of 4096 on every filesystem, where
-    Linux with 16 KB pages gives 16384 for tmpfs, `/proc` and the like (`/data`, a
-    device's f2fs or ext4, is 4096 on a device too).
+    notice:
+    - A write to a page copies 4 KB of it, not 16 KB. In a private mapping of a file,
+      the rest of the page still shows what is written to the file afterwards, where
+      on a device it keeps what it had; after `fork`, the rest stays shared.
+    - A page of a file is counted in `/proc`'s resident pages once all of it is in
+      memory: parts the file has nothing for yet (a hole, or past its end), or that
+      weren't read in with the rest, come in only when touched.
+    - `statfs`'s block size and `st_blksize` are 4096 on every filesystem and file,
+      where Linux with 16 KB pages gives 16384 for tmpfs, `/proc`, pipes and the like
+      (`/data`, a device's f2fs or ext4, is 4096 on a device too).
   - x86_64 images can't run on Apple Silicon: the guest's instruction set must be the
     host's.
 - zeroemu calls a few of the emulator renderer's internal functions by name, so an

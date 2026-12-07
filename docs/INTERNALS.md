@@ -70,21 +70,24 @@ signals use Linux-compatible frames, so mksh pipelines, `$(...)`, background
 jobs, `trap`, and `kill` all work. 40 rounds of `$(ls /system/bin | wc -l)`
 (120 processes) take ~1 s.
 
-Guest frames and page tables are 4 KB. For an image built for 16 KB pages (a tag
-containing `ps16k`, or `page_size_16kb` in `SystemImage.TagId`) programs see 16 KB
+Guest frames and page tables are 4 KB. For an image built for 16 KB pages (its
+product partition's `ro.product.page_size` says 16384, or failing that its SDK tag
+contains `ps16k` or `SystemImage.TagId` has `page_size_16kb`) programs see 16 KB
 pages, as on Android's own x86_64 16 KB emulator kernels, which emulate the page
 size the same way: `AT_PAGESZ` and `androidboot.hardware.cpu.pagesize` say 16384,
 and what `mmap`, `munmap`, `mprotect`, `madvise`, `mremap`, `msync`, `mlock`,
 `mincore`, `brk` and userfaultfd take or give is aligned and rounded to 16 KB
-(`AddressSpace::page_size`, `mm::program_page_size`). A fault fills the whole 16 KB
-page, so what `/proc` counts and `mincore` shows are whole pages, as on a device,
-but for a file's frames that would first have to be read in, which come in with
-faults of their own (`AddressSpace::fill_program_page`); copy-on-write still copies
-4 KB at a time. `/proc/vmstat` and `/proc/zoneinfo` count in 16 KB pages too, since
+(`AddressSpace::page_size`, `mm::program_page_size`), as are pipe sizes and tmpfs's
+`size=` and quota. A fault fills the whole 16 KB page, so what `/proc` counts and
+`mincore` shows are whole pages, as on a device, but for a file's frames that the
+file has nothing for yet or that would first have to be read in, which come in with
+faults of their own (`AddressSpace::fill_program_page`); resident counts are rounded
+down to whole pages. Copy-on-write still copies 4 KB at a time. `/proc/vmstat` and `/proc/zoneinfo` count in 16 KB pages too, since
 lmkd compares MemFree, turned into pages by `getpagesize()`, with zoneinfo's
 watermarks. `ZEROEMU_PAGE_SIZE=16384` runs any guest that way (the test guests run under
-both). The vDSO's data page and code, and the signal page, are on 16 KB boundaries
-whichever size programs see.
+both). The vDSO's image and the signal page are on 16 KB boundaries whichever size
+programs see, and `[vvar]` is the page right below the image, with the clock data
+in its last 4 KB, where `vdso.lds` puts it.
 
 ## IPC and system services (M3)
 

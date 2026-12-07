@@ -245,7 +245,12 @@ impl Kernel {
     }
 
     pub(super) fn sys_munmap(&self, t: &Thread, addr: u64, len: u64) -> i64 {
-        match t.proc.mm().unmap(crate::arch::untag(addr), len) {
+        // Nothing to unmap is EINVAL (do_vmi_munmap), after a start off a page.
+        let start = crate::arch::untag(addr);
+        if len == 0 {
+            return -EINVAL;
+        }
+        match t.proc.mm().unmap(start, len) {
             Ok(()) => 0,
             Err(e) => -e,
         }

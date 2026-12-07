@@ -9,8 +9,8 @@
 //!
 //! The image is vdso/vdso.S, built into vdso/vdso.so by scripts/build-vdso.sh and
 //! checked in. As on Linux (arch/arm64/kernel/vdso.c), every process maps the same
-//! pages of it, and [vvar] is just below: 16 KiB of it, whose first page is the
-//! data, so that both start on a page whatever page size the program sees. x86_64 guests get none, and
+//! pages of it, and [vvar] is the page just below, whose last 4 KiB are the data
+//! (vdso.lds puts them 4 KiB below the image). x86_64 guests get none, and
 //! ZEROEMU_NO_VDSO=1 leaves it out, so that strace and ZEROEMU_SYSCOUNT see clock
 //! calls again.
 
@@ -24,13 +24,11 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 static IMAGE: &[u8] = include_bytes!("vdso/vdso.so");
 
-/// Where [vvar] is, with the image above it. The same in every process, as fork
-/// keeps them where bionic found them; below where the signal page is in processes
-/// without them. Both on 16 KiB boundaries (vdso.lds puts the data 16 KiB below
-/// the image).
-pub const VVAR: u64 = BASE - VVAR_LEN;
+/// Where the image is, with [vvar] the page below it: the same in every process, as
+/// fork keeps them where bionic found them, and below where the signal page is in
+/// processes without them. On a 16 KiB boundary, so that it starts a page whatever
+/// page size programs see.
 pub const BASE: u64 = USER_TOP - (64 << 10);
-const VVAR_LEN: u64 = 16 << 10;
 
 // The [vvar] page, as vdso.S reads it.
 /// A sequence count, odd while the host changes what follows (include/vdso/helpers.h).
@@ -102,8 +100,10 @@ impl Vdso {
         }
         let image = SharedObject::new(phys.clone());
         image.write(0, IMAGE)?;
+        // [vvar] is a page of the size programs see, and the data its last 4 KiB.
         let vvar = SharedObject::new(phys.clone());
-        let data = phys.host(vvar.frame(0)?) as usize;
+        let data_frame = (crate::mm::program_page_size() / crate::phys::PAGE - 1) as usize;
+        let data = phys.host(vvar.frame(data_frame)?) as usize;
         let v = Vdso { image, vvar, data, writing: Mutex::new(()) };
         let (numer, denom) = crate::hv::clock::timebase();
         v.write(|| {
@@ -121,10 +121,10 @@ impl Vdso {
         // Private file mappings of the objects map their own frames until written,
         // so every process reads the one [vvar] the host writes, and a process that
         // makes it writable and writes it changes only its own copy.
-        // A page each, of the size programs see; where they are doesn't change with it.
+        // A page each, of the size programs see, [vvar] right below the image as on Linux.
         let page = mm.page_size();
-        mm.map(Placement::Fixed(VVAR), page, PROT_READ, Backing::File { src: self.vvar.clone(), offset: 0 })?;
-        mm.set_name(VVAR, page, "[vvar]");
+        mm.map(Placement::Fixed(BASE - page), page, PROT_READ, Backing::File { src: self.vvar.clone(), offset: 0 })?;
+        mm.set_name(BASE - page, page, "[vvar]");
         let len = (IMAGE.len() as u64).next_multiple_of(page);
         mm.map(Placement::Fixed(BASE), len, PROT_READ | PROT_EXEC, Backing::File { src: self.image.clone(), offset: 0 })?;
         mm.set_name(BASE, len, "[vdso]");
@@ -197,7 +197,7 @@ mod tests {
         assert_eq!(u16_at(b, 16), 3, "ET_DYN");
         assert_eq!(u16_at(b, 18), 183, "EM_AARCH64");
         // Below the signal page of processes without it, which is 16 KiB from the top.
-        let end = BASE + (b.len() as u64).next_multiple_of(VVAR_LEN);
+        let end = BASE + (b.len() as u64).next_multiple_of(16 << 10);
         assert!(end <= super::super::signal::SIGRETURN_TRAMPOLINE, "it ends below where the signal page would be");
         let (phoff, shoff) = (u64_at(b, 32) as usize, u64_at(b, 40) as usize);
         let (phnum, shnum) = (u16_at(b, 56) as usize, u16_at(b, 60) as usize);

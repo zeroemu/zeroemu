@@ -1202,7 +1202,8 @@ impl AddressSpace {
                 a
             }
             Placement::Hint(h) => {
-                let h = self.down(h);
+                // Rounded up, as get_unmapped_area rounds a hint (PAGE_ALIGN).
+                let h = self.up(h);
                 if h != 0 && self.is_free(h, h.saturating_add(len)) { h } else { self.gap(len)? }
             }
         };
@@ -1321,13 +1322,15 @@ impl AddressSpace {
         }
     }
 
-    /// Bytes of address space mapped, and bytes actually resident.
+    /// Bytes of address space mapped, and bytes actually resident: a whole number of
+    /// the program's pages, so that /proc's counts in pages and in kB agree (a page
+    /// can have only some of its frames, `fill_program_page` says when).
     pub fn usage(&self) -> (u64, u64) {
         let virt = self.vmas.iter().map(|(&s, v)| v.end - s).sum();
         if rss_check() {
             self.check_resident();
         }
-        (virt, self.resident * PAGE)
+        (virt, self.down(self.resident * PAGE))
     }
 
     /// ZEROEMU_RSS_CHECK=1: counts the pages in the tables, as `usage` did before it kept
@@ -1861,7 +1864,10 @@ impl AddressSpace {
     /// holding `page`, just filled: a fault maps a whole page, as on a kernel with
     /// that page size, so that what /proc counts and mincore shows are whole pages.
     /// A frame that would have to be read in first is left for its own fault, and
-    /// so are a userfaultfd's, which it supplies a whole page at a time.
+    /// so are a userfaultfd's, which it supplies a whole page at a time, and a file's
+    /// that the file has nothing for yet (a hole, or past its end): given a private
+    /// zero frame now, it would stop following the file, where Linux maps the page
+    /// cache's page and it shows what is written to the file later.
     fn fill_program_page(&mut self, page: u64) {
         if self.page == PAGE {
             return;
@@ -1881,7 +1887,12 @@ impl AddressSpace {
                 if paging::is_valid(self.phys.read_u64(slot)) {
                     continue;
                 }
-                let Ok(frame) = (Filler { phys: &self.phys, owner, read: &mut self.read }).populate(start, vma, at, false, false) else { continue };
+                let mut filler = Filler { phys: &self.phys, owner, read: &mut self.read };
+                let frame = match &vma.backing {
+                    Backing::File { src, offset } => filler.source_page(Wanted::File(src), (offset + (at - start)) / PAGE, false),
+                    _ => filler.populate(start, vma, at, false, false).map(Some),
+                };
+                let Ok(Some(frame)) = frame else { continue };
                 // Not present before, so no TLB holds it.
                 self.phys.write_pte(slot, self.entry_for(frame, vma.prot, shared));
                 filled += 1;

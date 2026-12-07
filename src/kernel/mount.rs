@@ -462,7 +462,8 @@ impl Kernel {
                 fs.set_size_limit(size.unwrap_or(0));
                 let mut o = Vec::new();
                 if let Some(s) = size {
-                    o.push(format!("size={}k", s.div_ceil(4096) * 4));
+                    let page = crate::mm::program_page_size();
+                    o.push(format!("size={}k", s.div_ceil(page) * (page / 1024)));
                 }
                 if let Some(n) = inodes {
                     o.push(format!("nr_inodes={n}"));
@@ -685,7 +686,10 @@ fn remount_tmpfs_options(old: &str, data: &str) -> Result<String, i64> {
     let mut o: Vec<String> = old.split(',').filter(|s| !s.is_empty()).map(String::from).collect();
     for (k, v) in parse_options(data) {
         let new = match k {
-            "size" => format!("size={}k", memparse(v.ok_or(EINVAL)?)?.div_ceil(4096) * 4),
+            "size" => {
+                let page = crate::mm::program_page_size();
+                format!("size={}k", memparse(v.ok_or(EINVAL)?)?.div_ceil(page) * (page / 1024))
+            }
             "nr_inodes" => format!("nr_inodes={}", memparse(v.ok_or(EINVAL)?)?),
             _ => continue,
         };

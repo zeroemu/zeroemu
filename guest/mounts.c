@@ -134,12 +134,17 @@ int cmain(void) {
     sys(NR_newfstatat, AT_FDCWD, "/tmp/m", st, 0);
     check((((u32 *)st)[4] & 07777) == 0700, "mode= sets the root's permissions");
     u64 sfs[15];
-    check(sys(NR_statfs, "/tmp/m", sfs) == 0 && sfs[0] == 0x01021994 && sfs[2] == 2 && (sfs[10] & 2), "statfs: tmpfs magic, size= blocks, ST_NOSUID");
+    // size= is a whole number of pages: 8 KiB, or one page if pages are bigger.
+    u64 limit = PAGE > 8192 ? PAGE : 8192;
+    check(sys(NR_statfs, "/tmp/m", sfs) == 0 && sfs[0] == 0x01021994 && sfs[2] * sfs[1] == limit && (sfs[10] & 2), "statfs: tmpfs magic, size= blocks, ST_NOSUID");
     i64 n = slurp("/proc/self/mountinfo");
-    check(contains(buf, n, " / /tmp/m rw,nosuid,relatime - tmpfs tmpfs rw,seclabel,size=8k,mode=700\n"), "mountinfo shows the new mount");
-    static char page[8192];
+    check(contains(buf, n, PAGE > 8192 ? " / /tmp/m rw,nosuid,relatime - tmpfs tmpfs rw,seclabel,size=16k,mode=700\n"
+                                       : " / /tmp/m rw,nosuid,relatime - tmpfs tmpfs rw,seclabel,size=8k,mode=700\n"),
+          "mountinfo shows the new mount");
+    static char page[16384];
     int fd = (int)sys(NR_openat, AT_FDCWD, "/tmp/m/f", O_RDWR | O_CREAT, 0644);
-    check(sys(NR_write, fd, page, 4096) == 4096 && sys(NR_write, fd, page, 8192) == 4096 && sys(NR_write, fd, page, 1) == -ENOSPC, "size= limits contents: short write, then ENOSPC");
+    check(sys(NR_write, fd, page, 4096) == 4096 && sys(NR_write, fd, page, limit) == (i64)(limit - 4096) && sys(NR_write, fd, page, 1) == -ENOSPC,
+          "size= limits contents: short write, then ENOSPC");
     sys(NR_close, fd);
     check(sys(NR_umount2, "/tmp/m", 0) == 0 && sys(NR_umount2, "/tmp/m", 0) == -EINVAL, "umount2, then EINVAL: not a mount point");
     check(sys(NR_openat, AT_FDCWD, "/tmp/m/f", O_RDONLY, 0) == -ENOENT, "the mount's files are gone with it");

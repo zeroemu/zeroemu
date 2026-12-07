@@ -9,10 +9,9 @@
 
 SECTIONS
 {
-	/* The [vvar] page: 16 KiB below the image, wherever it is mapped, so that
-	 * [vvar] and the image each start on a page for 4 KiB and 16 KiB pages alike.
-	 * Code reaches it PC-relatively, so nothing needs relocating. */
-	PROVIDE_HIDDEN(_vvar = . - 16384);
+	/* The [vvar] page: the page below the image, wherever it is mapped. Code
+	 * reaches it PC-relatively, so nothing needs relocating. */
+	PROVIDE_HIDDEN(_vvar = . - 4096);
 
 	. = SIZEOF_HEADERS;
 

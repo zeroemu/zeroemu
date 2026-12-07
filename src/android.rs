@@ -92,6 +92,15 @@ fn open_apex(fs: Arc<dyn FileSystem>, ino: u64) -> io::Result<Arc<dyn FileSystem
     open_fs(zip::open(&apex, "apex_payload.img")?)
 }
 
+/// The page size the image's Android was built for, as its product partition says
+/// (ro.product.page_size: 16384 in a 16 KB build, 4096 otherwise); None if it
+/// doesn't say.
+pub fn page_size(vfs: &Vfs) -> Option<u64> {
+    let props = vfs.read_all(&vfs.resolve("/", "/product/etc/build.prop", true).ok()?).ok()?;
+    let props = String::from_utf8_lossy(&props);
+    props.lines().find_map(|l| l.strip_prefix("ro.product.page_size=")).and_then(|v| v.trim().parse().ok()).filter(|&p: &u64| p == 4096 || p == 16384)
+}
+
 /// The time zones the image's Android has: the names in its tzdata APEX's tzdata
 /// (system/timezone, read by bionic's tzcode and libcore's ZoneInfoDb), whose header
 /// is "tzdataYYYYx" and a NUL, then the big-endian offsets of the index, the data and

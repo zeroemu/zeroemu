@@ -40,6 +40,9 @@ typedef unsigned int u32;
 #define NR_madvise 233
 #define NR_wait4 260
 #define NR_socketpair 199
+#define NR_fcntl 25
+#define NR_pwrite64 68
+#define NR_memfd_create 279
 
 #define BINDER_WRITE_READ 0xc0306201
 #define BINDER_SET_CONTEXT_MGR 0x40046207
@@ -686,6 +689,36 @@ int cmain(void) {
               sys(NR_madvise, ma, PAGE, 3) == 0,
           "madvise off a page's start is EINVAL");
     sys(NR_munmap, ma, 2 * PAGE);
+
+    // --- a private file mapping's untouched rest of a page follows the file: the
+    // hole at the page's end shows what is written there later
+    i64 hf = sys(NR_openat, -100, "/tmp/holes", 0102 /* O_RDWR|O_CREAT */, 0600);
+    sys(NR_ftruncate, hf, 4 * PAGE);
+    sys(NR_pwrite64, hf, "A", 1, 0);
+    char *hp = (char *)sys(NR_mmap, 0, PAGE, 1 /* PROT_READ */, 2 /* MAP_PRIVATE */, hf, 0);
+    char at0 = hp[0];
+    sys(NR_pwrite64, hf, "B", 1, PAGE - 1);
+    check(at0 == 'A' && hp[PAGE - 1] == 'B', "a private file mapping shows later writes to the file all through its page");
+    sys(NR_munmap, hp, PAGE);
+    sys(NR_close, hf);
+
+    // --- F_SEAL_GROW: a write past the end stops at the last page boundary before it
+    i64 sm2 = sys(NR_memfd_create, "grow", 2 /* MFD_ALLOW_SEALING */);
+    char *src = (char *)sys(NR_mmap, 0, 3 * PAGE, 3, 0x22, -1, 0);
+    sys(NR_ftruncate, sm2, 2 * PAGE + PAGE / 2);
+    sys(NR_fcntl, sm2, 1033 /* F_ADD_SEALS */, 4 /* F_SEAL_GROW */);
+    check(sys(NR_pwrite64, sm2, src, 3 * PAGE, 0) == (i64)(2 * PAGE) && sys(NR_pwrite64, sm2, src, 100, 2 * PAGE + PAGE / 2 - 50) == -1,
+          "F_SEAL_GROW stops a write at a page boundary, or refuses it");
+    sys(NR_munmap, src, 3 * PAGE);
+    sys(NR_close, sm2);
+
+    // --- an mmap hint off a page is rounded up, and munmap of nothing is EINVAL
+    char *gap = (char *)sys(NR_mmap, 0, 4 * PAGE, 0, 0x22, -1, 0);
+    sys(NR_munmap, gap, 4 * PAGE);
+    char *hinted = (char *)sys(NR_mmap, gap + PAGE + 1, PAGE, 3, 0x22, -1, 0);
+    check(hinted == gap + 2 * PAGE, "an mmap hint off a page is rounded up");
+    check(sys(NR_munmap, hinted, 0) == -22, "munmap of no bytes is EINVAL");
+    sys(NR_munmap, hinted, PAGE);
 
     puts_(failures ? "SOME CHECKS FAILED\n" : "all checks passed\n");
     return failures;

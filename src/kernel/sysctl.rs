@@ -372,7 +372,10 @@ impl Sysctl {
         };
         let value = match table()[idx as usize].0 {
             // Rounded up to a power-of-two number of pages, as pipes are sized.
-            "fs/pipe-max-size" => (value.parse::<u64>().unwrap_or(4096).max(4096).next_power_of_two()).to_string(),
+            "fs/pipe-max-size" => {
+                let page = crate::mm::program_page_size();
+                value.parse::<u64>().unwrap_or(page).max(page).next_power_of_two().to_string()
+            }
             _ => value,
         };
         self.values.lock().unwrap()[idx as usize] = value;

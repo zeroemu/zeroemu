@@ -40,8 +40,20 @@ impl Quota {
     }
 }
 
+/// tmpfs counts its size in the program's pages, as Linux's counts in its own.
+fn page() -> u64 {
+    crate::mm::program_page_size()
+}
+
 fn pages(bytes: u64) -> u64 {
-    bytes.div_ceil(4096)
+    bytes.div_ceil(page())
+}
+
+/// Saved files and checkpoints keep 4 KiB frames, whatever the page size programs see.
+const FRAME: u64 = crate::phys::PAGE;
+
+fn frames(bytes: u64) -> u64 {
+    bytes.div_ceil(FRAME)
 }
 
 /// Longest a file can be.
@@ -197,7 +209,7 @@ impl MemFile {
         if seals & F_SEAL_GROW != 0 && end > *size {
             // shmem_write_begin refuses each page-sized piece that would pass the end,
             // so a write over it stops at the last page boundary before it.
-            let stop = off.max(*size & !4095);
+            let stop = off.max(*size & !(page() - 1));
             if stop == off {
                 return Err(EPERM);
             }
@@ -208,7 +220,7 @@ impl MemFile {
             let had = charged.load(Ordering::Relaxed);
             if pages(end) > had {
                 let grant = (pages(end) - had).min(q.room());
-                let fit = ((had + grant) * 4096).min(end);
+                let fit = ((had + grant) * page()).min(end);
                 if fit <= off {
                     return Err(ENOSPC);
                 }
@@ -596,9 +608,9 @@ impl FileSystem for Tmpfs {
         // Unlimited tmpfs reports half of RAM, Linux's default size.
         let total = match self.quota.limit.load(Ordering::Relaxed) {
             0 => crate::phys::PHYS_MAX / 2,
-            l => l * 4096,
+            l => l * page(),
         };
-        Some((total, total.saturating_sub(self.quota.used.load(Ordering::Relaxed) * 4096)))
+        Some((total, total.saturating_sub(self.quota.used.load(Ordering::Relaxed) * page())))
     }
 
     fn mem_file(&self, ino: u64) -> Option<Arc<MemFile>> {
@@ -1040,20 +1052,21 @@ impl Tmpfs {
         let tree = self.read_tree(r, |tree, r, size| {
             let f = tree.new_file();
             let count = get_u64(r)?;
-            if size > MAX_FILE || count > pages(size) {
+            if size > MAX_FILE || count > frames(size) {
                 return Err(io::Error::other("a checkpoint has too many runs of pages for a file"));
             }
             let mut runs = Vec::new();
             let mut charge = 0;
             for _ in 0..count {
                 let (first, n, at) = (get_u64(r)?, get_u64(r)?, get_u64(r)?);
-                if n == 0 || first < charge || first.checked_add(n).is_none_or(|e| e > pages(size)) || !place(at, n) {
+                if n == 0 || first < charge || first.checked_add(n).is_none_or(|e| e > frames(size)) || !place(at, n) {
                     return Err(io::Error::other("a checkpoint has a run of pages outside its file or its places"));
                 }
                 charge = first + n;
                 runs.push((first, n, at));
             }
-            f.set_saved_size(size, charge);
+            // The quota counts the program's pages; `charge` is in frames.
+            f.set_saved_size(size, pages(charge * FRAME));
             kept.push((f.clone(), runs));
             Ok(f)
         })?;
@@ -1087,19 +1100,20 @@ impl Tmpfs {
         let tree = self.read_tree(r, |tree, r, size| {
             let f = tree.new_file();
             let count = get_u64(r)?;
-            if size > MAX_FILE || count > pages(size) {
+            if size > MAX_FILE || count > frames(size) {
                 return Err(io::Error::other("a saved tree has too many pages for a file"));
             }
             let mut offsets = Vec::new();
             let mut charge = 0;
             for _ in 0..count {
                 let off = get_u64(r)?;
-                if off >= size || !off.is_multiple_of(4096) {
+                if off >= size || !off.is_multiple_of(FRAME) {
                     return Err(io::Error::other("a saved tree has a page outside its file"));
                 }
                 offsets.push((off, *ordinal));
                 *ordinal += 1;
-                charge = charge.max(off / 4096 + 1);
+                // In the quota's pages, which are the program's.
+                charge = charge.max(pages(off + FRAME));
             }
             f.set_saved_size(size, charge);
             pending.push((f.clone(), offsets));

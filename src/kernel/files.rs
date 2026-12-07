@@ -61,8 +61,7 @@ const F_GETPIPE_SZ: u64 = 1032;
 const F_ADD_SEALS: u64 = 1033;
 const F_GET_SEALS: u64 = 1034;
 const FD_CLOEXEC: u64 = 1;
-/// A new pipe's capacity (F_SETPIPE_SZ changes it).
-/// A new pipe's capacity: 16 pages (PIPE_DEF_BUFFERS), of the program's page size.
+/// A new pipe's capacity, which F_SETPIPE_SZ changes: 16 pages (PIPE_DEF_BUFFERS), of the program's page size.
 fn pipe_cap() -> usize {
     16 * crate::mm::program_page_size() as usize
 }

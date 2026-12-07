@@ -14,7 +14,7 @@ mkdir -p "$OUT"
 clang -target aarch64-linux-gnu -c "$DIR/vdso.S" -o "$OUT/vdso.o"
 "$LLD" -flavor gnu -shared -Bsymbolic -nostdlib --no-undefined \
     -soname linux-vdso.so.1 --hash-style=both --eh-frame-hdr --build-id=none \
-    -z max-page-size=16384 -z noexecstack -T "$DIR/vdso.lds" \
+    -z max-page-size=4096 -z noexecstack -T "$DIR/vdso.lds" \
     -o "$OUT/vdso.full.so" "$OUT/vdso.o"
 # The static symbol table isn't wanted at run time; the dynamic one stays.
 "$OBJCOPY" --strip-all "$OUT/vdso.full.so" "$DIR/vdso.so"

@@ -1732,29 +1732,31 @@ impl AddressSpace {
             }
             *within = (vma.end, vma.prot);
         }
+        debug_assert!(at.is_multiple_of(self.page), "uffd.rs checks the range is whole pages");
         let (owner, prot) = (self.owner(), within.1);
+        // At most 16 KiB: four frames. On the stack, as ART's GC fills a page at a time.
+        const MOST: usize = 4;
         let n = (self.page / PAGE) as usize;
-        let mut slots = Vec::with_capacity(n);
-        for i in 0..n as u64 {
-            let slot = walk(&self.phys, owner, &mut self.tables, self.root.root, 0, at + i * PAGE, true)?.unwrap();
-            if paging::is_valid(self.phys.read_u64(slot)) {
+        assert!(n <= MOST, "pages of at most 16 KiB");
+        let (mut slots, mut frames) = ([0u64; MOST], [0u64; MOST]);
+        for (i, slot) in slots[..n].iter_mut().enumerate() {
+            *slot = walk(&self.phys, owner, &mut self.tables, self.root.root, 0, at + i as u64 * PAGE, true)?.unwrap();
+            if paging::is_valid(self.phys.read_u64(*slot)) {
                 return Err(EEXIST);
             }
-            slots.push(slot);
         }
-        let mut frames = Vec::with_capacity(n);
-        for i in 0..n as u64 {
-            match self.uffd_frame(owner, src.map(|s| s + i * PAGE)) {
-                Ok(f) => frames.push(f),
+        for i in 0..n {
+            match self.uffd_frame(owner, src.map(|s| s + i as u64 * PAGE)) {
+                Ok(f) => frames[i] = f,
                 Err(e) => {
-                    for f in frames {
+                    for &f in &frames[..i] {
                         self.phys.free(f);
                     }
                     return Err(e);
                 }
             }
         }
-        for (slot, frame) in slots.into_iter().zip(frames) {
+        for (&slot, &frame) in slots[..n].iter().zip(&frames[..n]) {
             self.sync_for_exec(frame, prot);
             // It wasn't valid before, so no TLB holds it.
             self.install(slot, paging::user_page(frame, prot));

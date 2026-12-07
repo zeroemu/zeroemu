@@ -266,6 +266,8 @@ int cmain(void) {
     check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == 0 && space[9 * PAGE - 1] == 0x55, "... leaving none of the page in");
     c = (struct copy_args){ (u64)space + 9 * PAGE, (u64)part + PAGE / 2, 2 * PAGE, 0, 0 };
     check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == -EAGAIN && c.copy == PAGE, "a COPY that fails on its second page got one page");
+    c = (struct copy_args){ (u64)space + 10 * PAGE, (u64)part, PAGE, 0, 0 };
+    check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == 0, "... and left the second page wholly missing");
     c = (struct copy_args){ (u64)src, (u64)buffers, PAGE, 0, 0 };
     check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == -ENOENT, "COPY to unregistered memory: ENOENT");
     c = (struct copy_args){ (u64)space + 4 * PAGE, (u64)0x10000, PAGE, 0, 0 };

@@ -14,6 +14,7 @@ typedef unsigned int u32;
 #define NR_futex 98
 #define NR_rt_sigaction 134
 #define NR_mremap 216
+#define NR_munmap 215
 #define NR_clone 220
 #define NR_mmap 222
 #define NR_wait4 260
@@ -254,6 +255,17 @@ int cmain(void) {
           "COPY from a source off a page copies from there");
     c = (struct copy_args){ (u64)space + 7 * PAGE + 1, (u64)src, PAGE, 0, 0 };
     check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == -EINVAL, "COPY to a destination off a page: EINVAL");
+    // A page is filled whole or not at all: a source that ends partway through one
+    // leaves it missing, and how far a COPY got is whole pages.
+    char *part = map_anon(3 * PAGE);
+    memset(part, 0x55, 2 * PAGE);
+    sys(NR_munmap, part + 2 * PAGE, PAGE);
+    c = (struct copy_args){ (u64)space + 8 * PAGE, (u64)part + PAGE + PAGE / 2, PAGE, 0, 0 };
+    check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == -EFAULT && c.copy == -EFAULT, "COPY from a source that ends partway: EFAULT");
+    c = (struct copy_args){ (u64)space + 8 * PAGE, (u64)part, PAGE, 0, 0 };
+    check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == 0 && space[9 * PAGE - 1] == 0x55, "... leaving none of the page in");
+    c = (struct copy_args){ (u64)space + 9 * PAGE, (u64)part + PAGE / 2, 2 * PAGE, 0, 0 };
+    check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == -EAGAIN && c.copy == PAGE, "a COPY that fails on its second page got one page");
     c = (struct copy_args){ (u64)src, (u64)buffers, PAGE, 0, 0 };
     check(sys(NR_ioctl, uffd, UFFDIO_COPY, &c) == -ENOENT, "COPY to unregistered memory: ENOENT");
     c = (struct copy_args){ (u64)space + 4 * PAGE, (u64)0x10000, PAGE, 0, 0 };

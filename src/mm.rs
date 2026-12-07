@@ -1716,11 +1716,14 @@ impl AddressSpace {
             if let Err(e) = self.uffd_fill_page(ctx, dst + done, src.map(|s| s + done), &mut within) {
                 return (done, Some(e));
             }
-            done += PAGE;
+            done += self.page;
         }
         (done, None)
     }
 
+    /// Fills the program's page at `at`, all of its frames or none, as Linux maps a
+    /// whole page or nothing (mfill_atomic_pte_copy): a source that can't be read
+    /// partway through leaves the page as it was.
     fn uffd_fill_page(&mut self, ctx: &Arc<UffdCtx>, at: u64, src: Option<u64>, within: &mut (u64, u32)) -> Result<(), i64> {
         if at >= within.0 {
             let (_, vma) = self.find(at).ok_or(ENOENT)?;
@@ -1730,20 +1733,47 @@ impl AddressSpace {
             *within = (vma.end, vma.prot);
         }
         let (owner, prot) = (self.owner(), within.1);
-        let slot = walk(&self.phys, owner, &mut self.tables, self.root.root, 0, at, true)?.unwrap();
-        if paging::is_valid(self.phys.read_u64(slot)) {
-            return Err(EEXIST);
+        let n = (self.page / PAGE) as usize;
+        let mut slots = Vec::with_capacity(n);
+        for i in 0..n as u64 {
+            let slot = walk(&self.phys, owner, &mut self.tables, self.root.root, 0, at + i * PAGE, true)?.unwrap();
+            if paging::is_valid(self.phys.read_u64(slot)) {
+                return Err(EEXIST);
+            }
+            slots.push(slot);
         }
-        let frame = match src {
+        let mut frames = Vec::with_capacity(n);
+        for i in 0..n as u64 {
+            match self.uffd_frame(owner, src.map(|s| s + i * PAGE)) {
+                Ok(f) => frames.push(f),
+                Err(e) => {
+                    for f in frames {
+                        self.phys.free(f);
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        for (slot, frame) in slots.into_iter().zip(frames) {
+            self.sync_for_exec(frame, prot);
+            // It wasn't valid before, so no TLB holds it.
+            self.install(slot, paging::user_page(frame, prot));
+        }
+        Ok(())
+    }
+
+    /// A new frame for a userfaultfd fill: a copy of the 4 KiB at `src`, or zeros.
+    fn uffd_frame(&mut self, owner: u32, src: Option<u64>) -> Result<u64, i64> {
+        match src {
             // From the source's frame straight into the new one, which needn't be zeroed
             // first: each page is copied once.
             Some(src) if src.is_multiple_of(PAGE) => {
                 let from = self.host_ptr(src, false, false)?;
                 let frame = self.phys.alloc_for_overwrite(owner)?;
                 unsafe { std::ptr::copy_nonoverlapping(from, self.phys.host(frame), PAGE as usize) };
-                frame
+                Ok(frame)
             }
-            // A source off a page spans two of its frames.
+            // A source off a frame spans two.
             Some(src) => {
                 let frame = self.phys.alloc_for_overwrite(owner)?;
                 let to = unsafe { std::slice::from_raw_parts_mut(self.phys.host(frame), PAGE as usize) };
@@ -1751,14 +1781,10 @@ impl AddressSpace {
                     self.phys.free(frame);
                     return Err(e);
                 }
-                frame
+                Ok(frame)
             }
-            None => self.phys.alloc_for(owner)?,
-        };
-        self.sync_for_exec(frame, prot);
-        // It wasn't valid before, so no TLB holds it.
-        self.install(slot, paging::user_page(frame, prot));
-        Ok(())
+            None => self.phys.alloc_for(owner),
+        }
     }
 
     pub fn set_brk(&mut self, want: u64) -> u64 {

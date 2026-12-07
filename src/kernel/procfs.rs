@@ -229,10 +229,14 @@ struct MemCounts {
 }
 
 impl MemCounts {
+    /// In the program's pages, as /proc/vmstat and /proc/zoneinfo count them: lmkd
+    /// turns MemFree into pages by getpagesize() and compares that with zoneinfo's
+    /// watermarks. Frames are 4 KiB whatever the page size programs see.
     fn of(kernel: &Kernel) -> MemCounts {
-        let used = kernel.phys.frames_in_use();
-        let (cached, idle) = (kernel.phys.cached_frames(), kernel.phys.cached_idle_frames());
-        let ram = crate::phys::ram() / PAGE;
+        let per = crate::mm::program_page_size() / PAGE;
+        let used = kernel.phys.frames_in_use() / per;
+        let (cached, idle) = (kernel.phys.cached_frames() / per, kernel.phys.cached_idle_frames() / per);
+        let ram = crate::phys::ram() / PAGE / per;
         MemCounts { ram, free: ram.saturating_sub(used), cached, idle: idle.min(cached), anon: used.saturating_sub(cached) }
     }
 }
@@ -425,7 +429,7 @@ impl ProcFs {
             K::Self_ | K::ThreadSelf => Ok(Content::Link(kernel.root_pid.load(Ordering::Relaxed).to_string())),
             K::Meminfo => {
                 let m = MemCounts::of(&kernel);
-                let kb = |pages: u64| pages * PAGE / 1024;
+                let kb = |pages: u64| pages * crate::mm::program_page_size() / 1024;
                 let (active, anon) = (kb(m.cached - m.idle), kb(m.anon));
                 text(format!(
                     "MemTotal:       {:8} kB\nMemFree:        {:8} kB\nMemAvailable:   {:8} kB\nBuffers:               0 kB\nCached:         {:8} kB\nSwapCached:            0 kB\nActive:         {:8} kB\nInactive:       {:8} kB\nActive(anon):   {anon:8} kB\nInactive(anon):        0 kB\nActive(file):   {active:8} kB\nInactive(file): {:8} kB\nUnevictable:           0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\nAnonPages:      {anon:8} kB\nMapped:         {active:8} kB\nShmem:                 0 kB\nSlab:                  0 kB\nSReclaimable:          0 kB\nSUnreclaim:            0 kB\nKernelStack:           0 kB\nPageTables:            0 kB\n",

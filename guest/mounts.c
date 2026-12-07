@@ -207,7 +207,7 @@ int cmain(void) {
     // ---- pipe sizes ----
     int p[2];
     sys(NR_pipe2, p, O_NONBLOCK);
-    check(sys(NR_fcntl, p[1], F_GETPIPE_SZ) == 65536, "F_GETPIPE_SZ: 64 KiB by default");
+    check(sys(NR_fcntl, p[1], F_GETPIPE_SZ) == (i64)(16 * PAGE), "F_GETPIPE_SZ: 16 pages by default");
     check(sys(NR_fcntl, p[0], F_SETPIPE_SZ, 100000) == 131072 && sys(NR_fcntl, p[1], F_GETPIPE_SZ) == 131072, "F_SETPIPE_SZ rounds up to a power of two");
     static char big[100000];
     check(sys(NR_write, p[1], big, sizeof big) == (i64)sizeof big, "the capacity really grew");

@@ -121,9 +121,11 @@ impl Vdso {
         // Private file mappings of the objects map their own frames until written,
         // so every process reads the one [vvar] the host writes, and a process that
         // makes it writable and writes it changes only its own copy.
-        mm.map(Placement::Fixed(VVAR), VVAR_LEN, PROT_READ, Backing::File { src: self.vvar.clone(), offset: 0 })?;
-        mm.set_name(VVAR, VVAR_LEN, "[vvar]");
-        let len = (IMAGE.len() as u64).next_multiple_of(VVAR_LEN);
+        // A page each, of the size programs see; where they are doesn't change with it.
+        let page = mm.page_size();
+        mm.map(Placement::Fixed(VVAR), page, PROT_READ, Backing::File { src: self.vvar.clone(), offset: 0 })?;
+        mm.set_name(VVAR, page, "[vvar]");
+        let len = (IMAGE.len() as u64).next_multiple_of(page);
         mm.map(Placement::Fixed(BASE), len, PROT_READ | PROT_EXEC, Backing::File { src: self.image.clone(), offset: 0 })?;
         mm.set_name(BASE, len, "[vdso]");
         Ok(())

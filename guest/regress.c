@@ -668,6 +668,25 @@ int cmain(void) {
     sys(NR_munmap, grown, 4096 * PAGE);
     check(resident() == r0, "munmap gives them back");
 
+    // --- a mapping of a file that ends inside a page is one mapping, the whole page
+    // long, so mremap can move it (one named piece in /proc/self/maps, not two)
+    i64 sf = sys(NR_openat, -100, "/tmp/short", 0102 /* O_RDWR|O_CREAT */, 0600);
+    char five[5000];
+    memset(five, 'x', sizeof five);
+    sys(NR_write, sf, five, sizeof five);
+    char *sm = (char *)sys(NR_mmap, 0, sizeof five, 1 /* PROT_READ */, 2 /* MAP_PRIVATE */, sf, 0);
+    char *smoved = (char *)sys(NR_mremap, sm, sizeof five, 10 * PAGE, 1 /* MREMAP_MAYMOVE */);
+    check((i64)sm > 0 && (i64)smoved > 0 && smoved[4999] == 'x', "a mapping of a file ending inside a page moves whole");
+    sys(NR_munmap, smoved, 10 * PAGE);
+    sys(NR_close, sf);
+    // madvise wants the start of a page, whatever the advice (4 KiB in, with bigger pages)
+    char *ma = (char *)sys(NR_mmap, 0, 2 * PAGE, 3, 0x22, -1, 0);
+    char *off = ma + (PAGE > 4096 ? 4096 : 1);
+    check(sys(NR_madvise, off, PAGE, 3 /* MADV_WILLNEED */) == -22 && sys(NR_madvise, off, PAGE, 0 /* MADV_NORMAL */) == -22 &&
+              sys(NR_madvise, ma, PAGE, 3) == 0,
+          "madvise off a page's start is EINVAL");
+    sys(NR_munmap, ma, 2 * PAGE);
+
     puts_(failures ? "SOME CHECKS FAILED\n" : "all checks passed\n");
     return failures;
 }

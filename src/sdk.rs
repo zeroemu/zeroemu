@@ -523,13 +523,17 @@ pub fn pick(spec: &str, images: &[Image], classify: impl Fn(&Image) -> Support) 
     let mut found: Vec<(&Image, Support)> = here.into_iter().map(|i| (i, classify(i))).collect();
     if found.len() > 1 {
         let boots: Vec<usize> = (0..found.len()).filter(|&i| found[i].1.boots()).collect();
-        // The tested image before its 16 KB build, which is tested too.
+        // The tested image before its 16 KB build, which is tested too; otherwise the
+        // one that boots, or the one with 4 KB pages that does, as a level's 4 KB and
+        // 16 KB builds both match its name.
+        let four_kb: Vec<usize> = boots.iter().copied().filter(|&i| !found[i].0.page_size_16k()).collect();
         let chosen = boots
             .iter()
             .copied()
             .find(|&i| found[i].1 == Support::Tested && found[i].0.is_tested())
             .or_else(|| boots.iter().copied().find(|&i| found[i].1 == Support::Tested))
-            .or_else(|| (boots.len() == 1).then(|| boots[0]));
+            .or_else(|| (boots.len() == 1).then(|| boots[0]))
+            .or_else(|| (four_kb.len() == 1).then(|| four_kb[0]));
         if let Some(i) = chosen {
             let (img, s) = found.swap_remove(i);
             return Ok((img.clone(), s));
@@ -783,6 +787,22 @@ mod tests {
         let bare = d.0.join("bare.img");
         put(&bare, &fake_system_img("erofs"));
         assert_eq!(classify_file(&bare).1, Support::Untested);
+    }
+
+    /// A level's 4 KB and 16 KB builds both match its name: the 4 KB one is chosen,
+    /// tested or not.
+    #[test]
+    fn a_level_picks_its_4_kb_build() {
+        let host = host_abi();
+        let d = fake_sdk(&[
+            ("android-35", "google_apis_playstore", host, Some(fake_system_img("erofs"))),
+            ("android-35", "google_apis_playstore_ps16k", host, Some(fake_system_img("erofs"))),
+        ]);
+        let images = list_images(&d.0);
+        let got = pick("android-35", &images, classify).map(|(i, s)| (i.package(), s));
+        assert_eq!(got, Ok((format!("system-images;android-35;google_apis_playstore;{host}"), Support::Untested)));
+        let got = pick("android-35/google_apis_playstore_ps16k", &images, classify).map(|(i, _)| i.page_size_16k());
+        assert_eq!(got, Ok(true));
     }
 
     /// Google's 16 KB images list two tags in SystemImage.TagId, and their folder

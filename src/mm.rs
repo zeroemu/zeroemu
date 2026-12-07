@@ -41,9 +41,6 @@ pub fn program_page_size() -> u64 {
 pub fn page_down(v: u64) -> u64 {
     v & !(PAGE - 1)
 }
-pub fn page_up(v: u64) -> u64 {
-    v.saturating_add(PAGE - 1) & !(PAGE - 1)
-}
 
 #[derive(Clone)]
 pub enum Backing {
@@ -1216,7 +1213,7 @@ impl AddressSpace {
     /// Marks [start, start+len), just mapped shared, as able to write a memfd, which
     /// keeps F_SEAL_WRITE off it until the mapping goes.
     pub fn hold_writer(&mut self, start: u64, len: u64, hold: WriteHold) {
-        let end = start.saturating_add(page_up(len));
+        let end = start.saturating_add(self.up(len));
         self.split(start);
         self.split(end);
         for (_, v) in self.vmas.range_mut(start..end) {
@@ -1229,7 +1226,7 @@ impl AddressSpace {
     /// (mmap's VM_MAY* bits: a read-only descriptor's shared mapping, ashmem's
     /// protection mask, noexec mounts, binder's area).
     pub fn limit_prot(&mut self, start: u64, len: u64, max_prot: u32) {
-        let end = start.saturating_add(page_up(len));
+        let end = start.saturating_add(self.up(len));
         self.split(start);
         self.split(end);
         for (_, v) in self.vmas.range_mut(start..end) {
@@ -1240,7 +1237,7 @@ impl AddressSpace {
 
     /// Labels the mappings in [start, start+len) for /proc/<pid>/maps.
     pub fn set_name(&mut self, start: u64, len: u64, name: &str) {
-        let end = start.saturating_add(page_up(len));
+        let end = start.saturating_add(self.up(len));
         self.split(start);
         self.split(end);
         let name: Arc<str> = name.into();

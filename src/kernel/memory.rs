@@ -326,6 +326,10 @@ impl Kernel {
     }
 
     pub(super) fn sys_madvise(&self, t: &Thread, addr: u64, len: u64, advice: u64) -> i64 {
+        // Whatever the advice, a start that isn't on a page is EINVAL (do_madvise).
+        if !crate::arch::untag(addr).is_multiple_of(page()) {
+            return -EINVAL;
+        }
         let on_fork = match advice {
             MADV_DONTFORK => Some(OnFork::Drop),
             MADV_WIPEONFORK => Some(OnFork::Wipe),

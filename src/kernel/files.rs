@@ -62,7 +62,10 @@ const F_ADD_SEALS: u64 = 1033;
 const F_GET_SEALS: u64 = 1034;
 const FD_CLOEXEC: u64 = 1;
 /// A new pipe's capacity (F_SETPIPE_SZ changes it).
-const PIPE_CAP: usize = 64 << 10;
+/// A new pipe's capacity: 16 pages (PIPE_DEF_BUFFERS), of the program's page size.
+fn pipe_cap() -> usize {
+    16 * crate::mm::program_page_size() as usize
+}
 /// Largest single read/write we copy at once (Linux caps at ~2 GiB).
 const IO_MAX: u64 = 16 << 20;
 
@@ -1027,7 +1030,7 @@ impl Kernel {
             }
             umask => Ok(t.proc.umask.swap(a[0] as u32 & 0o777, Ordering::Relaxed) as i64),
             pipe2 => {
-                let shared = Arc::new(Pipe { st: Mutex::new(PipeState { buf: VecDeque::new(), readers: 1, writers: 1, cap: PIPE_CAP }), cv: Condvar::new() });
+                let shared = Arc::new(Pipe { st: Mutex::new(PipeState { buf: VecDeque::new(), readers: 1, writers: 1, cap: pipe_cap() }), cv: Condvar::new() });
                 let flags = a[1] as u32 & O_NONBLOCK;
                 let cloexec = a[1] & O_CLOEXEC != 0;
                 let r = File::new(Kind::Pipe(PipeEnd { pipe: shared.clone(), write: false }), flags);

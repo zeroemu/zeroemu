@@ -106,19 +106,27 @@ impl Kernel {
             th.inherit_sched(t);
             threads.push(th.clone());
         }
-        // The new id is told only once the thread exists, and before it runs. As
-        // on Linux, an address that can't be written is no error.
+        // The new id is told only once the thread is let in, and before it runs. As
+        // on Linux, an address that can't be written is no error. If the thread
+        // can't be started after all, what was there is put back.
+        let mut told = Vec::new();
         {
             let mut mm = t.proc.mm();
-            if flags & CLONE_PARENT_SETTID != 0 {
-                let _ = mm.write_u32(ptid, tid as u32);
-            }
-            if flags & CLONE_CHILD_SETTID != 0 {
-                let _ = mm.write_u32(ctid, tid as u32);
+            for (flag, at) in [(CLONE_PARENT_SETTID, ptid), (CLONE_CHILD_SETTID, ctid)] {
+                if flags & flag != 0
+                    && let Ok(old) = mm.read_u32(at)
+                    && mm.write_u32(at, tid as u32).is_ok()
+                {
+                    told.push((at, old));
+                }
             }
         }
         self.spawn(th, state).inspect_err(|_| {
             t.proc.threads.lock().unwrap().retain(|x| x.tid != tid);
+            let mut mm = t.proc.mm();
+            for &(at, old) in told.iter().rev() {
+                let _ = mm.write_u32(at, old);
+            }
         })
     }
 
@@ -305,11 +313,8 @@ impl Kernel {
         let mut path = path.to_string();
         for _ in 0..4 {
             let node = open_exec(cwd, &path)?;
-            // What decides the credentials, as the file is when opened: exec_creds
-            // looks again, and falls back to this if the file's last name goes meanwhile.
             let opened = vfs.stat(&node)?;
             let size = opened.size;
-            let early = (opened, if who.is_some() { vfs.getxattr(&node, "security.capability") } else { Err(ENODATA) });
             let src = vfs.page_source(&node)?;
             let data = src.read_bytes(0, size.min(PAGE) as usize)?;
             if data.starts_with(b"#!") {
@@ -351,7 +356,7 @@ impl Kernel {
             // first; still before execve's point of no return, as a file whose
             // capabilities can't all be had isn't run.
             let creds = match who {
-                Some(t) => Some(self.exec_creds(t, vfs, &node, &early)?),
+                Some(t) => Some(self.exec_creds(t, vfs, &node, &opened)?),
                 None => None,
             };
             let ids = creds.as_ref().map_or_else(elf::AuxIds::default, |(c, secure)| elf::AuxIds { uid: c.uid, euid: c.euid, gid: c.gid, egid: c.egid, secure: *secure });
@@ -371,11 +376,17 @@ impl Kernel {
     /// security.capability, or on a filesystem without attributes, has none.
     /// Set-id bits count only if the caller may still run the file as they now
     /// stand (bprm_fill_uid looks again): its mode may have changed since open.
-    /// `early` is what the file had when execve opened it, for a file whose last
-    /// name has gone since: it is still the one being run.
-    fn exec_creds(&self, t: &Thread, vfs: &crate::vfs::Vfs, node: &Node, early: &(crate::vfs::Stat, Result<Vec<u8>, i64>)) -> Result<(Creds, bool), i64> {
+    /// A file whose last name went while it was loading can't be looked at any
+    /// more (tmpfs keeps no inode for it): it runs with no set-id bits or
+    /// capabilities, where Linux would read them from the inode it holds.
+    /// `opened` is its attributes when execve opened it.
+    fn exec_creds(&self, t: &Thread, vfs: &crate::vfs::Vfs, node: &Node, opened: &crate::vfs::Stat) -> Result<(Creds, bool), i64> {
+        let mut vanished = false;
         let mut st = match vfs.stat(node) {
-            Err(ENOENT) => early.0.clone(),
+            Err(ENOENT) => {
+                vanished = true;
+                opened.clone()
+            }
             r => r?,
         };
         if st.mode & (super::perm::S_ISUID | super::perm::S_ISGID) != 0 && self.may_exec(t, node, &st).is_err() {
@@ -385,16 +396,20 @@ impl Kernel {
         let caps = if nosuid {
             None
         } else {
-            let attr = match vfs.getxattr(node, "security.capability") {
-                Err(ENOENT) => early.1.clone(),
-                r => r,
-            };
-            match attr {
-                Ok(v) => super::creds::FileCaps::parse(&v)?,
+            match vfs.getxattr(node, "security.capability") {
+                Ok(v) if !vanished => super::creds::FileCaps::parse(&v)?,
+                Ok(_) => None,
+                Err(ENOENT) => {
+                    vanished = true;
+                    None
+                }
                 Err(e) if e == ENODATA || e == EOPNOTSUPP => None,
                 Err(e) => return Err(e),
             }
         };
+        if vanished {
+            st.mode &= !(super::perm::S_ISUID | super::perm::S_ISGID);
+        }
         let file = super::creds::ExecFile { uid: st.uid, gid: st.gid, mode: st.mode, caps, nosuid };
         let nnp = t.attrs.lock().unwrap().no_new_privs;
         self.creds(t).exec(&file, nnp)

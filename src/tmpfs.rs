@@ -100,10 +100,11 @@ impl MemFile {
         self.privs.load(Ordering::Acquire)
     }
 
-    /// EFBIG for a file that would end past `end` (a write's or truncation's), the
-    /// check Linux makes before it takes a file's privileges away.
-    pub fn fits(end: Option<u64>) -> Result<(), i64> {
-        if end.is_some_and(|e| e <= MAX_FILE) { Ok(()) } else { Err(EFBIG) }
+    /// EFBIG for a write starting at or past the largest file, or a truncation to
+    /// past it: the checks Linux makes before it takes a file's privileges away.
+    /// (A write that only crosses it is cut short there.)
+    pub fn fits(off: u64, truncation: bool) -> Result<(), i64> {
+        if off > MAX_FILE || (off == MAX_FILE && !truncation) { Err(EFBIG) } else { Ok(()) }
     }
 
     /// A file's length, with its pages to be read from where they were saved. It is
@@ -181,12 +182,14 @@ impl MemFile {
         if data.is_empty() {
             return Ok(0);
         }
-        let end = off.checked_add(data.len() as u64).ok_or(EFBIG)?;
-        if end > MAX_FILE {
+        // generic_write_check_limits: none past the largest file, a short write
+        // up to it.
+        if off >= MAX_FILE {
             return Err(EFBIG);
         }
+        let mut data = &data[..data.len().min((MAX_FILE - off) as usize)];
+        let end = off + data.len() as u64;
         let mut size = self.size.lock().unwrap();
-        let mut data = data;
         let seals = self.seals();
         if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
             return Err(EPERM);
@@ -290,7 +293,7 @@ impl Node {
     fn note_privs(&self) {
         if let Kind::File(f) = &self.kind {
             let setid = self.mode & 0o6000 != 0;
-            f.privs.store(setid || self.xattrs.get("security.capability").is_ok(), Ordering::Release);
+            f.privs.store(setid || self.xattrs.has_caps(), Ordering::Release);
         }
     }
 }
@@ -327,6 +330,18 @@ fn valid_acl(value: &[u8]) -> bool {
 }
 
 impl Xattrs {
+    /// Whether it holds file capabilities: an empty value is none
+    /// (cap_inode_need_killpriv), and stays when they are taken away.
+    fn has_caps(&self) -> bool {
+        self.0.get("security.capability").is_some_and(|v| !v.is_empty())
+    }
+
+    fn kill_caps(&mut self) {
+        if self.has_caps() {
+            self.0.remove("security.capability");
+        }
+    }
+
     pub fn get(&self, name: &str) -> Result<Vec<u8>, i64> {
         if !tmpfs_xattr(name) {
             return Err(EOPNOTSUPP);
@@ -744,7 +759,7 @@ impl FileSystem for Tmpfs {
             // As chown's ATTR_KILL_PRIV: a file's capabilities don't pass to its
             // new owner, and go in the same step, so nothing sees both.
             if n.mode & S_IFMT != S_IFDIR {
-                let _ = n.xattrs.remove("security.capability");
+                n.xattrs.kill_caps();
             }
         }
         if let Some(t) = mtime {
@@ -781,11 +796,19 @@ impl FileSystem for Tmpfs {
         Ok(())
     }
 
-    fn remove_privs(&self, ino: u64, kill: &dyn Fn(u32, u32) -> u32) -> Result<(), i64> {
+    fn remove_privs(&self, ino: u64, kill: &dyn Fn(u32, u32) -> u32, owner: Option<(u32, u32)>) -> Result<(), i64> {
         let mut nodes = self.nodes.lock().unwrap();
         let n = nodes.get_mut(&ino).ok_or(ENOENT)?;
         n.mode &= !(kill(n.mode, n.gid) & 0o6000);
-        let _ = n.xattrs.remove("security.capability");
+        n.xattrs.kill_caps();
+        if let Some((uid, gid)) = owner {
+            if uid != u32::MAX {
+                n.uid = uid;
+            }
+            if gid != u32::MAX {
+                n.gid = gid;
+            }
+        }
         n.note_privs();
         Ok(())
     }

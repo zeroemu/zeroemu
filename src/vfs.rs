@@ -149,11 +149,17 @@ pub trait FileSystem: Send + Sync {
     fn removexattr(&self, _ino: u64, _name: &str) -> Result<(), i64> {
         Err(if self.writable() { EOPNOTSUPP } else { EROFS })
     }
-    /// file_remove_privs, in one step: clears the mode bits `kill(mode, gid)`
-    /// names and removes security.capability. Only tmpfs has files a write can
-    /// take privileges from.
-    fn remove_privs(&self, _ino: u64, _kill: &dyn Fn(u32, u32) -> u32) -> Result<(), i64> {
-        Ok(())
+    /// file_remove_privs, and chown's part of it when `owner` is given: clears
+    /// the mode bits `kill(mode, gid)` names, removes security.capability and
+    /// sets the owner. tmpfs does it in one step under its lock; elsewhere the
+    /// mode is read and set back, and there are no capabilities.
+    fn remove_privs(&self, ino: u64, kill: &dyn Fn(u32, u32) -> u32, owner: Option<(u32, u32)>) -> Result<(), i64> {
+        let st = self.stat(ino).map_err(io_errno)?;
+        let bits = kill(st.mode, st.gid) & st.mode & 0o6000;
+        if bits == 0 && owner.is_none() {
+            return Ok(());
+        }
+        self.set_attr(ino, (bits != 0).then_some(st.mode & 0o7777 & !bits), owner, None)
     }
     /// ext4's inode flags and quota project id (FS_IOC_GETFLAGS, FS_IOC_FSGETXATTR):
     /// tmpfs keeps them, since /data is ext4 on a device and vold sets them there.
@@ -1489,8 +1495,11 @@ impl Vfs {
         self.fs(node).removexattr(node.ino, name)
     }
 
-    pub fn remove_privs(&self, node: &Node, kill: &dyn Fn(u32, u32) -> u32) -> Result<(), i64> {
-        self.fs(node).remove_privs(node.ino, kill)
+    pub fn remove_privs(&self, node: &Node, kill: &dyn Fn(u32, u32) -> u32, owner: Option<(u32, u32)>) -> Result<(), i64> {
+        if owner.is_some() && self.readonly(node) {
+            return Err(EROFS);
+        }
+        self.fs(node).remove_privs(node.ino, kill, owner)
     }
 
     pub fn fs_flags(&self, node: &Node) -> Result<(u32, u32), i64> {

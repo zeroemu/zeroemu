@@ -82,6 +82,9 @@ static void check(int cond, const char *name) {
 static const unsigned char RUN_AS[20] = {1, 0, 0, 2, 0xc0};
 static const unsigned char PERMITTED[20] = {0, 0, 0, 2, 0xc0};
 static const unsigned char BAD[12] = {1, 0, 0, 2, 0xc0};
+// Revision 3 for root uid 0, and for -1, which no user namespace has.
+static const unsigned char ROOT0[24] = {1, 0, 0, 3, 0xc0};
+static const unsigned char NO_ROOT[24] = {1, 0, 0, 3, 0xc0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0xff};
 
 static i64 put(const char *p, const void *data, u64 n, u32 mode) {
     i64 fd = sys(NR_openat, AT_FDCWD, p, O_CREAT | O_RDWR | O_CLOEXEC, 0700);
@@ -102,12 +105,13 @@ static u32 mode_of(const char *p) { struct stat st; memset(&st, 0, sizeof st); s
 static i64 size_of(const char *p) { struct stat st; memset(&st, 0, sizeof st); st.size = -1; sys(NR_newfstatat, AT_FDCWD, p, &st, 0); return st.size; }
 
 enum { AS_ROOT = 1, NNP = 2, NO_SETGID = 4 };
-enum { EXEC, WRITE, TRUNCATE, OPEN_TRUNC, READ_TRUNC, WRITE_UNLINKED, CREATE_TRUNC, WRITE_FAR };
+enum { EXEC, WRITE, TRUNCATE, OPEN_TRUNC, READ_TRUNC, WRITE_UNLINKED, CREATE_TRUNC, WRITE_FAR, CREATE_SGID };
 
 // In a child: drops to uid and gid 10001 (no capabilities left) unless AS_ROOT,
 // then does `op` to `path` (a write appends, so a program still runs after;
 // WRITE_UNLINKED removes the file's only name between opening and writing it;
-// CREATE_TRUNC makes it 04700 with O_TRUNC; WRITE_FAR writes past the largest file). Returns the child's exit status: for EXEC the
+// CREATE_TRUNC makes it 04700 with O_TRUNC; WRITE_FAR writes past the largest file;
+// CREATE_SGID makes it 02755). Returns the child's exit status: for EXEC the
 // program's, or 200 + errno if execve failed; for the others 0 if it worked.
 static int child(int op, const char *path, int flags) {
     i64 pid = sys(NR_clone, 17 /* SIGCHLD */, 0, 0, 0, 0);
@@ -125,8 +129,10 @@ static int child(int op, const char *path, int flags) {
         i64 how = op == OPEN_TRUNC ? O_WRONLY | O_TRUNC
                 : op == READ_TRUNC ? O_RDONLY | O_TRUNC
                 : op == CREATE_TRUNC ? O_CREAT | O_RDONLY | O_TRUNC
+                : op == CREATE_SGID ? O_CREAT | O_WRONLY
                 : op == TRUNCATE || op == WRITE_FAR ? O_WRONLY : O_WRONLY | O_APPEND;
-        i64 fd = sys(NR_openat, AT_FDCWD, path, how | O_CLOEXEC, 04700);
+        if (op == CREATE_SGID) sys(NR_umask, 010); // after the set-gid rule, not before it
+        i64 fd = sys(NR_openat, AT_FDCWD, path, how | O_CLOEXEC, op == CREATE_SGID ? 02755 : 04700);
         if (op == WRITE_FAR) sys(NR_exit_group, sys(NR_pwrite64, fd, "x", 1, 1L << 62) == -EFBIG ? 0 : 95);
         if (fd < 0) sys(NR_exit_group, 98);
         if (op == WRITE_UNLINKED && sys(NR_unlinkat, AT_FDCWD, path, 0)) sys(NR_exit_group, 96);
@@ -194,6 +200,18 @@ static int cmain(void) {
     check(child(CREATE_TRUNC, "/tmp/x/ww/made", 0) == 0 && mode_of("/tmp/x/ww/made") == 04700, "O_TRUNC doesn't touch a file open just made");
     check(helper("/tmp/x/w8", 04777) == 0 && child(WRITE_FAR, "/tmp/x/w8", 0) == 0 && mode_of("/tmp/x/w8") == 04777,
           "a write past the largest file is EFBIG and takes nothing away");
+    check(helper("/tmp/x/w9", 0755) == 0 && setcap("/tmp/x/w9", RUN_AS, 0) == 0 && child(WRITE, "/tmp/x/w9", AS_ROOT) == 0 && has_caps("/tmp/x/w9"),
+          "an empty capability value is none, and a write leaves it");
+    check(helper("/tmp/x/w10", 0755) == 0 && setcap("/tmp/x/w10", NO_ROOT, sizeof NO_ROOT) == -EINVAL, "revision 3 for root uid -1 is EINVAL");
+    check(sys(NR_mkdirat, AT_FDCWD, "/tmp/x/sg", 0777) == 0 && sys(NR_fchmodat, AT_FDCWD, "/tmp/x/sg", 02777) == 0 && child(CREATE_SGID, "/tmp/x/sg/f", 0) == 0 &&
+              mode_of("/tmp/x/sg/f") == 0745,
+          "a set-gid, group-executable file made in a set-gid directory of a group its maker isn't in isn't set-gid");
+    unsigned char got[24];
+    check(helper("/tmp/x/w11", 0755) == 0 && setcap("/tmp/x/w11", ROOT0, sizeof ROOT0) == 0 &&
+              sys(NR_getxattr, "/tmp/x/w11", "security.capability", got, sizeof got) == 20 && got[3] == 2 && got[0] == 1 && got[4] == 0xc0,
+          "revision 3 for root uid 0 reads back as revision 2");
+    check(run("/tmp/x/w11", 0) == (2 | 4 | 16), "... and gives what it says");
+    check(sys(NR_getxattr, "/tmp/x/w9", "security.capability", got, sizeof got) == -EINVAL, "an empty capability value reads as EINVAL");
     check(helper("/tmp/x/w5", 04755) == 0 && setcap("/tmp/x/w5", RUN_AS, sizeof RUN_AS) == 0 && child(WRITE, "/tmp/x/w5", AS_ROOT) == 0,
           "root writes its set-uid program with capabilities");
     check(mode_of("/tmp/x/w5") == 04755 && !has_caps("/tmp/x/w5"), "... CAP_FSETID keeps set-uid, the capabilities go anyway");

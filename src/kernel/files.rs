@@ -330,6 +330,11 @@ impl FdTable {
         usize::try_from(fd).ok().and_then(|i| self.fds.get_mut(i)).and_then(|e| e.as_mut()).ok_or(EBADF)
     }
 
+    /// Whether a descriptor could be had now.
+    pub(super) fn has_room(&self) -> bool {
+        (0..).find(|&i| self.fds.get(i).is_none_or(|s| s.is_none())).unwrap() < self.limit
+    }
+
     pub(super) fn alloc(&mut self, file: Arc<File>, cloexec: bool, min: usize) -> Result<i64, i64> {
         let slot = (min..).find(|&i| self.fds.get(i).is_none_or(|s| s.is_none())).unwrap();
         if slot >= self.limit {
@@ -1292,7 +1297,8 @@ impl Kernel {
                     if super::perm::enforcing() {
                         self.may_create(t, &self.creds(t), &dir)?;
                     }
-                    match self.vfs()?.create(&dir, &name, S_IFREG | (mode as u32 & 0o7777 & !t.proc.umask.load(Ordering::Relaxed)), 0) {
+                    let asked = self.strip_sgid(t, &dir, S_IFREG | (mode as u32 & 0o7777));
+                    match self.vfs()?.create(&dir, &name, asked & !t.proc.umask.load(Ordering::Relaxed), 0) {
                         Ok(node) => {
                             self.init_owner(t, &dir, &node);
                             inotify::notify(&inotify::join(&dir.path, &name), inotify::IN_CREATE, 0);
@@ -1363,6 +1369,10 @@ impl Kernel {
                 // O_RDONLY | O_TRUNC truncates too, as on Linux: may_open asked
                 // for write permission. A file open just made isn't truncated.
                 if flags & O_TRUNC != 0 && !created {
+                    // No descriptor, no truncation (Linux takes the slot first).
+                    if !t.files().has_room() {
+                        return Err(EMFILE);
+                    }
                     self.remove_privs(t, &node, &file)?;
                     file.truncate(0)?;
                 }
@@ -1417,6 +1427,22 @@ impl Kernel {
         if inherits && new.mode & S_IFMT == S_IFDIR {
             let _ = vfs.set_attr(node, Some(new.mode & 0o7777 | S_ISGID), None, None);
         }
+    }
+
+    /// mode_strip_sgid, on the mode asked for before the umask: a file asked to
+    /// be set-gid and group-executable in a set-gid directory, by someone neither
+    /// in the directory's group nor holding CAP_FSETID, isn't set-gid.
+    fn strip_sgid(&self, t: &Thread, dir: &Node, mode: u32) -> u32 {
+        const S_ISGID: u32 = 0o2000;
+        if mode & (S_ISGID | 0o010) != S_ISGID | 0o010 || mode & S_IFMT == S_IFDIR {
+            return mode;
+        }
+        let Ok(parent) = self.vfs().and_then(|v| v.stat(dir)) else { return mode };
+        let c = self.creds(t);
+        if parent.mode & S_ISGID == 0 || c.in_group(parent.gid) || c.capable(super::perm::CAP_FSETID) {
+            return mode;
+        }
+        mode & !S_ISGID
     }
 
     /// The node a path-or-fd syscall (fchmodat, utimensat…) refers to.
@@ -1509,9 +1535,30 @@ impl Kernel {
         if super::fuse::is_fuse(vfs, node) {
             return Ok(());
         }
-        let mode = self.chown_check(t, node, uid, gid)?;
-        // tmpfs takes a file's capabilities away in the same step (ATTR_KILL_PRIV).
-        vfs.set_attr(node, mode, Some((uid, gid)), None)
+        self.chown_check(t, node, uid, gid)?;
+        if !super::perm::enforcing() || vfs.stat(node)?.mode & S_IFMT == S_IFDIR {
+            return vfs.set_attr(node, None, Some((uid, gid)), None);
+        }
+        // One step on tmpfs (notify_change): set-uid goes, set-gid as
+        // setattr_should_drop_sgid says, decided on the mode as it is then so a
+        // chmod meanwhile isn't undone; the capabilities go; the owner changes.
+        // A mode rewritten so keeps set-gid only for a group the caller is in
+        // (setattr_copy, with the new group).
+        use super::perm::{CAP_FSETID, S_ISGID, S_ISUID};
+        let c = self.creds(t);
+        let fsetid = c.capable(CAP_FSETID);
+        let kill = |mode: u32, cur: u32| {
+            let mut bits = mode & S_ISUID;
+            if mode & S_ISGID != 0 && (mode & 0o010 != 0 || !(c.in_group(cur) || fsetid)) {
+                bits |= S_ISGID;
+            }
+            let new = if gid == u32::MAX { cur } else { gid };
+            if bits != 0 && !(c.in_group(new) || fsetid) {
+                bits |= S_ISGID;
+            }
+            bits
+        };
+        vfs.remove_privs(node, &kill, Some((uid, gid)))
     }
 
     /// file_remove_privs, when `node` is written or truncated: unless the writer
@@ -1538,7 +1585,7 @@ impl Kernel {
             let sgid = mode & S_ISGID != 0 && (mode & 0o010 != 0 || !c.in_group(gid));
             mode & S_ISUID | if sgid { S_ISGID } else { 0 }
         };
-        match self.vfs()?.remove_privs(node, &kill) {
+        match self.vfs()?.remove_privs(node, &kill, None) {
             Err(ENOENT) => Ok(()),
             r => r,
         }
@@ -1584,7 +1631,7 @@ impl Kernel {
                     vfs.mkdir(&dir, &name, a[2] as u32 & !mask)?;
                     vfs.resolve(&dir.path, &name, false)?
                 } else {
-                    vfs.create(&dir, &name, a[2] as u32 & !mask, a[3])?
+                    vfs.create(&dir, &name, self.strip_sgid(t, &dir, a[2] as u32) & !mask, a[3])?
                 };
                 self.init_owner(t, &dir, &node);
                 let isdir = if no == mkdirat { inotify::IN_ISDIR } else { 0 };
@@ -1696,7 +1743,7 @@ impl Kernel {
                 }
                 self.permission(t, &self.creds(t), &node, &st, super::perm::MAY_WRITE)?;
                 let file = vfs.mem_file(&node).ok_or(EISDIR)?;
-                crate::tmpfs::MemFile::fits(Some(a[1]))?;
+                crate::tmpfs::MemFile::fits(a[1], true)?;
                 self.remove_privs(t, &node, &file)?;
                 file.truncate(a[1])?;
                 inotify::notify(&node.path, inotify::IN_MODIFY, 0);
@@ -1718,7 +1765,7 @@ impl Kernel {
                         return Err(EINVAL);
                     }
                     if let Some(n) = &m.node {
-                        crate::tmpfs::MemFile::fits(Some(a[1]))?;
+                        crate::tmpfs::MemFile::fits(a[1], true)?;
                         self.remove_privs(t, n, &m.file)?;
                     }
                     m.file.truncate(a[1])?;
@@ -2213,7 +2260,7 @@ impl Kernel {
                 if let Some(n) = &m.node
                     && !data.is_empty()
                 {
-                    crate::tmpfs::MemFile::fits(off.checked_add(data.len() as u64))?;
+                    crate::tmpfs::MemFile::fits(off, false)?;
                     self.remove_privs(t, n, &m.file)?;
                 }
                 let n = m.file.write_at(off, &data)?;

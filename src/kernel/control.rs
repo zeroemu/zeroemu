@@ -416,10 +416,14 @@ impl Kernel {
                 }
                 let threads: Vec<Arc<Thread>> =
                     if flags & FLAG_TSYNC != 0 { t.proc.threads.lock().unwrap().clone() } else { t.proc.threads.lock().unwrap().iter().filter(|x| x.tid == t.tid).cloned().collect() };
+                // Threads made to share the filter share no_new_privs too
+                // (seccomp_sync_threads), so none can gain privileges by execve.
+                let nnp = t.attrs.lock().unwrap().no_new_privs;
                 for th in threads {
                     let mut ta = th.attrs.lock().unwrap();
                     ta.seccomp = mode;
                     ta.filters += (op == SET_MODE_FILTER) as u32;
+                    ta.no_new_privs |= nnp;
                 }
                 Ok(0)
             }
@@ -640,6 +644,13 @@ impl Kernel {
                 let mut pa = t.proc.attrs.lock().unwrap();
                 pa.execed = true;
                 pa.dumpable = if mixed || changed { suid_dumpable } else { 1 };
+                // PER_CLEAR_ON_SETID: a program that runs as someone else or
+                // gains capabilities loses the personality flags that would
+                // weaken its address space.
+                if c.euid != new.euid || c.egid != new.egid || new.prm & !c.prm != 0 {
+                    const PER_CLEAR_ON_SETID: u32 = 0x0040_0000 | 0x0004_0000 | 0x0020_0000 | 0x0010_0000;
+                    pa.personality &= !PER_CLEAR_ON_SETID;
+                }
             }
             if secure || changed {
                 t.attrs.lock().unwrap().pdeathsig = 0;

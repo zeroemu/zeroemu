@@ -23,7 +23,10 @@
 //! would have kept them to. There is nowhere better to hold them back: they
 //! wait here at the door of the guest, holding no kernel lock anyone could want.
 //! A thread asleep in the kernel uses no core, so it gives that place up when it
-//! blocks, and takes one again, or waits in line without its vCPU, when it wakes.
+//! blocks, and takes one again, or waits in line without its vCPU, when it wakes:
+//! ahead of those back in line from a slice that have not waited one yet
+//! (Pool::acquire). One whose priority falls into background while it runs, with no
+//! place free, runs on until it blocks or for a slice (Slot::lenient, Graces).
 //!
 //! When Android is given fewer cores than the host has (kernel::set_cpus), a third
 //! set of places, one per core it was given, holds everyone back: macOS has no CPU
@@ -65,7 +68,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The kernel's pool, for wakeup_stats.
@@ -190,13 +193,15 @@ struct PoolState {
     next: u64,
     holders: HashMap<u64, Arc<Holder>>,
     /// Waiters, served in order: a thread that just gave its vCPU up must not take it
-    /// straight back past the threads it yielded to.
-    queue: VecDeque<(u64, Arc<Condvar>)>,
+    /// straight back past the threads it yielded to. Those that woke from sleep come
+    /// before those back from a slice that have not waited one yet (`acquire`'s
+    /// `woke`): (ticket, its wake-up, whether it woke, when it got in line).
+    queue: VecDeque<(u64, Arc<Condvar>, bool, Instant)>,
 }
 
 impl PoolState {
     fn wake_first(&self) {
-        if let Some((_, cv)) = self.queue.front() {
+        if let Some((_, cv, ..)) = self.queue.front() {
             cv.notify_one();
         }
     }
@@ -364,6 +369,12 @@ impl Pool {
         self.reclaim(st, reserve - free, DROWSY, false);
     }
 
+    /// Whether a place is free and nobody is in line for it, as things stand.
+    fn has_room(&self) -> bool {
+        let st = self.st.lock().unwrap();
+        self.used.load(Ordering::Relaxed) < self.max && st.queue.is_empty()
+    }
+
     /// Takes a place now if one is free and nobody is in line for it.
     fn try_acquire(&self) -> bool {
         let st = self.st.lock().unwrap();
@@ -376,8 +387,15 @@ impl Pool {
     }
 
     /// Takes a place, waiting for one. False if there is no point any more: the thread
-    /// is dying, or `still_wanted` says it no longer needs one.
-    fn acquire(&self, t: &Thread, still_wanted: impl Fn() -> bool) -> bool {
+    /// is dying, or `still_wanted` says it no longer needs one. One that `woke` from
+    /// sleep waits ahead of those back in line from a slice of running, as Linux's fair
+    /// scheduler places a waking thread by the little time it has used (place_entity,
+    /// kernel/sched/fair.c) ahead of threads that ran: background work that wakes for a
+    /// moment's work (a settings write, a message) would otherwise wait for a slice of
+    /// each busy thread ahead of it, every time it woke. Not past one that has waited a
+    /// slice, though: threads that wake each other in turn would keep it waiting for
+    /// good, where on Linux its wait counts for it.
+    fn acquire(&self, t: &Thread, woke: bool, still_wanted: impl Fn() -> bool) -> bool {
         let mut st = self.st.lock().unwrap();
         if t.dying.load(Ordering::Acquire) {
             return false;
@@ -390,7 +408,9 @@ impl Pool {
         st.next += 1;
         let ticket = st.next;
         let cv = Arc::new(Condvar::new());
-        st.queue.push_back((ticket, cv.clone()));
+        let now = Instant::now();
+        let at = place_in_line(st.queue.iter().map(|e| (e.2, now.saturating_duration_since(e.3))), woke);
+        st.queue.insert(at, (ticket, cv.clone(), woke, now));
         self.waiting.fetch_add(1, Ordering::Relaxed);
         if self.background.is_some() {
             WAITED.fetch_add(1, Ordering::Relaxed);
@@ -399,7 +419,7 @@ impl Pool {
             if t.dying.load(Ordering::Acquire) || !still_wanted() {
                 break false;
             }
-            let first = st.queue.front().is_some_and(|(x, _)| *x == ticket);
+            let first = st.queue.front().is_some_and(|(x, ..)| *x == ticket);
             if first && self.used.load(Ordering::Relaxed) < self.max {
                 self.used.fetch_add(1, Ordering::Relaxed);
                 self.top_up(&st);
@@ -419,7 +439,7 @@ impl Pool {
             }
             st = t.wait_for_turn(&cv, st, if first { SLICE / 2 } else { super::IDLE });
         };
-        st.queue.retain(|(x, _)| *x != ticket);
+        st.queue.retain(|(x, ..)| *x != ticket);
         self.waiting.fetch_sub(1, Ordering::Relaxed);
         // It is first now, and there may be room for it too.
         st.wake_first();
@@ -430,6 +450,88 @@ impl Pool {
         let st = self.st.lock().unwrap();
         self.used.fetch_sub(1, Ordering::Relaxed);
         st.wake_first();
+    }
+}
+
+/// Where a thread joins a line of waiters, given for each, in order, whether it woke
+/// from sleep and how long it has waited (`Pool::acquire`): one that woke behind the
+/// last it may not pass, those that woke too and those that have waited a slice, ahead
+/// of the rest; any other at the back.
+fn place_in_line(line: impl Iterator<Item = (bool, Duration)>, woke: bool) -> usize {
+    let line: Vec<_> = line.collect();
+    if !woke {
+        return line.len();
+    }
+    line.iter().rposition(|&(w, waited)| w || waited >= SLICE).map_or(0, |i| i + 1)
+}
+
+/// When a grace is up, and how to stop its thread then.
+type Due = (Instant, Box<dyn Fn() + Send>);
+
+/// Threads running on in a slice of grace (`Slot::lenient`), each with when it is up
+/// and how to stop it: stopped then, out of guest code, so that it comes to the door
+/// and waits as background work. Nothing else would stop one that makes no syscall
+/// while nobody waits in line to kick it.
+#[derive(Default)]
+struct Graces {
+    /// The last id given, and the graces under way by id.
+    st: Mutex<(u64, HashMap<u64, Due>)>,
+    cv: Condvar,
+    /// Whether the thread that stops them started.
+    watching: OnceLock<bool>,
+}
+
+static GRACES: LazyLock<Arc<Graces>> = LazyLock::new(Arc::default);
+
+impl Graces {
+    /// A grace until `until`, when `stop` is called unless it has ended. Its id; none
+    /// if nothing could stop it (no thread to), when there must be no grace.
+    fn start(self: &Arc<Self>, until: Instant, stop: impl Fn() + Send + 'static) -> Option<u64> {
+        let watching = *self.watching.get_or_init(|| {
+            let g = self.clone();
+            std::thread::Builder::new().name("graces".into()).spawn(move || g.watch()).is_ok()
+        });
+        if !watching {
+            return None;
+        }
+        let mut st = self.st.lock().unwrap();
+        // The watcher need only hear of one sooner than any it waits for.
+        let sooner = st.1.values().all(|(u, _)| until < *u);
+        st.0 += 1;
+        let id = st.0;
+        st.1.insert(id, (until, Box::new(stop)));
+        if sooner {
+            self.cv.notify_one();
+        }
+        Some(id)
+    }
+
+    /// Ended before it was up: nothing to stop.
+    fn end(&self, id: u64) {
+        self.st.lock().unwrap().1.remove(&id);
+    }
+
+    fn watch(&self) {
+        let mut st = self.st.lock().unwrap();
+        loop {
+            let now = Instant::now();
+            let up: Vec<u64> = st.1.iter().filter(|(_, (until, _))| *until <= now).map(|(id, _)| *id).collect();
+            let stops: Vec<_> = up.iter().filter_map(|id| st.1.remove(id)).collect();
+            if !stops.is_empty() {
+                // Not under the lock: a thread ending its grace may be stopped meanwhile,
+                // which costs it no more than an exit.
+                drop(st);
+                for (_, stop) in stops {
+                    stop();
+                }
+                st = self.st.lock().unwrap();
+                continue;
+            }
+            st = match st.1.values().map(|(until, _)| *until).min() {
+                None => self.cv.wait(st).unwrap(),
+                Some(next) => self.cv.wait_timeout(st, next.saturating_duration_since(now)).unwrap().0,
+            };
+        }
     }
 }
 
@@ -1023,6 +1125,13 @@ struct Inner {
     spent: bool,
     /// What the host was last told about this thread.
     told: Option<Urgency>,
+    /// When it became background work while it ran, with no background place free
+    /// (`lenient`), and its id in GRACES, which stops it once its slice is up: it runs
+    /// on as it was until it blocks or then.
+    grace: Option<(Instant, u64)>,
+    /// It blocked since it last went into the guest: background work again when it wakes
+    /// waits for a place at once.
+    slept: bool,
     /// A TLB flush asked for with no vCPU to ask: the next one does it. A new vCPU
     /// doesn't flush otherwise.
     flush_wanted: bool,
@@ -1092,7 +1201,7 @@ impl Slot {
         if i.vcpu.is_some() {
             return Ok(false);
         }
-        if !self.pool.acquire(&self.thread, || true) {
+        if !self.pool.acquire(&self.thread, false, || true) {
             return Err("dying".into());
         }
         MADE.fetch_add(1, Ordering::Relaxed);
@@ -1114,9 +1223,64 @@ impl Slot {
         Ok(true)
     }
 
-    /// The pool this thread must also take a place in, as things stand.
+    /// The pool this thread must also take a place in, as things stand: none while it
+    /// runs on as it was after becoming background work (`lenient`).
     fn gate(&self) -> Option<&Pool> {
-        self.pool.background.as_deref().filter(|_| self.thread.urgency() == Urgency::Background)
+        let lenient = self.inner.borrow().grace.is_some();
+        self.pool.background.as_deref().filter(|_| self.thread.urgency() == Urgency::Background && !lenient)
+    }
+
+    /// Whether it must take a place in the background pool before it runs.
+    fn owes_gate(&self) -> bool {
+        self.gate().is_some() && self.inner.borrow().gated.is_none()
+    }
+
+    /// Whether this thread, background work now, runs on as it was for now. A thread
+    /// whose priority falls while it runs keeps running on Linux: a lower nice changes
+    /// its share of the CPU, not whether it has one at that moment. Android drops
+    /// priorities often while it runs (ThreadPriorityBooster raises system_server's
+    /// threads around its locks and lowers them again after), and each fall here would
+    /// otherwise give up the vCPU and wait in line for a background place, a slice
+    /// behind the background work running; a thread that did that several times per
+    /// message ran at a fraction of the speed. So, if no place is free, it runs on until
+    /// it blocks or has run a slice since it fell (GRACES stops it then), and then waits
+    /// as background work does. One that wakes as background work waits at once, as
+    /// before. Each fall starts a new slice: a thread raised again within each slice
+    /// never waits, as on Linux, where its nice changes only its share. A fall while it
+    /// waits for a vCPU or a core counts as one while it runs: it was runnable then too.
+    fn lenient(&self) -> bool {
+        let mut i = self.inner.borrow_mut();
+        if let Some((fell, _)) = i.grace {
+            if fell.elapsed() < SLICE {
+                return true;
+            }
+        } else {
+            let ran_as_other = i.told.is_some_and(|u| u != Urgency::Background);
+            // The pool's lock last: every background thread passes here on each way in.
+            if i.gated.is_none()
+                && !i.slept
+                && ran_as_other
+                && self.pool.background.as_ref().is_some_and(|g| !g.has_room())
+            {
+                let now = Instant::now();
+                let t = self.thread.clone();
+                if let Some(id) = GRACES.start(now + SLICE, move || t.kick_vcpu()) {
+                    i.grace = Some((now, id));
+                    return true;
+                }
+            }
+        }
+        drop(i);
+        self.stop_lenient();
+        false
+    }
+
+    /// No longer running on as it was after a fall (`lenient`).
+    fn stop_lenient(&self) {
+        let grace = self.inner.borrow_mut().grace.take();
+        if let Some((_, id)) = grace {
+            GRACES.end(id);
+        }
     }
 
     /// Takes a place in the background pool if it is background work and has none: at
@@ -1132,8 +1296,10 @@ impl Slot {
             // would then wait on background work.
             self.park_vcpu();
             self.leave_core();
-            // Waiting in line for a background place can outlast being background.
-            if !g.acquire(&self.thread, || self.thread.urgency() == Urgency::Background) {
+            // Waiting in line for a background place can outlast being background. Woken
+            // from sleep, it goes ahead of those back from a slice (`Pool::acquire`).
+            let woke = self.inner.borrow().slept;
+            if !g.acquire(&self.thread, woke, || self.thread.urgency() == Urgency::Background) {
                 return if self.thread.dying.load(Ordering::Acquire) { Err("dying".into()) } else { Ok(true) };
             }
         }
@@ -1250,6 +1416,14 @@ impl Slot {
     /// The thread's urgency may have changed, or it slept: tells the host, and gives up
     /// a place in the background pool it no longer needs. ensure() takes one it needs.
     fn follow_urgency(&self) {
+        if self.thread.urgency() == Urgency::Background {
+            // Running on as it was: the host hears of the fall when that ends.
+            if self.lenient() {
+                return;
+            }
+        } else {
+            self.stop_lenient();
+        }
         if self.tell_host() != Urgency::Background {
             self.leave_gate();
         }
@@ -1268,8 +1442,14 @@ impl Slot {
         // Asleep, it uses no core.
         self.leave_gate();
         self.leave_core();
-        // Display work that gave way to the rest is display work again when it wakes.
-        self.inner.borrow_mut().spent = false;
+        // Display work that gave way to the rest is display work again when it wakes; and
+        // background work waits for a place then, with no slice of grace (`lenient`).
+        {
+            let mut i = self.inner.borrow_mut();
+            i.spent = false;
+            i.slept = true;
+        }
+        self.stop_lenient();
         self.idle();
     }
 
@@ -1355,7 +1535,7 @@ pub struct LazyVcpu(Rc<Slot>);
 
 impl LazyVcpu {
     pub fn new(hv: Arc<dyn Hypervisor>, pool: Arc<Pool>, thread: Arc<Thread>, root: PageTableRoot, state: CpuState) -> LazyVcpu {
-        let slot = Rc::new(Slot { hv, pool, thread, inner: RefCell::new(Inner { vcpu: None, state, root, held: None, gated: None, core: None, fresh: false, spent: false, told: None, flush_wanted: false, flush_asked: false }) });
+        let slot = Rc::new(Slot { hv, pool, thread, inner: RefCell::new(Inner { vcpu: None, state, root, held: None, gated: None, core: None, fresh: false, spent: false, told: None, grace: None, slept: false, flush_wanted: false, flush_asked: false }) });
         CURRENT.with(|c| *c.borrow_mut() = Some(slot.clone()));
         LazyVcpu(slot)
     }
@@ -1365,6 +1545,7 @@ impl Drop for LazyVcpu {
     fn drop(&mut self) {
         self.0.park();
         self.0.leave_core();
+        self.0.stop_lenient();
         CURRENT.with(|c| *c.borrow_mut() = None);
     }
 }
@@ -1419,10 +1600,18 @@ impl Vcpu for LazyVcpu {
                     // It may have waited: for a new urgency to take effect, or for a signal
                     // or exit that was sent when there was no vCPU to kick. Any sent from
                     // here on find this one.
-                    self.0.tell_host();
+                    self.0.follow_urgency();
                     let t = &self.0.thread;
                     if t.interrupted() || self.0.pool.frozen.load(Ordering::Acquire) {
                         return Exit::Interrupted;
+                    }
+                    // Background work now, with no place and no grace: its grace ended
+                    // while it waited, or it fell then with a place free or after a sleep
+                    // (a fall with none free starts a grace above, as for one that runs).
+                    // Back to the door for one, or it would run past the background pool's
+                    // limit with nothing to stop it.
+                    if self.0.owes_gate() {
+                        continue;
                     }
                 }
                 Ok(false) => {}
@@ -1440,6 +1629,8 @@ impl Vcpu for LazyVcpu {
             // In line again for a core, through ensure.
             self.0.thread.in_guest.store(false, Ordering::Relaxed);
         }
+        // Past the door since it woke: a later fall into background work is one while it runs.
+        self.0.inner.borrow_mut().slept = false;
         self.0.enter();
         let exit = {
             let mut i = self.0.inner.borrow_mut();
@@ -1657,6 +1848,59 @@ mod tests {
         let mut later = holders;
         later[5].3 = SLICE;
         assert_eq!(to_kick(later, true, 9), [5, 2, 4, 6, 1]);
+    }
+
+    #[test]
+    fn woken_threads_wait_ahead_of_those_back_from_a_slice() {
+        let new = Duration::ZERO;
+        let old = SLICE;
+        let line = |v: &[(bool, Duration)], woke| place_in_line(v.iter().copied(), woke);
+        assert_eq!(line(&[], true), 0);
+        assert_eq!(line(&[], false), 0);
+        assert_eq!(line(&[(false, new), (false, new)], true), 0, "ahead of threads back from a slice");
+        assert_eq!(line(&[(true, new), (true, new), (false, new)], true), 2, "behind those that woke before it");
+        assert_eq!(line(&[(true, new), (false, new), (false, new)], false), 3, "a thread back from a slice goes to the back");
+        assert_eq!(line(&[(true, new), (true, new)], true), 2);
+        // Threads that wake each other in turn do not keep one back from a slice waiting
+        // for good: once it has waited a slice, they wait behind it.
+        assert_eq!(line(&[(false, old), (false, new)], true), 1, "not past one that has waited a slice");
+        assert_eq!(line(&[(false, old), (true, new), (false, new)], true), 2);
+    }
+
+    #[test]
+    fn a_grace_is_stopped_when_it_is_up_unless_it_ended() {
+        let graces = Arc::new(Graces::default());
+        let stopped = Arc::new(AtomicUsize::new(0));
+        let counter = |n| {
+            let c = stopped.clone();
+            move || {
+                c.fetch_add(n, Ordering::SeqCst);
+            }
+        };
+        let wait_for = |n| {
+            let waited = Instant::now();
+            while stopped.load(Ordering::SeqCst) < n && waited.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let now = Instant::now();
+        let late = now + Duration::from_millis(1000);
+        graces.start(late, counter(1)).unwrap();
+        let ended = graces.start(late, counter(100)).unwrap();
+        graces.end(ended);
+        // Sooner than the one the watcher waits for: it hears of it.
+        graces.start(now + Duration::from_millis(50), counter(10)).unwrap();
+        wait_for(10);
+        let got = stopped.load(Ordering::SeqCst);
+        // Unless the machine was so slow that the later one is up too.
+        if Instant::now() < late {
+            assert_eq!(got, 10, "the sooner one first, alone");
+        }
+        wait_for(11);
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(stopped.load(Ordering::SeqCst), 11, "each stopped once, and the ended one not at all");
+        assert!(Instant::now() >= late, "not before it is up");
+        assert!(graces.st.lock().unwrap().1.is_empty());
     }
 
     #[test]

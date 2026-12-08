@@ -286,7 +286,17 @@ policies and nice -4 or better count as display work, the `top-app` cgroup as
 foreground, nice 10 or worse and the `background` and `dex2oat` cgroups as
 background. Background threads take turns on half the cores Android is given or the
 Mac has, whichever is fewer (one of two), as a phone would keep them to its little
-ones.
+ones. In line for a turn, a thread that woke from sleep goes ahead of those back from a
+slice of running, as Linux's fair scheduler places a waking thread ahead of busy ones,
+but not ahead of one that has already waited a slice: threads waking each other in
+turn would otherwise keep a busy one waiting for good. A thread whose priority falls
+into background while it runs (system_server's threads do around each lock they take)
+runs on, if no turn is free, until it blocks or for a slice, as a lower nice on Linux
+changes a thread's share of the CPU and not whether it has one that moment; then it is
+stopped and waits as background work does. Each fall starts a new slice, so a thread
+raised again within one never waits, as on Linux. Before both, a settings thread could wait so
+long, each message taking several slices of busy background work, that a setting
+changed just after boot wasn't saved for many seconds.
 
 Android is given all of the host's cores unless a device asks for fewer. macOS cannot
 keep a thread to some of the cores, so then zeroemu lets no more guest threads run at

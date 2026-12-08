@@ -79,6 +79,9 @@ boot() {
     done
     [ -n "$serial" ] || { echo "FAIL boot $boots ($1): no device after ${n}s"; sed 's/^/     /' "$log" | tail -20; exit 1; }
     until [ "$(A shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] || [ $n -gt 400 ]; do sleep 1; n=$((n + 1)); done
+    # And user 0 unlocked: sys.boot_completed comes a moment before, and until then an
+    # app that isn't direct-boot aware (Maps) can't be started ("does not exist").
+    until A shell dumpsys activity users 2>/dev/null | grep -q RUNNING_UNLOCKED || [ $n -gt 400 ]; do sleep 1; n=$((n + 1)); done
     [ $n -le 400 ] || { echo "FAIL boot $boots ($1): Android didn't finish booting in ${n}s"; exit 1; }
     echo "ok   boot $boots: $1 booted after ${n}s"
 }

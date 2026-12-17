@@ -43,6 +43,7 @@ typedef unsigned int u32;
 #define NR_fcntl 25
 #define NR_pwrite64 68
 #define NR_memfd_create 279
+#define NR_splice 76
 
 #define BINDER_WRITE_READ 0xc0306201
 #define BINDER_SET_CONTEXT_MGR 0x40046207
@@ -323,6 +324,61 @@ static int saw(int fd, u32 want) {
         }
     }
     return 0;
+}
+
+// splice from a socket into a pipe moves no more than the pipe has room for
+// (fs/splice.c), so one thread can pass a stream through a pipe: Android's
+// FileUtils.copyInternalSpliceSocket copies streamed installs (adb install) so,
+// asking for 512 KiB at a time. Taking more off the socket than fits in the pipe
+// left that thread waiting on itself to empty the pipe. Kept out of cmain, whose
+// stack pages the RSS checks count.
+__attribute__((noinline)) static void splice_socket_to_pipe(void) {
+    const i64 total = 1 << 20;
+    i64 pid = fork_();
+    if (pid == 0) {
+        char *buf = (char *)sys(NR_mmap, 0, total, 3, 0x22, -1, 0);
+        int s2[2], sp[2];
+        sys(NR_socketpair, 1, 1 /* SOCK_STREAM */, 0, s2);
+        sys(NR_pipe2, sp, 0);
+        // A small pipe, so the socket holds more than it whatever the page size.
+        sys(NR_fcntl, sp[1], 1031 /* F_SETPIPE_SZ */, 16384);
+        i64 cap = sys(NR_fcntl, sp[1], 1032 /* F_GETPIPE_SZ */);
+        for (i64 i = 0; i < total; i++) buf[i] = (char)(i * 7 >> 3);
+        i64 w = fork_();
+        if (w == 0) {
+            for (i64 done = 0; done < total;) {
+                i64 n = sys(NR_write, s2[0], buf + done, total - done);
+                if (n <= 0) sys(NR_exit_group, 4);
+                done += n;
+            }
+            sys(NR_exit_group, 0);
+        }
+        sys(NR_close, s2[0]);
+        int m = (int)sys(NR_memfd_create, "spliced", 0);
+        i64 left = total, in_pipe = 0, most = 0;
+        nap_ms(50); // the writer gets ahead, as adbd does
+        while (left > 0 || in_pipe > 0) {
+            if (left > 0) {
+                i64 n = sys(NR_splice, s2[1], 0, sp[1], 0, left < (512 << 10) ? left : (512 << 10), 4 | 1 /* MORE | MOVE */);
+                if (n <= 0) sys(NR_exit_group, 5);
+                if (n > most) most = n;
+                left -= n;
+                in_pipe += n;
+            }
+            if (in_pipe > 0) {
+                i64 n = sys(NR_splice, sp[0], 0, m, 0, in_pipe, 4 | 1);
+                if (n <= 0) sys(NR_exit_group, 6);
+                in_pipe -= n;
+            }
+        }
+        if (cap <= 0 || most > cap) sys(NR_exit_group, 7);
+        memset(buf, 0, total);
+        if (sys(NR_pread64, m, buf, total, 0) != total) sys(NR_exit_group, 8);
+        for (i64 i = 0; i < total; i++)
+            if (buf[i] != (char)(i * 7 >> 3)) sys(NR_exit_group, 9);
+        sys(NR_exit_group, reap(w, 3000) == 0 ? 0 : 10);
+    }
+    check(reap(pid, 10000) == 0, "splice from a socket fills a pipe no further than it holds, so one thread can pass 1 MiB through");
 }
 
 int cmain(void) {
@@ -721,6 +777,7 @@ int cmain(void) {
     check(sys(NR_munmap, hinted, 0) == -22, "munmap of no bytes is EINVAL");
     sys(NR_munmap, hinted, PAGE);
 
+    splice_socket_to_pipe();
     puts_(failures ? "SOME CHECKS FAILED\n" : "all checks passed\n");
     return failures;
 }

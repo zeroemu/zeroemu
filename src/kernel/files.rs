@@ -453,6 +453,35 @@ impl Pipe {
         self.st.lock().unwrap()
     }
 
+    /// How much the pipe has room for, once it has room for anything: what a splice
+    /// into it may move (wait_for_space in fs/splice.c). EPIPE with no readers.
+    fn wait_room(&self, t: &Thread, nonblock: bool) -> Result<usize, i64> {
+        let mut st = self.st.lock().unwrap();
+        let mut yielded = false;
+        loop {
+            if st.readers == 0 {
+                return Err(EPIPE);
+            }
+            let room = st.cap.saturating_sub(st.buf.len());
+            if room > 0 {
+                return Ok(room);
+            }
+            if nonblock {
+                return Err(EAGAIN);
+            }
+            if t.interrupted() {
+                return Err(ERESTARTSYS);
+            }
+            if !yielded {
+                st = self.yield_vcpu(st);
+                yielded = true;
+                continue;
+            }
+            st = t.sleep(&self.cv, st, super::IDLE);
+            yielded = false;
+        }
+    }
+
     fn write(&self, t: &Thread, data: &[u8], nonblock: bool) -> Result<usize, i64> {
         let mut st = self.st.lock().unwrap();
         let mut done = 0;
@@ -1090,6 +1119,24 @@ impl Kernel {
                 }
                 let at = if off_in == 0 { None } else { Some(t.proc.mm().read_u64(off_in)?) };
                 let to = if off_out == 0 { None } else { Some(t.proc.mm().read_u64(off_out)?) };
+                // Into a pipe, Linux moves only what the pipe has room for, once it has
+                // room for anything (fs/splice.c). What is read here is gone from the
+                // input, and the rest of a longer read would wait in the pipe write for
+                // a reader that may be this thread: Android's streamed install (adb
+                // install) splices a socket into a pipe and then the pipe into a file,
+                // 512 KiB asked for at a time, on one thread.
+                const SPLICE_F_NONBLOCK: u64 = 2;
+                let count = match &output.kind {
+                    Kind::Pipe(end) => match end.pipe.wait_room(t, output.nonblock() || flags & SPLICE_F_NONBLOCK != 0) {
+                        Ok(room) => count.min(room as u64),
+                        Err(EPIPE) => {
+                            self.send_thread_signal(t, super::signal::SIGPIPE, super::signal::SigInfo::user(super::signal::SIGPIPE, t.proc.pid));
+                            return Err(EPIPE);
+                        }
+                        Err(e) => return Err(e),
+                    },
+                    _ => count,
+                };
                 let n = self.copy_between(t, fd_in, at, fd_out, to, count, off_in)?;
                 if let Some(o) = to {
                     t.proc.mm().write_u64(off_out, o + n as u64)?;

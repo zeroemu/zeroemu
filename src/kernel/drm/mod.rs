@@ -244,6 +244,24 @@ impl SyncFile {
     }
 }
 
+/// Live counts of what the guest holds of the GPU, for ZEROEMU_GPU_STATS and
+/// ZEROEMU_MEMSTAT: resources and their bytes, handles and dma-bufs.
+static RES_ALIVE: AtomicU64 = AtomicU64::new(0);
+static RES_BYTES: AtomicU64 = AtomicU64::new(0);
+static HANDLES: AtomicU64 = AtomicU64::new(0);
+static DMABUFS: AtomicU64 = AtomicU64::new(0);
+/// The device, for `stats`.
+static DEVICE: Mutex<Weak<Device>> = Mutex::new(Weak::new());
+
+/// Which contexts the renderer has a resource attached to, as zeroemu has told it.
+#[derive(Default)]
+struct Attached {
+    ctxs: Vec<u32>,
+    /// The one it attached to last, whose pipe the renderer points the resource at; 0 if
+    /// none (see `Resource::attach`).
+    last: u32,
+}
+
 struct Resource {
     id: u32,
     size: u64,
@@ -255,8 +273,7 @@ struct Resource {
     lazy: bool,
     mapped: Mutex<Weak<DevMem>>,
     mapped_once: AtomicBool,
-    /// The context the renderer attached it to last, 0 if none (see `attach`).
-    last_ctx: Mutex<u32>,
+    attached: Mutex<Attached>,
     gpu: Arc<dyn GpuBackend>,
     phys: Arc<PhysMem>,
 }
@@ -268,6 +285,8 @@ impl Drop for Resource {
         // view before the resource itself goes.
         let backed = self.guest.get_mut().unwrap_or_else(|p| p.into_inner()).is_some();
         self.gpu.resource_unref(self.id, self.mapped_once.load(Ordering::Acquire), backed);
+        RES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+        RES_BYTES.fetch_sub(self.size, Ordering::Relaxed);
     }
 }
 
@@ -286,10 +305,13 @@ impl Resource {
             return;
         }
         // Held across the call, so that the renderer's last attach is the one recorded.
-        let mut last = self.last_ctx.lock().unwrap();
-        if *last != ctx {
+        let mut a = self.attached.lock().unwrap();
+        if a.last != ctx {
             self.gpu.ctx_attach_resource(ctx, self.id);
-            *last = ctx;
+            a.last = ctx;
+            if !a.ctxs.contains(&ctx) {
+                a.ctxs.push(ctx);
+            }
         }
     }
 
@@ -359,9 +381,27 @@ struct Gem {
     mmap_off: u64,
 }
 
-#[derive(Clone)]
 pub struct DmaBuf {
     gem: Arc<Gem>,
+}
+
+impl DmaBuf {
+    fn new(gem: Arc<Gem>) -> DmaBuf {
+        DMABUFS.fetch_add(1, Ordering::Relaxed);
+        DmaBuf { gem }
+    }
+}
+
+impl Clone for DmaBuf {
+    fn clone(&self) -> DmaBuf {
+        DmaBuf::new(self.gem.clone())
+    }
+}
+
+impl Drop for DmaBuf {
+    fn drop(&mut self) {
+        DMABUFS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl DmaBuf {
@@ -444,6 +484,7 @@ impl Device {
                 kms: Kms { fbs: HashMap::new(), blobs: HashMap::new(), next_fb: 1000, next_blob: 2000, fb: 0, crtc_active: false, seq: 0 },
             }),
         });
+        *DEVICE.lock().unwrap() = Arc::downgrade(&dev);
         let weak = Arc::downgrade(&dev);
         gpu.set_fence_handler(Arc::new(move |f| {
             if let Some(d) = weak.upgrade() {
@@ -527,6 +568,51 @@ impl Device {
     }
 }
 
+/// What the guest holds of the GPU, for ZEROEMU_GPU_STATS and ZEROEMU_MEMSTAT. Besides
+/// the resources alive, it counts those the renderer still has attached to a context
+/// that is gone: the renderer keeps a context's pipe, and with it the render thread and
+/// all the GL objects of that context, for as long as a resource it attached last lives.
+pub fn stats() -> Option<String> {
+    let dev = DEVICE.lock().unwrap().upgrade()?;
+    let (live, fbs, alive) = {
+        let g = dev.inner.lock().unwrap();
+        let alive: Vec<Arc<Resource>> = g.resources.values().filter_map(|r| r.upgrade()).collect();
+        (g.ctxs.keys().copied().collect::<std::collections::HashSet<u32>>(), g.kms.fbs.len(), alive)
+    };
+    let (mut to_dead, mut dead_bytes, mut on_dead_pipe) = (0, 0, 0);
+    let mut dead = std::collections::HashSet::new();
+    let mut attachments = 0;
+    for r in &alive {
+        let a = r.attached.lock().unwrap();
+        attachments += a.ctxs.len();
+        let gone: Vec<u32> = a.ctxs.iter().copied().filter(|c| !live.contains(c)).collect();
+        if !gone.is_empty() {
+            to_dead += 1;
+            dead_bytes += r.size;
+            dead.extend(gone);
+        }
+        if a.last != 0 && !live.contains(&a.last) {
+            on_dead_pipe += 1;
+        }
+    }
+    drop(alive);
+    const MB: u64 = 1 << 20;
+    Some(format!(
+        "gpu objects: {} resources ({} MB), {} handles, {} dma-bufs, {} contexts, {} fbs; renderer attachments {}, {} resources ({} MB) still attached to {} contexts that are gone, {} on a gone context's pipe",
+        RES_ALIVE.load(Ordering::Relaxed),
+        RES_BYTES.load(Ordering::Relaxed) / MB,
+        HANDLES.load(Ordering::Relaxed),
+        DMABUFS.load(Ordering::Relaxed),
+        live.len(),
+        fbs,
+        attachments,
+        to_dead,
+        dead_bytes / MB,
+        dead.len(),
+        on_dead_pipe
+    ))
+}
+
 struct Gems {
     next: u32,
     off: u64,
@@ -545,7 +631,22 @@ impl Gems {
         self.next = self.next.wrapping_add(1).max(1);
         let gem = Arc::new(Gem { mmap_off: self.alloc_off(res.size), res });
         self.map.insert(handle, gem.clone());
+        HANDLES.fetch_add(1, Ordering::Relaxed);
         (handle, gem)
+    }
+
+    fn remove(&mut self, handle: u32) -> Option<Arc<Gem>> {
+        let gem = self.map.remove(&handle);
+        if gem.is_some() {
+            HANDLES.fetch_sub(1, Ordering::Relaxed);
+        }
+        gem
+    }
+}
+
+impl Drop for Gems {
+    fn drop(&mut self) {
+        HANDLES.fetch_sub(self.map.len() as u64, Ordering::Relaxed);
     }
 }
 
@@ -861,14 +962,14 @@ fn set_client_cap(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
 
 fn gem_close(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let b = io.read_mem(arg, 4)?;
-    o.gems.lock().unwrap().map.remove(&ru32(&b, 0));
+    o.gems.lock().unwrap().remove(ru32(&b, 0));
     Ok(0)
 }
 
 fn prime_handle_to_fd(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let mut b = io.read_mem(arg, 12)?;
     let gem = o.gem(ru32(&b, 0))?;
-    let fd = io.add_dma(DmaBuf { gem }, ru32(&b, 4) & O_CLOEXEC_FLAG != 0)?;
+    let fd = io.add_dma(DmaBuf::new(gem), ru32(&b, 4) & O_CLOEXEC_FLAG != 0)?;
     wu32(&mut b, 8, fd as u32);
     store(io, arg, &b)?;
     Ok(0)
@@ -1008,6 +1109,8 @@ fn guest_backing(phys: &Arc<PhysMem>, size: u64) -> Result<(Arc<crate::mm::Share
 /// `ctx` is the context it was created attached to, if any.
 /// A resource with neither guest pages nor host memory gets its guest pages on first use.
 fn new_res(dev: &Device, id: u32, size: u64, blob_mem: u32, guest: Option<Arc<crate::mm::SharedObject>>, ctx: u32) -> Arc<Resource> {
+    RES_ALIVE.fetch_add(1, Ordering::Relaxed);
+    RES_BYTES.fetch_add(size, Ordering::Relaxed);
     Arc::new(Resource {
         id,
         size,
@@ -1016,7 +1119,7 @@ fn new_res(dev: &Device, id: u32, size: u64, blob_mem: u32, guest: Option<Arc<cr
         guest: Mutex::new(guest),
         mapped: Mutex::new(Weak::new()),
         mapped_once: AtomicBool::new(false),
-        last_ctx: Mutex::new(ctx),
+        attached: Mutex::new(if ctx == 0 { Attached::default() } else { Attached { ctxs: vec![ctx], last: ctx } }),
         gpu: dev.gpu.clone(),
         phys: dev.phys.clone(),
     })

@@ -841,6 +841,11 @@ pub(crate) fn monotonic_ns() -> u64 {
     evdev::since_boot().as_nanos() as u64
 }
 
+/// What the guest holds of the GPU, for ZEROEMU_GPU_STATS.
+pub fn gpu_stats() -> Option<String> {
+    drm::stats()
+}
+
 pub fn wakeup_stats(over: Duration) -> String {
     static LAST: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
     let (plain, keyed, wakes) =
@@ -1574,6 +1579,9 @@ impl Kernel {
         let held = self.phys.frames_held() as usize;
         let (in_cache, idle) = (self.phys.cached_frames() as usize, self.phys.cached_idle_frames() as usize);
         eprintln!("[mem] guest frames: {} MB in use, {} MB freed and still held", mb(in_use), mb(held.saturating_sub(in_use)));
+        if let Some(gpu) = drm::stats() {
+            eprintln!("[mem] {gpu}");
+        }
         eprintln!("[mem] page tables: {} MB in {} processes", mb(tables), procs.len());
         eprintln!("[mem] private anonymous: {} MB ({} MB as mapped)", mb(anon.len()), mb(anon_mapped));
         eprintln!("[mem] page cache: {} MB, of which {} MB nothing has mapped. {} MB as mapped", mb(in_cache), mb(idle), mb(file_mapped.saturating_sub(private.len())));

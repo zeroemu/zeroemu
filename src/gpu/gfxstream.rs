@@ -448,7 +448,7 @@ fn flush_stats(took: Duration, frame: Option<&[u8]>) {
     if elapsed >= Duration::from_secs(5) {
         let calls = WORKER_CALLS.load(Ordering::Relaxed) - w.calls;
         eprintln!(
-            "zeroemu: display {:.1} fps, {} black, {} avg {:.1} ms, worst {:.1} ms, window {}; virtio-gpu thread {:.0} calls/s; {}",
+            "zeroemu: display {:.1} fps, {} black, {} avg {:.1} ms, worst {:.1} ms, window {}; virtio-gpu thread {:.0} calls/s; {}; {}",
             w.frames as f64 / elapsed.as_secs_f64(),
             w.black,
             if frame.is_some() { "readback" } else { "post" },
@@ -456,7 +456,8 @@ fn flush_stats(took: Duration, frame: Option<&[u8]>) {
             w.worst.as_secs_f64() * 1000.0,
             if window::on_screen() { "on screen" } else { "covered" },
             calls as f64 / elapsed.as_secs_f64(),
-            crate::kernel::wakeup_stats(elapsed)
+            crate::kernel::wakeup_stats(elapsed),
+            crate::kernel::gpu_stats().unwrap_or_default()
         );
         *g = None;
     }

@@ -172,11 +172,13 @@ pub struct File {
     flags: AtomicU32,
     /// O_RDONLY, O_WRONLY or O_RDWR, if open(2) made this.
     opened_for: OnceLock<u32>,
+    /// The /dev node a device file was opened from, which fstat describes.
+    device: OnceLock<Node>,
 }
 
 impl File {
     pub(super) fn new(kind: Kind, flags: u32) -> Arc<File> {
-        Arc::new(File { kind, flags: AtomicU32::new(flags), opened_for: OnceLock::new() })
+        Arc::new(File { kind, flags: AtomicU32::new(flags), opened_for: OnceLock::new(), device: OnceLock::new() })
     }
 
     /// The inode advisory locks are on. Every BPF fd shares one, as Linux's
@@ -1330,6 +1332,7 @@ impl Kernel {
         if !created && flags & O_PATH == 0 && !refused_anyway {
             self.may_open(t, &node, &stat, access, flags & O_TRUNC != 0)?;
         }
+        let device = (matches!(stat.mode & S_IFMT, S_IFCHR | S_IFBLK) && flags & O_PATH == 0).then(|| node.clone());
         let kind = match stat.mode & S_IFMT {
             // A path-only descriptor: nothing behind it is opened.
             _ if flags & O_PATH != 0 => Kind::Node(NodeFile::open(vfs, node, stat, false)),
@@ -1403,6 +1406,9 @@ impl Kernel {
         };
         let file = File::new(kind, status);
         let _ = file.opened_for.set(access);
+        if let Some(node) = device {
+            let _ = file.device.set(node);
+        }
         t.files().alloc(file, cloexec, 0)
     }
 
@@ -2304,7 +2310,7 @@ impl Kernel {
     fn fd_stat(&self, t: &Thread, fd: i64) -> Result<Stat, i64> {
         let chr = |rdev| Stat { mode: 0o020620, rdev, nlink: 1, ..Default::default() };
         let f = t.files().get(fd)?;
-        Ok(match &f.kind {
+        let st = match &f.kind {
             Kind::Stdin | Kind::Stdout | Kind::Stderr => chr(0x8800), // /dev/pts/0
             Kind::Null => chr(0x0103),
             Kind::Zero => chr(0x0105),
@@ -2347,7 +2353,20 @@ impl Kernel {
                 // A memfd: the mode it was made with.
                 None => Stat { mode: m.opened.mode, nlink: 1, size: m.file.size(), ..Default::default() },
             },
-        })
+        };
+        // A device file opened by path is that /dev inode, as on Linux: its st_dev
+        // and st_ino are the node's. Chromium tells an ashmem fd from others by
+        // comparing st_dev with stat("/dev/ashmem")'s (IsAshmemFd), and a 0 there
+        // failed its CHECKs on every shared memory region it was handed. Only where
+        // the node is still the same device; the size stays what the file says.
+        if let Some(node) = f.device.get()
+            && let Ok(at) = self.vfs().and_then(|v| v.stat(node))
+            && at.mode & S_IFMT == st.mode & S_IFMT
+            && at.rdev == st.rdev
+        {
+            return Ok(Stat { size: st.size, ..at });
+        }
+        Ok(st)
     }
 
     fn path_stat(&self, t: &Thread, dirfd: i64, path: u64, flags: u64) -> Result<Stat, i64> {

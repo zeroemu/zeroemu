@@ -296,10 +296,10 @@ impl Resource {
     /// imports the buffer it is about to show every frame. The renderer
     /// (VirtioGpuContext::AttachResource) adds it to two sets and points it at the
     /// context's pipe, letting go of the pipe it pointed at before. Only a pipe resource
-    /// reads that, but the reference keeps a destroyed context's pipe and render thread
-    /// alive (VirtioGpuFrontend::destroyContext detaches nothing) until another context
-    /// attaches the resource or it is freed. zeroemu never detaches, so a repeat by the
-    /// context that attached it last is the only attach that changes nothing.
+    /// reads that, but the reference keeps the context's pipe alive, and with it the
+    /// context's render thread, until the resource is detached from that context or
+    /// freed (see `detach`). So a repeat by the context that attached it last is the
+    /// only attach that changes nothing.
     fn attach(&self, ctx: u32) {
         if ctx == 0 {
             return;
@@ -312,6 +312,33 @@ impl Resource {
             if !a.ctxs.contains(&ctx) {
                 a.ctxs.push(ctx);
             }
+        }
+    }
+
+    /// Detaches it from a context, as Linux does when a file closes its last handle to
+    /// it (virtio_gpu_gem_object_close, drivers/gpu/drm/virtio/virtgpu_gem.c), which a
+    /// closing file does for every handle before its context goes (drm_release runs
+    /// drm_gem_release before virtio_gpu_driver_postclose). The renderer then lets go
+    /// of the context's pipe if the resource pointed at it
+    /// (VirtioGpuResource::DetachFromContext). Without that, a buffer that outlives the
+    /// process that attached it last (one SurfaceFlinger, the launcher or a task
+    /// snapshot still holds) keeps the dead context's pipe and render thread. That
+    /// thread never exits, and the renderer frees a dead context's GL objects only once
+    /// no render thread of it is left (FrameBuffer::cleanupGuestProcess), on one worker
+    /// that takes the contexts in turn: so from then on no context's EGL contexts,
+    /// surfaces or color buffers were freed at all.
+    fn detach(&self, ctx: u32) {
+        if ctx == 0 {
+            return;
+        }
+        let mut a = self.attached.lock().unwrap();
+        let Some(i) = a.ctxs.iter().position(|&c| c == ctx) else { return };
+        a.ctxs.swap_remove(i);
+        self.gpu.ctx_detach_resource(ctx, self.id);
+        if a.last == ctx {
+            // The renderer points it at no pipe now, so the next attach must be made
+            // whichever context makes it.
+            a.last = 0;
         }
     }
 
@@ -684,6 +711,17 @@ impl Drop for Open {
         // whose fence callbacks take it.
         drop(k);
         drop(gone);
+        // As Linux closes a file (drm_release): its handles first, each detaching its
+        // object from the file's context (see Resource::detach), then the context.
+        let gems = std::mem::take(&mut self.gems.get_mut().unwrap_or_else(|p| p.into_inner()).map);
+        HANDLES.fetch_sub(gems.len() as u64, Ordering::Relaxed);
+        let mut done = std::collections::HashSet::new();
+        for g in gems.values() {
+            if done.insert(g.res.id) {
+                g.res.detach(ctx);
+            }
+        }
+        drop(gems);
         if ctx != 0 {
             self.dev.gpu.context_destroy(ctx);
         }
@@ -962,7 +1000,19 @@ fn set_client_cap(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
 
 fn gem_close(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let b = io.read_mem(arg, 4)?;
-    o.gems.lock().unwrap().remove(ru32(&b, 0));
+    let (gem, last) = {
+        let mut gems = o.gems.lock().unwrap();
+        let gem = gems.remove(ru32(&b, 0));
+        // Linux gives a file one handle per object, where zeroemu makes one for each
+        // import: the object is the file's until its last.
+        let last = gem.as_ref().is_some_and(|g| !gems.map.values().any(|h| h.res.id == g.res.id));
+        (gem, last)
+    };
+    if let Some(gem) = gem
+        && last
+    {
+        gem.res.detach(o.st.lock().unwrap().ctx);
+    }
     Ok(0)
 }
 
@@ -1134,17 +1184,40 @@ fn is_pipe(args: &Resource3d) -> bool {
     args.target == PIPE_BUFFER && args.bind == VIRGL_BIND_CUSTOM
 }
 
+/// The bytes a pixel of a virgl format takes, as the renderer works out what a transfer
+/// touches (GetTransferSize). Four for any format not listed, which is what zeroemu took
+/// for every format before it honoured the guest's size.
+fn bytes_per_pixel(virgl_format: u32) -> u32 {
+    match virgl_format {
+        64 => 1,                // R8_UNORM, which pipes and blobs are made as
+        7 | 16 | 48 | 65 => 2,  // B5G6R5, Z16, R16, R8G8
+        66 => 3,                // R8G8B8
+        94 | 126 => 8,          // R16G16B16A16_FLOAT, Z32_FLOAT_S8X24_UINT
+        _ => 4,
+    }
+}
+
 fn virt_res_create(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let mut b = load(io, arg, 0x44, 56)?;
     let width = ru32(&b, 12);
     let height = ru32(&b, 16);
     let depth = ru32(&b, 20).max(1);
     let array = ru32(&b, 24).max(1);
-    let stride = width.saturating_mul(4);
     // Checked: a product that wrapped to something small would back the resource with
     // less than the renderer is about to be told it has.
-    let size = (stride as u64).checked_mul(height as u64).and_then(|s| s.checked_mul(depth as u64)).and_then(|s| s.checked_mul(array as u64)).ok_or(EINVAL)?;
-    if size == 0 || size > (1 << 32) {
+    let least = (bytes_per_pixel(ru32(&b, 4)) as u64)
+        .checked_mul(width as u64)
+        .and_then(|s| s.checked_mul(height as u64))
+        .and_then(|s| s.checked_mul(depth as u64))
+        .and_then(|s| s.checked_mul(array as u64))
+        .ok_or(EINVAL)?;
+    // The guest's size, page-aligned, as Linux backs the object with
+    // (virtio_gpu_resource_create_ioctl, virtgpu_ioctl.c): minigbm and gfxstream's
+    // pipes say what they need there. But never less than the renderer may touch, as
+    // its transfers are bounded by the resource's format and size alone and run inside
+    // this process.
+    let size = (ru32(&b, 48) as u64).next_multiple_of(crate::mm::program_page_size()).max(least);
+    if least == 0 || size > (1 << 32) {
         return Err(EINVAL);
     }
     let id = o.dev.alloc_res();
@@ -1176,10 +1249,9 @@ fn virt_res_create(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let res = new_res(&o.dev, id, size, 0, guest, ctx);
     o.dev.track_res(&res);
     let (handle, _) = o.gems.lock().unwrap().insert(res);
+    // Linux returns the two handles and leaves the guest's size and stride as they were.
     wu32(&mut b, 40, handle);
     wu32(&mut b, 44, id);
-    wu32(&mut b, 48, size as u32);
-    wu32(&mut b, 52, stride);
     store(io, arg, &b)?;
     Ok(0)
 }
@@ -1258,6 +1330,14 @@ fn virt_transfer(o: &Open, cmd: u64, arg: u64, io: &mut dyn Io) -> Result<i64, i
     if trace() {
         let dir = if ioc_nr(cmd) == 0x46 { "FROM_HOST" } else { "TO_HOST" };
         eprintln!("[drm] {} xfer {dir} res {} {}x{} at {},{} off {} size {}", io.comm(), gem.res.id, t.bx.w, t.bx.h, t.bx.x, t.bx.y, t.offset, gem.res.size);
+    }
+    // A pipe transfer moves bytes [x, x + w) of the renderer's copy of the guest pages
+    // (VirtioGpuResource::WriteToPipeFromLinear), which is the resource's size. Newer
+    // renderers check that against the copy; the one the SDK ships has no such check
+    // (none of its messages says so), and it runs in this process. No transfer the guest
+    // means goes past it: a row of any resource is at most its size.
+    if t.bx.x as u64 + t.bx.w as u64 > gem.res.size {
+        return Err(EINVAL);
     }
     if gem.res.lazy {
         gem.res.guest_pages()?;
@@ -2134,6 +2214,115 @@ mod tests {
             res.attach(ctx);
         }
         assert_eq!(fake.attaches(), vec![(2, 5), (3, 5), (2, 5)]);
+    }
+
+    /// A render node with a gfxstream GLES context.
+    fn render_with_context(dev: &Arc<Device>, m: &mut Mem) -> (Open, u32) {
+        let f = dev.open(render_rdev());
+        m.buf[..16].fill(0);
+        wu64(&mut m.buf, 0x300, 1);
+        wu64(&mut m.buf, 0x308, gpu::CAPSET_GFXSTREAM_GLES as u64);
+        wu32(&mut m.buf, 0, 1);
+        wu64(&mut m.buf, 8, 0x300);
+        ioctl(&f, ioc(3, 0x4b, 16), 0, m).unwrap();
+        let ctx = f.st.lock().unwrap().ctx;
+        (f, ctx)
+    }
+
+    /// RESOURCE_CREATE: (bo handle, resource id).
+    fn res_create(f: &Open, m: &mut Mem, format: u32, bind: u32, width: u32, height: u32, size: u32) -> (u32, u32) {
+        m.buf[..56].fill(0);
+        wu32(&mut m.buf, 4, format);
+        wu32(&mut m.buf, 8, bind);
+        wu32(&mut m.buf, 12, width);
+        wu32(&mut m.buf, 16, height);
+        wu32(&mut m.buf, 48, size);
+        ioctl(f, ioc(3, 0x44, 56), 0, m).unwrap();
+        (ru32(&m.buf, 40), ru32(&m.buf, 44))
+    }
+
+    /// A file that closes lets go of its context's pipe in every resource that outlives
+    /// it, as Linux detaches each of its handles before it destroys the context. A
+    /// buffer the app drew into last, and that SurfaceFlinger still holds, kept the
+    /// app's pipe, render thread and GL objects in the renderer for good.
+    #[test]
+    fn closing_a_file_detaches_its_resources_before_its_context_goes() {
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let (app, app_ctx) = render_with_context(&dev, &mut m);
+        let (sf, sf_ctx) = render_with_context(&dev, &mut m);
+
+        // The app makes a window buffer and its pipe; SurfaceFlinger imports the buffer.
+        let (buf, buf_id) = res_create(&app, &mut m, 67, 0, 64, 64, 64 * 64 * 4);
+        let (_, pipe_id) = res_create(&app, &mut m, 64, 1 << 17, 1 << 20, 1, 1 << 20);
+        m.buf[..12].fill(0);
+        wu32(&mut m.buf, 0, buf);
+        ioctl(&app, ioc(3, 0x2d, 12), 0, &mut m).unwrap();
+        let fd = ru32(&m.buf, 8);
+        m.buf[..12].fill(0);
+        wu32(&mut m.buf, 8, fd);
+        ioctl(&sf, ioc(3, 0x2e, 12), 0, &mut m).unwrap();
+        let sf_buf = ru32(&m.buf, 0);
+        assert_eq!(fake.on_pipe_of(sf_ctx), vec![buf_id]);
+
+        // The app draws into it last: an execbuffer naming it.
+        wu32(&mut m.buf, 0x500, buf);
+        m.buf[..48].fill(0);
+        wu64(&mut m.buf, 16, 0x500);
+        wu32(&mut m.buf, 24, 1);
+        ioctl(&app, ioc(3, 0x42, 48), 0, &mut m).unwrap();
+        let mut pipes = fake.on_pipe_of(app_ctx);
+        pipes.sort();
+        assert_eq!(pipes, vec![buf_id, pipe_id]);
+
+        // The app dies. SurfaceFlinger (and the exported fd) still hold the buffer.
+        drop(app);
+        assert!(fake.on_pipe_of(app_ctx).is_empty(), "a live resource keeps the dead context's pipe");
+        let calls = fake.calls();
+        let destroyed = calls.iter().position(|c| *c == ("destroy", app_ctx, 0)).unwrap();
+        let detached = calls.iter().position(|c| *c == ("detach", app_ctx, buf_id)).unwrap();
+        assert!(detached < destroyed, "detached before the context went: {calls:?}");
+
+        // SurfaceFlinger closes its handle: the buffer is no longer attached to it.
+        m.buf[..8].fill(0);
+        wu32(&mut m.buf, 0, sf_buf);
+        ioctl(&sf, ioc(3, 0x09, 8), 0, &mut m).unwrap();
+        assert!(fake.calls().contains(&("detach", sf_ctx, buf_id)));
+    }
+
+    /// RESOURCE_CREATE backs a resource with the size the guest asks for, as Linux does,
+    /// and never with less than its format and size take: gfxstream's 1 MiB pipe is 1 MiB
+    /// of R8, not 4.
+    #[test]
+    fn resource_create_honours_the_guests_size() {
+        let phys = PhysMem::new(Arc::new(NoHv));
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), phys);
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let (f, _) = render_with_context(&dev, &mut m);
+        let info = |m: &mut Mem, handle: u32| {
+            m.buf[..16].fill(0);
+            wu32(&mut m.buf, 0, handle);
+            ioctl(&f, ioc(3, 0x45, 16), 0, m).unwrap();
+            ru32(&m.buf, 8)
+        };
+        let (pipe, pipe_id) = res_create(&f, &mut m, 64, 1 << 17, 1 << 20, 1, 1 << 20);
+        assert_eq!(info(&mut m, pipe), 1 << 20);
+        assert_eq!(fake.backing_of(pipe_id), Some(1 << 20), "the renderer's copy is the pipe's size");
+        // Too small a size, or none, gets what the format takes.
+        let (rgba, _) = res_create(&f, &mut m, 67, 0, 64, 64, 4096);
+        assert_eq!(info(&mut m, rgba), 64 * 64 * 4);
+        let (fp16, _) = res_create(&f, &mut m, 94, 0, 64, 64, 0);
+        assert_eq!(info(&mut m, fp16), 64 * 64 * 8);
+        // A transfer past the end of the pipe is refused before the renderer sees it.
+        m.buf[..48].fill(0);
+        wu32(&mut m.buf, 0, pipe);
+        wu32(&mut m.buf, 4, (1 << 20) - 8);
+        wu32(&mut m.buf, 16, 16);
+        wu32(&mut m.buf, 20, 1);
+        wu32(&mut m.buf, 24, 1);
+        assert_eq!(ioctl(&f, ioc(1, 0x47, 48), 0, &mut m), Err(EINVAL));
     }
 
     #[test]

@@ -323,10 +323,10 @@ impl Resource {
     /// (VirtioGpuResource::DetachFromContext). Without that, a buffer that outlives the
     /// process that attached it last (one SurfaceFlinger, the launcher or a task
     /// snapshot still holds) keeps the dead context's pipe and render thread. That
-    /// thread never exits, and the renderer frees a dead context's GL objects only once
-    /// no render thread of it is left (FrameBuffer::cleanupGuestProcess), on one worker
-    /// that takes the contexts in turn: so from then on no context's EGL contexts,
-    /// surfaces or color buffers were freed at all.
+    /// thread never exits, and the renderer frees what a context's thread made only once
+    /// the thread is gone (FrameBuffer::cleanupGuestProcess waits for it), on the one
+    /// worker that does so for every context: it would wait for good, and nothing any
+    /// context made after it would be freed (see gpu/gfxstream.rs, `ProcessPipe`).
     fn detach(&self, ctx: u32) {
         if ctx == 0 {
             return;

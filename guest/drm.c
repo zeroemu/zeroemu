@@ -164,6 +164,29 @@ int cmain(void) {
         check(xioctl(rd, ioc(3, 'd', 0x09, 8), buf) == 0, "GEM_CLOSE 3D buffer");
     }
 
+    // gfxstream's pipe: 1 MiB of R8, which is 1 MiB, as the guest says, not four.
+    memset(buf, 0, 56);
+    w32(buf, 4, 64);        // R8_UNORM
+    w32(buf, 8, 1 << 17);   // VIRGL_BIND_CUSTOM
+    w32(buf, 12, 1 << 20);
+    w32(buf, 16, 1);
+    w32(buf, 48, 1 << 20);
+    check(xioctl(rd, ioc(3, 'd', 0x44, 56), buf) == 0 && r32(buf, 48) == 1 << 20, "RESOURCE_CREATE takes the guest's size");
+    {
+        u32 handle = r32(buf, 40);
+        u8 xfer[44];
+        memset(xfer, 0, 44);
+        w32(xfer, 0, handle);
+        w32(xfer, 4, (1 << 20) - 8); // box x, then w, h, d
+        w32(xfer, 16, 16);
+        w32(xfer, 20, 1);
+        w32(xfer, 24, 1);
+        check(xioctl(rd, ioc(1, 'd', 0x47, 44), xfer) == -EINVAL, "a transfer past the end of a resource is refused");
+        memset(buf, 0, 8);
+        w32(buf, 0, handle);
+        check(xioctl(rd, ioc(3, 'd', 0x09, 8), buf) == 0, "GEM_CLOSE pipe");
+    }
+
     memset(buf, 0, 12);
     w32(buf, 0, hhandle);
     check(xioctl(rd, ioc(3, 'd', 0x2d, 12), buf) == 0, "PRIME handle to fd");

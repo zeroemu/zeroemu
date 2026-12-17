@@ -1249,9 +1249,10 @@ fn virt_res_create(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let res = new_res(&o.dev, id, size, 0, guest, ctx);
     o.dev.track_res(&res);
     let (handle, _) = o.gems.lock().unwrap().insert(res);
-    // Linux returns the two handles and leaves the guest's size and stride as they were.
     wu32(&mut b, 40, handle);
     wu32(&mut b, 44, id);
+    wu32(&mut b, 48, size as u32);
+    wu32(&mut b, 52, width.saturating_mul(bytes_per_pixel(args.format)));
     store(io, arg, &b)?;
     Ok(0)
 }

@@ -1136,6 +1136,12 @@ impl Kernel {
                 i.add_watch(&node.path, is_dir, mask)
             }
             eventfd2 => {
+                // Only O_CLOEXEC, O_NONBLOCK and EFD_SEMAPHORE (do_eventfd). Chromium's
+                // mojo asks with every bit set and expects EINVAL to say eventfd is
+                // there; a descriptor instead fails its CHECK and kills the process.
+                if a[1] as u32 & !(O_CLOEXEC as u32 | O_NONBLOCK | 1) != 0 {
+                    return Err(EINVAL);
+                }
                 let f = File::new(Kind::Event(EventFd::new(a[0] as u32 as u64, a[1])), a[1] as u32 & O_NONBLOCK);
                 t.files().alloc(f, a[1] & O_CLOEXEC != 0, 0)
             }

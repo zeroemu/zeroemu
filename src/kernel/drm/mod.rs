@@ -273,7 +273,9 @@ struct Resource {
     lazy: bool,
     mapped: Mutex<Weak<DevMem>>,
     mapped_once: AtomicBool,
-    attached: Mutex<Attached>,
+    /// Behind an Arc of its own, so that `stats` can read it without holding the
+    /// resource, and so never be the one that frees it.
+    attached: Arc<Mutex<Attached>>,
     gpu: Arc<dyn GpuBackend>,
     phys: Arc<PhysMem>,
 }
@@ -472,11 +474,23 @@ struct Inner {
     next_res: u32,
     next_ctx: u32,
     next_fence: u64,
-    /// Those alive, for a debugging dump. Handles and dma-bufs keep them so.
-    resources: HashMap<u32, Weak<Resource>>,
+    /// Those alive, for a debugging dump and `stats`. Handles and dma-bufs keep them so.
+    resources: HashMap<u32, Tracked>,
     fences: HashMap<u64, FenceRec>,
     ctxs: HashMap<u32, Watch>,
+    /// The contexts the renderer has, for `stats`: each from just before it is created
+    /// until its destroy has returned, where `ctxs` lets go of it before its resources
+    /// are detached.
+    made: std::collections::HashSet<u32>,
     kms: Kms,
+}
+
+/// A resource as `stats` sees it, which holds nothing of the resource but its
+/// attachment record.
+struct Tracked {
+    res: Weak<Resource>,
+    size: u64,
+    attached: Arc<Mutex<Attached>>,
 }
 
 pub struct Device {
@@ -504,6 +518,7 @@ impl Device {
                 resources: HashMap::new(),
                 fences: HashMap::new(),
                 ctxs: HashMap::new(),
+                made: std::collections::HashSet::new(),
                 kms: Kms { fbs: HashMap::new(), blobs: HashMap::new(), next_fb: 1000, next_blob: 2000, fb: 0, crtc_active: false, seq: 0 },
             }),
         });
@@ -586,9 +601,9 @@ impl Device {
         let mut g = self.inner.lock().unwrap();
         // Now and then, so that the map stays the size of what is alive.
         if g.resources.len().is_power_of_two() {
-            g.resources.retain(|_, r| r.strong_count() > 0);
+            g.resources.retain(|_, t| t.res.strong_count() > 0);
         }
-        g.resources.insert(res.id, Arc::downgrade(res));
+        g.resources.insert(res.id, Tracked { res: Arc::downgrade(res), size: res.size, attached: res.attached.clone() });
     }
 }
 
@@ -596,45 +611,72 @@ impl Device {
 /// the resources alive, it counts those the renderer still has attached to a context
 /// that is gone: the renderer keeps a context's pipe, and with it the render thread and
 /// all the GL objects of that context, for as long as a resource it attached last lives.
+/// It runs on the presenting thread and in a memory dump, so it waits for nothing that
+/// waits for the renderer: an attachment record an attach or detach holds across its
+/// renderer call is skipped and counted as busy. And it holds no resource, so it never
+/// frees one. The device lives as long as the kernel.
 pub fn stats() -> Option<String> {
     let dev = DEVICE.lock().unwrap().upgrade()?;
-    let (live, fbs, alive) = {
-        let g = dev.inner.lock().unwrap();
-        let alive: Vec<Arc<Resource>> = g.resources.values().filter_map(|r| r.upgrade()).collect();
-        (g.ctxs.keys().copied().collect::<std::collections::HashSet<u32>>(), g.kms.fbs.len(), alive)
-    };
-    let (mut to_dead, mut dead_bytes, mut on_dead_pipe) = (0, 0, 0);
-    let mut dead = std::collections::HashSet::new();
-    let mut attachments = 0;
-    for r in &alive {
-        let a = r.attached.lock().unwrap();
-        attachments += a.ctxs.len();
-        let gone: Vec<u32> = a.ctxs.iter().copied().filter(|c| !live.contains(c)).collect();
-        if !gone.is_empty() {
-            to_dead += 1;
-            dead_bytes += r.size;
-            dead.extend(gone);
+    Some(dev.stats())
+}
+
+impl Device {
+    /// See `stats`.
+    fn stats(&self) -> String {
+        // A context is gone if the renderer had destroyed it when this looked: made by then
+        // (ids only grow) and no longer in `made`. One being created or closed meanwhile is
+        // still in it, and its resources are detached before it leaves.
+        let (made, last_made, fbs, records) = {
+            let g = self.inner.lock().unwrap();
+            let records: Vec<(Weak<Resource>, u64, Arc<Mutex<Attached>>)> =
+                g.resources.values().filter(|t| t.res.strong_count() > 0).map(|t| (t.res.clone(), t.size, t.attached.clone())).collect();
+            (g.made.clone(), g.next_ctx, g.kms.fbs.len(), records)
+        };
+        let gone = |c: u32| c <= last_made && !made.contains(&c);
+        let (mut to_dead, mut dead_bytes, mut on_dead_pipe, mut busy) = (0, 0, 0, 0);
+        let mut dead = std::collections::HashSet::new();
+        let mut attachments = 0;
+        for (res, size, a) in &records {
+            let a = match a.try_lock() {
+                Ok(a) => a,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    busy += 1;
+                    continue;
+                }
+            };
+            // Freed since: the renderer has let go of it.
+            if res.strong_count() == 0 {
+                continue;
+            }
+            attachments += a.ctxs.len();
+            let to: Vec<u32> = a.ctxs.iter().copied().filter(|&c| gone(c)).collect();
+            if !to.is_empty() {
+                to_dead += 1;
+                dead_bytes += size;
+                dead.extend(to);
+            }
+            if a.last != 0 && gone(a.last) {
+                on_dead_pipe += 1;
+            }
         }
-        if a.last != 0 && !live.contains(&a.last) {
-            on_dead_pipe += 1;
-        }
+        const MB: u64 = 1 << 20;
+        format!(
+            "gpu objects: {} resources ({} MB), {} handles, {} dma-bufs, {} contexts, {} fbs; renderer attachments {}, {} resources ({} MB) still attached to {} contexts that are gone, {} on a gone context's pipe{}",
+            RES_ALIVE.load(Ordering::Relaxed),
+            RES_BYTES.load(Ordering::Relaxed) / MB,
+            HANDLES.load(Ordering::Relaxed),
+            DMABUFS.load(Ordering::Relaxed),
+            made.len(),
+            fbs,
+            attachments,
+            to_dead,
+            dead_bytes / MB,
+            dead.len(),
+            on_dead_pipe,
+            if busy > 0 { format!("; {busy} busy, not counted") } else { String::new() }
+        )
     }
-    drop(alive);
-    const MB: u64 = 1 << 20;
-    Some(format!(
-        "gpu objects: {} resources ({} MB), {} handles, {} dma-bufs, {} contexts, {} fbs; renderer attachments {}, {} resources ({} MB) still attached to {} contexts that are gone, {} on a gone context's pipe",
-        RES_ALIVE.load(Ordering::Relaxed),
-        RES_BYTES.load(Ordering::Relaxed) / MB,
-        HANDLES.load(Ordering::Relaxed),
-        DMABUFS.load(Ordering::Relaxed),
-        live.len(),
-        fbs,
-        attachments,
-        to_dead,
-        dead_bytes / MB,
-        dead.len(),
-        on_dead_pipe
-    ))
 }
 
 struct Gems {
@@ -741,6 +783,7 @@ impl Drop for Open {
         drop(gems);
         if ctx != 0 {
             self.dev.gpu.context_destroy(ctx);
+            self.dev.inner.lock().unwrap().made.remove(&ctx);
         }
     }
 }
@@ -1138,8 +1181,12 @@ fn virt_context_init(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let mut g = o.dev.inner.lock().unwrap();
     g.next_ctx = g.next_ctx.wrapping_add(1).max(1);
     let ctx = g.next_ctx;
+    g.made.insert(ctx);
     drop(g);
-    o.dev.gpu.context_create(ctx, &name, capset)?;
+    if let Err(e) = o.dev.gpu.context_create(ctx, &name, capset) {
+        o.dev.inner.lock().unwrap().made.remove(&ctx);
+        return Err(e);
+    }
     {
         let mut st = o.st.lock().unwrap();
         st.ctx = ctx;
@@ -1183,7 +1230,7 @@ fn new_res(dev: &Device, id: u32, size: u64, blob_mem: u32, guest: Option<Arc<cr
         guest: Mutex::new(guest),
         mapped: Mutex::new(Weak::new()),
         mapped_once: AtomicBool::new(false),
-        attached: Mutex::new(if ctx == 0 { Attached::default() } else { Attached { ctxs: vec![ctx], last: ctx } }),
+        attached: Arc::new(Mutex::new(if ctx == 0 { Attached::default() } else { Attached { ctxs: vec![ctx], last: ctx } })),
         gpu: dev.gpu.clone(),
         phys: dev.phys.clone(),
     })

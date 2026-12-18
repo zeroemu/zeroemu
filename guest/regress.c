@@ -1270,6 +1270,28 @@ static i64 dgram_sendto_closed(void) {
     return sys(NR_recvfrom, l, got, sizeof got, 0x40, 0, 0) == 1 && got[0] == 'y' ? 0 : 5;
 }
 
+// A datagram send waiting for room at a receiver that connects to another socket
+// meanwhile is EPERM once there is room, and queues nothing: unix_dgram_sendmsg looks at
+// unix_may_send under the receiver's lock on every pass, not once before it waits.
+static i64 dgram_receiver_connects(void) {
+    interruptible();
+    char sa[32];
+    u64 len = abstract_addr(sa, "r6-other");
+    int r = dgram_at("r6-recv"), b = dgram_at("r6-other"), s = (int)sys(NR_socket, 1, 2, 0);
+    if (r < 0 || b < 0 || !fill_dgram(s, "r6-recv")) return 1;
+    i64 sender = start_dgram(s, "r6-recv");
+    if (!settled(sender, 0)) return 2;
+    if (sys(NR_connect, r, sa, len) != 0) return 3;
+    static char got[1024];
+    i64 t0 = now_ms();
+    if (sys(NR_recvfrom, r, got, sizeof got, 0x40, 0, 0) != (i64)sizeof got) return 4;
+    if (!gone_in(0, 1, 2000) || dsend_n != -1 || now_ms() - t0 > WOKEN_MS) return 5;
+    // What the fill queued stays; the waiting send's one byte is not among it.
+    i64 n;
+    while ((n = sys(NR_recvfrom, r, got, sizeof got, 0x40, 0, 0)) == (i64)sizeof got) {}
+    return n == -11 ? 0 : 6;
+}
+
 // accept with no descriptor to give is EMFILE before it looks at the backlog: an empty one,
 // nonblocking, is not EAGAIN (__sys_accept4_file takes the descriptor before do_accept).
 static i64 accept_no_fd(void) {
@@ -1295,26 +1317,35 @@ static i64 accept_no_fd(void) {
 // table's lock, never the lock of the socket that has the name (unix_bind_abstract). The
 // bind held B's lock and the table's and took the listener's to see whether it was closed,
 // while the connect held the listener's and took B's: both hung within a few dozen rounds,
-// and every abstract name with them. A hang shows as a round that doesn't end in a second.
-static volatile int bc_round, bc_connected, bc_bound, bc_stop, bc_fd;
+// and every abstract name with them. A hang shows as a round that doesn't end in five
+// seconds, which a loaded machine's scheduling doesn't come near. The run must have had a
+// bind that returned EADDRINUSE while a connect was under way, the connect announced
+// before the bind began and not done when it returned, or it tested nothing; and every
+// connect and accept must have succeeded. Rounds and their ends are handed over with
+// release and acquire, so a worker sees the round's socket.
+static volatile int bc_round, bc_connecting, bc_connected, bc_bound, bc_stop, bc_fd, bc_raced, bc_connects;
 static char bc_sa[32];
 static volatile u64 bc_len;
 static void bc_connector(void *arg) {
     (void)arg;
     for (int seen = 0; !bc_stop;) {
-        if (bc_round == seen) continue;
+        if (__atomic_load_n(&bc_round, __ATOMIC_ACQUIRE) == seen) continue;
         seen = bc_round;
-        sys(NR_connect, bc_fd, bc_sa, bc_len);
-        bc_connected = seen;
+        __atomic_store_n(&bc_connecting, seen, __ATOMIC_SEQ_CST);
+        if (sys(NR_connect, bc_fd, bc_sa, bc_len) == 0) bc_connects++;
+        __atomic_store_n(&bc_connected, seen, __ATOMIC_SEQ_CST);
     }
 }
 static void bc_binder(void *arg) {
     (void)arg;
     for (int seen = 0; !bc_stop;) {
-        if (bc_round == seen) continue;
+        if (__atomic_load_n(&bc_round, __ATOMIC_ACQUIRE) == seen) continue;
         seen = bc_round;
-        while (bc_connected != seen) sys(NR_bind, bc_fd, bc_sa, bc_len);
-        bc_bound = seen;
+        while (__atomic_load_n(&bc_connected, __ATOMIC_SEQ_CST) != seen) {
+            int under_way = __atomic_load_n(&bc_connecting, __ATOMIC_SEQ_CST) == seen;
+            if (sys(NR_bind, bc_fd, bc_sa, bc_len) == -98 && under_way && __atomic_load_n(&bc_connected, __ATOMIC_SEQ_CST) != seen) bc_raced++;
+        }
+        __atomic_store_n(&bc_bound, seen, __ATOMIC_RELEASE);
     }
 }
 static i64 bind_races_connect(void) {
@@ -1325,16 +1356,21 @@ static i64 bind_races_connect(void) {
     spawn(stacks[3] + 16384, bc_connector, 0, &ctid[3]);
     spawn(stacks[4] + 16384, bc_binder, 0, &ctid[4]);
     i64 t0 = now_ms();
+    int rounds = 0, accepts = 0;
     for (int i = 1; now_ms() - t0 < 1500; i++) {
         bc_fd = (int)sys(NR_socket, 1, 1, 0);
-        bc_round = i;
-        for (i64 w = now_ms(); bc_connected != i || bc_bound != i;)
-            if (now_ms() - w > 1000) return 2;
-        sys(NR_close, sys(NR_accept4, l, 0, 0, 0));
+        if (bc_fd < 0) return 2;
+        __atomic_store_n(&bc_round, i, __ATOMIC_RELEASE);
+        for (i64 w = now_ms(); __atomic_load_n(&bc_connected, __ATOMIC_ACQUIRE) != i || __atomic_load_n(&bc_bound, __ATOMIC_ACQUIRE) != i;)
+            if (now_ms() - w > 5000) return 3;
+        i64 c = sys(NR_accept4, l, 0, 0, 0);
+        if (c >= 0) accepts++;
+        sys(NR_close, c);
         sys(NR_close, bc_fd);
+        rounds = i;
     }
     bc_stop = 1;
-    return 0;
+    return bc_raced > 0 && bc_connects == rounds && accepts == rounds ? 0 : 4;
 }
 
 // As within, but a child that hasn't ended by then is killed and left: one whose threads
@@ -1349,14 +1385,16 @@ static int ends_within(i64 (*fn)(void), i64 ms) {
     return 0;
 }
 
-// What a datagram sender waiting at a unix socket that closes is told, accept with no
-// descriptor to give, and a bind to a name whose socket the binder is connecting to.
+// What a datagram sender waiting at a unix socket that closes or connects elsewhere is
+// told, accept with no descriptor to give, and a bind to a name whose socket the binder
+// is connecting to.
 __attribute__((noinline)) static void unix_close_checks(void) {
     check(within(dgram_peer_closes, 5000), "a connected datagram send waiting for room is ECONNREFUSED when the receiver closes, and the next is ENOTCONN");
     check(within(dgram_sendto_closed, 5000), "a datagram sendto waiting at a socket that closes is ECONNREFUSED, and leaves the sender connected to another");
+    check(within(dgram_receiver_connects, 5000), "a datagram send waiting for room at a receiver that connects elsewhere meanwhile is EPERM, and queues nothing");
     check(within(accept_no_fd, 3000), "accept with no descriptor free is EMFILE, before it looks at an empty backlog");
     // Last: a hang there holds the abstract names' lock for good.
-    check(ends_within(bind_races_connect, 4000), "a bind to a listener's abstract name and a connect to it from the same socket, racing, never hang");
+    check(ends_within(bind_races_connect, 9000), "a bind to a listener's abstract name and a connect to it from the same socket, racing, never hang");
 }
 
 int cmain(void) {

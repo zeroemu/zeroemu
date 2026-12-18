@@ -572,8 +572,10 @@ impl Socket {
         r
     }
 
-    /// Queues a message for `target` (the peer, or a bound datagram socket).
-    fn deliver(&self, t: &Thread, target: &Arc<Socket>, msg: Msg, nonblock: bool) -> Result<(), i64> {
+    /// Queues a message for `target` (the peer, or a bound datagram socket), and gives
+    /// back a copy of a datagram queued for logd's socket, for the caller to show once
+    /// the locks are let go.
+    fn deliver(&self, t: &Thread, target: &Arc<Socket>, msg: Msg, nonblock: bool) -> Result<Option<Vec<u8>>, i64> {
         let until = deadline(self.st.lock().unwrap().opts.sndtimeo);
         // Watched only when the queue is full: the sender would otherwise move its place
         // in EVENTS to the target's key and back, and stay among the key's watchers until
@@ -603,15 +605,26 @@ impl Socket {
                     }
                     return Err(ECONNREFUSED);
                 }
+                // A datagram socket connected elsewhere only takes from its peer:
+                // unix_may_send, under the receiver's lock on every pass, so a sender that
+                // waited for room is refused once the receiver has connected elsewhere.
+                // Linux looks before SOCK_DEAD, but unix_release_sock clears unix_peer under
+                // the lock it marks the socket dead under, so a closed receiver always
+                // passes it and gets ECONNREFUSED, as above. A seqpacket's target is its
+                // peer by construction.
+                if self.ty == SOCK_DGRAM && ts.peer.as_ref().is_some_and(|p| !std::ptr::eq(p.as_ptr(), self)) {
+                    return Err(EPERM);
+                }
                 let mut q = target.rx.lock().unwrap();
                 if q.bytes + msg.data.len() <= QUEUE_LIMIT || q.bytes == 0 {
+                    let tap = (self.ty == SOCK_DGRAM && ts.log_tap).then(|| msg.data.clone());
                     q.bytes += msg.data.len();
                     q.msgs.push_back(msg);
                     drop(q);
                     drop(ts);
                     target.serve();
                     EVENTS.bump_key(target.key());
-                    return Ok(());
+                    return Ok(tap);
                 }
             }
             if nonblock {
@@ -639,26 +652,21 @@ impl Socket {
                 None => match peer.as_ref().and_then(Weak::upgrade).filter(|p| !p.closed()) {
                     Some(p) => p,
                     None => {
-                        // The peer is gone: report it once, then act unconnected.
+                        // The peer is gone: report it once, then act unconnected, if the
+                        // association is still with it. Another thread may have connected
+                        // this elsewhere since it was read, and unix_dgram_sendmsg clears
+                        // unix_peer(sk) only while it is the dead one.
                         let mut st = self.st.lock().unwrap();
-                        st.connected = false;
-                        st.peer = None;
-                        st.peer_cred = Cred::default();
+                        if st.peer.as_ref().zip(peer.as_ref()).is_some_and(|(now, then)| now.ptr_eq(then)) {
+                            st.connected = false;
+                            st.peer = None;
+                            st.peer_cred = Cred::default();
+                        }
                         return Err(ECONNREFUSED);
                     }
                 },
             };
-            let tap = {
-                let ts = target.st.lock().unwrap();
-                // A datagram socket connected elsewhere only takes from its peer.
-                if ts.peer.as_ref().is_some_and(|p| !std::ptr::eq(p.as_ptr(), Arc::as_ptr(self))) {
-                    return Err(EPERM);
-                }
-                ts.log_tap
-            };
-            let copy = tap.then(|| data.clone());
-            self.deliver(t, &target, Msg { data, off: 0, fds, from: name, cred: Cred::of(t) }, nonblock)?;
-            if let Some(d) = copy {
+            if let Some(d) = self.deliver(t, &target, Msg { data, off: 0, fds, from: name, cred: Cred::of(t) }, nonblock)? {
                 logd::tap(&d, t.proc.pid);
             }
             return Ok(len);

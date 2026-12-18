@@ -219,8 +219,9 @@ Graphics:
   many calls waited for the renderer's one thread (`virtio-gpu`), each second, and how
   many vCPUs are in use and how many of their holders are asleep. It ends with what the
   guest holds of the GPU: resources and their size, handles, dma-bufs, contexts and
-  framebuffers, and any resource still attached to a context that is gone. With
-  `ZEROEMU_MEMSTAT=1` the thread dump has the same counts.
+  framebuffers, and any resource still attached to a context the renderer has
+  destroyed; one an attach or detach is holding in the renderer just then is left out
+  and counted as busy. With `ZEROEMU_MEMSTAT=1` the thread dump has the same counts.
 - `ZEROEMU_DRM_TRACE=1` logs GPU ioctls, transfers and fences.
 - `ZEROEMU_GPU_LOG=<S|E|W|I|D>` sets how much of the renderer's own log shows, from
   nothing (`S`) to everything (`D`). By default its errors show during a boot.

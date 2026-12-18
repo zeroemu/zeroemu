@@ -1292,6 +1292,59 @@ static i64 dgram_receiver_connects(void) {
     return n == -11 ? 0 : 6;
 }
 
+// A datagram (`ty` 2) or seqpacket (5) send to a receiver that has shut down reading is
+// EPIPE and queues nothing, through send and write alike, with no SIGPIPE:
+// unix_dgram_sendmsg, which unix_seqpacket_sendmsg goes through, looks at RCV_SHUTDOWN
+// under the receiver's lock before the queue's room, and only unix_stream_sendmsg raises
+// SIGPIPE. The send was queued, or waited for room for ever.
+static i64 dgram_shut_rd(int ty) {
+    interruptible();
+    int s[2];
+    char got[4];
+    if (sys(NR_socketpair, 1, ty, 0, s) != 0 || sys(NR_shutdown, s[1], 0 /* SHUT_RD */) != 0) return 1;
+    handled = 0;
+    if (sys(NR_sendto, s[0], "x", 1, 0x40 /* MSG_DONTWAIT */, 0, 0) != -32 || handled != 0) return 2;
+    if (sys(NR_write, s[0], "x", 1) != -32 || handled != 0) return 3;
+    return sys(NR_recvfrom, s[1], got, sizeof got, 0x40, 0, 0) <= 0 ? 0 : 4;
+}
+static i64 dgram_shut_rd_dgram(void) { return dgram_shut_rd(2); }
+static i64 dgram_shut_rd_seqpacket(void) { return dgram_shut_rd(5); }
+// And a send already waiting for room ends with it: zeroemu's shutdown wakes everyone
+// watching the receiver. Linux's unix_shutdown doesn't wake a datagram sender asleep on
+// the receiver's peer_wait or its own send buffer; it finds RCV_SHUTDOWN when it next
+// wakes. A seqpacket sender is woken by the SEND_SHUTDOWN its peer's shutdown gives it.
+static i64 dgram_waiting_shut_rd(int ty) {
+    interruptible();
+    int s[2];
+    if (sys(NR_socketpair, 1, ty, 0, s) != 0 || !fill_dgram(s[0], 0)) return 1;
+    handled = 0;
+    i64 sender = start_dgram(s[0], 0);
+    if (!settled(sender, 0)) return 2;
+    i64 t0 = now_ms();
+    sys(NR_shutdown, s[1], 0 /* SHUT_RD */);
+    if (!gone_in(0, 1, 2000) || dsend_n != -32 || now_ms() - t0 > WOKEN_MS) return 3;
+    return handled == 0 ? 0 : 4;
+}
+static i64 dgram_waiting_shut_rd_dgram(void) { return dgram_waiting_shut_rd(2); }
+static i64 dgram_waiting_shut_rd_seqpacket(void) { return dgram_waiting_shut_rd(5); }
+// A stream send after its peer closed is EPIPE with a SIGPIPE, through write and send, and
+// without one under MSG_NOSIGNAL (unix_stream_sendmsg's pipe_err); a seqpacket's is EPIPE
+// alone (unix_dgram_sendmsg raises none).
+static i64 sigpipe_by_type(void) {
+    interruptible();
+    int s[2], q[2];
+    sys(NR_socketpair, 1, 1 /* SOCK_STREAM */, 0, s);
+    sys(NR_socketpair, 1, 5 /* SOCK_SEQPACKET */, 0, q);
+    sys(NR_close, s[1]);
+    sys(NR_close, q[1]);
+    handled = 0;
+    if (sys(NR_write, s[0], "x", 1) != -32 || handled != 1) return 1;
+    if (sys(NR_sendto, s[0], "x", 1, 0, 0, 0) != -32 || handled != 2) return 2;
+    if (sys(NR_sendto, s[0], "x", 1, 0x4000 /* MSG_NOSIGNAL */, 0, 0) != -32 || handled != 2) return 3;
+    if (sys(NR_write, q[0], "x", 1) != -32 || handled != 2) return 4;
+    return sys(NR_sendto, q[0], "x", 1, 0, 0, 0) == -32 && handled == 2 ? 0 : 5;
+}
+
 // accept with no descriptor to give is EMFILE before it looks at the backlog: an empty one,
 // nonblocking, is not EAGAIN (__sys_accept4_file takes the descriptor before do_accept).
 static i64 accept_no_fd(void) {
@@ -1385,13 +1438,18 @@ static int ends_within(i64 (*fn)(void), i64 ms) {
     return 0;
 }
 
-// What a datagram sender waiting at a unix socket that closes or connects elsewhere is
-// told, accept with no descriptor to give, and a bind to a name whose socket the binder
-// is connecting to.
+// What a datagram sender waiting at a unix socket that closes, connects elsewhere or shuts
+// down reading is told, which sends raise SIGPIPE, accept with no descriptor to give, and
+// a bind to a name whose socket the binder is connecting to.
 __attribute__((noinline)) static void unix_close_checks(void) {
     check(within(dgram_peer_closes, 5000), "a connected datagram send waiting for room is ECONNREFUSED when the receiver closes, and the next is ENOTCONN");
     check(within(dgram_sendto_closed, 5000), "a datagram sendto waiting at a socket that closes is ECONNREFUSED, and leaves the sender connected to another");
     check(within(dgram_receiver_connects, 5000), "a datagram send waiting for room at a receiver that connects elsewhere meanwhile is EPERM, and queues nothing");
+    check(within(dgram_shut_rd_dgram, 3000), "a datagram send to a receiver that shut down reading is EPIPE, queues nothing, and raises no SIGPIPE");
+    check(within(dgram_shut_rd_seqpacket, 3000), "and so is a seqpacket send");
+    check(within(dgram_waiting_shut_rd_dgram, 5000), "a datagram send waiting for room ends with EPIPE when the receiver shuts down reading");
+    check(within(dgram_waiting_shut_rd_seqpacket, 5000), "and so does a seqpacket send");
+    check(within(sigpipe_by_type, 3000), "a stream send after its peer closed raises SIGPIPE, but not with MSG_NOSIGNAL, and a seqpacket send's EPIPE raises none");
     check(within(accept_no_fd, 3000), "accept with no descriptor free is EMFILE, before it looks at an empty backlog");
     // Last: a hang there holds the abstract names' lock for good.
     check(ends_within(bind_races_connect, 9000), "a bind to a listener's abstract name and a connect to it from the same socket, racing, never hang");

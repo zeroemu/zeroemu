@@ -2619,8 +2619,10 @@ impl Kernel {
                 e.write(t, u64::from_le_bytes(data[..8].try_into().unwrap()), f.nonblock())?;
                 8
             }
+            // Only unix_stream_sendmsg raises SIGPIPE; a datagram's or seqpacket's EPIPE
+            // comes alone.
             Kind::Socket(sock) => match unix::write(sock, t, data, f.nonblock()) {
-                Err(EPIPE) => {
+                Err(EPIPE) if sock.is_stream() => {
                     self.send_thread_signal(t, super::signal::SIGPIPE, super::signal::SigInfo::user(super::signal::SIGPIPE, t.proc.pid));
                     return Err(EPIPE);
                 }

@@ -615,6 +615,16 @@ impl Socket {
                 if self.ty == SOCK_DGRAM && ts.peer.as_ref().is_some_and(|p| !std::ptr::eq(p.as_ptr(), self)) {
                     return Err(EPERM);
                 }
+                // A receiver that has shut down reading takes nothing more: unix_dgram_sendmsg
+                // looks at its RCV_SHUTDOWN under this lock, after the peer filter and the
+                // dead check and before the queue's room, on every pass, so a sender that
+                // waited for room finds it too. unix_seqpacket_sendmsg goes through it, so a
+                // seqpacket gets the same. EPIPE, with no SIGPIPE (only unix_stream_sendmsg
+                // raises one). A stream's empty send doesn't look (unix_stream_sendmsg
+                // queues nothing for it).
+                if ts.shut_rd && self.ty != SOCK_STREAM {
+                    return Err(EPIPE);
+                }
                 let mut q = target.rx.lock().unwrap();
                 if q.bytes + msg.data.len() <= QUEUE_LIMIT || q.bytes == 0 {
                     let tap = (self.ty == SOCK_DGRAM && ts.log_tap).then(|| msg.data.clone());
@@ -1153,7 +1163,7 @@ impl Kernel {
                 let data = t.proc.mm().read_vec(a[1], a[2].min(IO_MAX) as usize)?;
                 let dest = self.send_dest(t, &sock, a[4], a[5])?;
                 let nonblock = file.nonblock() || a[3] & MSG_DONTWAIT != 0;
-                self.finish_send(t, sock.send(t, data, Vec::new(), dest, nonblock), a[3])
+                self.finish_send(t, &sock, sock.send(t, data, Vec::new(), dest, nonblock), a[3])
             }
             recvfrom => {
                 let (sock, file) = self.sock(t, int(a[0]))?;
@@ -1263,9 +1273,11 @@ impl Kernel {
         }
     }
 
-    fn finish_send(&self, t: &Arc<Thread>, r: Result<usize, i64>, flags: u64) -> Result<i64, i64> {
+    /// A send's result, with the SIGPIPE a stream's EPIPE raises: only unix_stream_sendmsg
+    /// sends one, and unix_dgram_sendmsg, which seqpacket sends go through, never does.
+    fn finish_send(&self, t: &Arc<Thread>, sock: &Socket, r: Result<usize, i64>, flags: u64) -> Result<i64, i64> {
         match r {
-            Err(EPIPE) => {
+            Err(EPIPE) if sock.is_stream() => {
                 if flags & MSG_NOSIGNAL == 0 {
                     self.send_thread_signal(t, SIGPIPE, SigInfo::user(SIGPIPE, t.proc.pid));
                 }
@@ -1390,7 +1402,7 @@ impl Kernel {
         }
         let dest = self.send_dest(t, &sock, name, namelen)?;
         let nonblock = file.nonblock() || flags & MSG_DONTWAIT != 0;
-        self.finish_send(t, sock.send(t, data, fds, dest, nonblock), flags)
+        self.finish_send(t, &sock, sock.send(t, data, fds, dest, nonblock), flags)
     }
 
     fn recvmsg(&self, t: &Thread, fd: i64, msg: u64, flags: u64) -> Result<i64, i64> {

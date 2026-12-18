@@ -32,20 +32,32 @@ struct State {
     res: HashMap<u32, Res>,
     ctx: HashMap<u32, u32>,
     handler: Option<Arc<dyn Fn(Fence) + Send + Sync>>,
-    pub flushed: Vec<u32>,
-    /// (context, resource) of each attach, in order.
-    attaches: Vec<(u32, u32)>,
-    /// Attaches, detaches and context destroys, in order.
-    calls: Vec<(&'static str, u32, u32)>,
-    /// The bytes of guest pages each resource made with pages was given.
+    /// What was done, in order, for the tests. Not kept otherwise: `ZEROEMU_GPU=fake`
+    /// runs whole boots, where it would grow with every frame.
+    #[cfg(test)]
+    history: History,
+    /// The bytes of guest pages each resource alive was given.
     backing: HashMap<u32, u64>,
     /// The context each resource was attached to last, whose pipe the renderer keeps for
     /// it until it is detached from any context or freed.
     pipe_of: HashMap<u32, u32>,
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct History {
+    flushed: Vec<u32>,
+    /// (context, resource) of each attach.
+    attaches: Vec<(u32, u32)>,
+    /// Attaches, detaches and context destroys.
+    calls: Vec<(&'static str, u32, u32)>,
+}
+
 pub struct Fake {
     st: Mutex<State>,
+    /// Called as a detach starts, for tests that catch the kernel in the middle of one.
+    #[cfg(test)]
+    on_detach: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The screen it says Android has, for the DRM mode, though nothing is drawn.
     display: Display,
 }
@@ -57,25 +69,40 @@ impl Fake {
 
     pub fn with_display(display: Display) -> Arc<Fake> {
         Arc::new(Fake {
-            st: Mutex::new(State { res: HashMap::new(), ctx: HashMap::new(), handler: None, flushed: Vec::new(), attaches: Vec::new(), calls: Vec::new(), backing: HashMap::new(), pipe_of: HashMap::new() }),
+            st: Mutex::new(State {
+                res: HashMap::new(),
+                ctx: HashMap::new(),
+                handler: None,
+                #[cfg(test)]
+                history: History::default(),
+                backing: HashMap::new(),
+                pipe_of: HashMap::new(),
+            }),
+            #[cfg(test)]
+            on_detach: Mutex::new(None),
             display,
         })
     }
 
     #[cfg(test)]
     pub fn flushed(&self) -> Vec<u32> {
-        self.st.lock().unwrap().flushed.clone()
+        self.st.lock().unwrap().history.flushed.clone()
     }
 
     #[cfg(test)]
     pub fn attaches(&self) -> Vec<(u32, u32)> {
-        self.st.lock().unwrap().attaches.clone()
+        self.st.lock().unwrap().history.attaches.clone()
     }
 
     /// ("attach" | "detach", context, resource) and ("destroy", context, 0), in order.
     #[cfg(test)]
     pub fn calls(&self) -> Vec<(&'static str, u32, u32)> {
-        self.st.lock().unwrap().calls.clone()
+        self.st.lock().unwrap().history.calls.clone()
+    }
+
+    #[cfg(test)]
+    pub fn on_detach(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_detach.lock().unwrap() = Some(f);
     }
 
     /// The resources alive that still hold this context's pipe.
@@ -137,7 +164,8 @@ impl GpuBackend for Fake {
     fn context_destroy(&self, ctx_id: u32) {
         let mut st = self.st.lock().unwrap();
         st.ctx.remove(&ctx_id);
-        st.calls.push(("destroy", ctx_id, 0));
+        #[cfg(test)]
+        st.history.calls.push(("destroy", ctx_id, 0));
     }
 
     fn submit(&self, ctx_id: u32, _cmds: &[u8], _in_fences: &[u64]) -> Result<(), i64> {
@@ -185,25 +213,39 @@ impl GpuBackend for Fake {
     fn resource_unref(&self, handle: u32, _unmap: bool, _detach: bool) {
         let mut st = self.st.lock().unwrap();
         st.res.remove(&handle);
+        st.backing.remove(&handle);
         st.pipe_of.remove(&handle);
     }
 
-    fn attach_iov(&self, handle: u32, _iov: Iov) -> Result<(), i64> {
-        if self.st.lock().unwrap().res.contains_key(&handle) { Ok(()) } else { Err(22) }
+    fn attach_iov(&self, handle: u32, iov: Iov) -> Result<(), i64> {
+        let mut st = self.st.lock().unwrap();
+        if !st.res.contains_key(&handle) {
+            return Err(22);
+        }
+        st.backing.insert(handle, iov.iter().map(|&(_, n)| n as u64).sum());
+        Ok(())
     }
 
     fn detach_iov(&self, _handle: u32) {}
 
     fn ctx_attach_resource(&self, ctx_id: u32, handle: u32) {
         let mut st = self.st.lock().unwrap();
-        st.attaches.push((ctx_id, handle));
-        st.calls.push(("attach", ctx_id, handle));
+        #[cfg(test)]
+        {
+            st.history.attaches.push((ctx_id, handle));
+            st.history.calls.push(("attach", ctx_id, handle));
+        }
         st.pipe_of.insert(handle, ctx_id);
     }
 
-    fn ctx_detach_resource(&self, ctx_id: u32, handle: u32) {
+    fn ctx_detach_resource(&self, _ctx_id: u32, handle: u32) {
+        #[cfg(test)]
+        if let Some(f) = self.on_detach.lock().unwrap().clone() {
+            f();
+        }
         let mut st = self.st.lock().unwrap();
-        st.calls.push(("detach", ctx_id, handle));
+        #[cfg(test)]
+        st.history.calls.push(("detach", _ctx_id, handle));
         st.pipe_of.remove(&handle);
     }
 
@@ -233,8 +275,9 @@ impl GpuBackend for Fake {
         self.st.lock().unwrap().res.contains_key(&handle).then_some(0)
     }
 
-    fn flush(&self, handle: u32) {
-        self.st.lock().unwrap().flushed.push(handle);
+    fn flush(&self, _handle: u32) {
+        #[cfg(test)]
+        self.st.lock().unwrap().history.flushed.push(_handle);
     }
 
     fn set_fence_handler(&self, handler: Arc<dyn Fn(Fence) + Send + Sync>) {

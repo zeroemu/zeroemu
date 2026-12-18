@@ -40,7 +40,7 @@ struct State {
     /// The bytes of guest pages each resource made with pages was given.
     backing: HashMap<u32, u64>,
     /// The context each resource was attached to last, whose pipe the renderer keeps for
-    /// it until it is detached from that context or freed.
+    /// it until it is detached from any context or freed.
     pipe_of: HashMap<u32, u32>,
 }
 
@@ -204,9 +204,7 @@ impl GpuBackend for Fake {
     fn ctx_detach_resource(&self, ctx_id: u32, handle: u32) {
         let mut st = self.st.lock().unwrap();
         st.calls.push(("detach", ctx_id, handle));
-        if st.pipe_of.get(&handle) == Some(&ctx_id) {
-            st.pipe_of.remove(&handle);
-        }
+        st.pipe_of.remove(&handle);
     }
 
     fn transfer_write(&self, handle: u32, _t: &Transfer) -> Result<(), i64> {

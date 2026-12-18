@@ -319,14 +319,12 @@ impl Resource {
     /// it (virtio_gpu_gem_object_close, drivers/gpu/drm/virtio/virtgpu_gem.c), which a
     /// closing file does for every handle before its context goes (drm_release runs
     /// drm_gem_release before virtio_gpu_driver_postclose). The renderer then lets go
-    /// of the context's pipe if the resource pointed at it
-    /// (VirtioGpuResource::DetachFromContext). Without that, a buffer that outlives the
-    /// process that attached it last (one SurfaceFlinger, the launcher or a task
-    /// snapshot still holds) keeps the dead context's pipe and render thread. That
-    /// thread never exits, and the renderer frees what a context's thread made only once
-    /// the thread is gone (FrameBuffer::cleanupGuestProcess waits for it), on the one
-    /// worker that does so for every context: it would wait for good, and nothing any
-    /// context made after it would be freed (see gpu/gfxstream.rs, `ProcessPipe`).
+    /// of whichever pipe the resource points at, the detached context's or not
+    /// (VirtioGpuResource::DetachFromContext clears it every time). Without a detach, a
+    /// buffer that outlives the process that attached it last (one SurfaceFlinger, the
+    /// launcher or a task snapshot still holds) keeps the dead context's pipe, and with
+    /// it that context's render thread, which the renderer waits for before it frees
+    /// what the context made (FrameBuffer::cleanupGuestProcess).
     fn detach(&self, ctx: u32) {
         if ctx == 0 {
             return;
@@ -335,11 +333,9 @@ impl Resource {
         let Some(i) = a.ctxs.iter().position(|&c| c == ctx) else { return };
         a.ctxs.swap_remove(i);
         self.gpu.ctx_detach_resource(ctx, self.id);
-        if a.last == ctx {
-            // The renderer points it at no pipe now, so the next attach must be made
-            // whichever context makes it.
-            a.last = 0;
-        }
+        // The renderer points it at no pipe now, even if another context attached it
+        // last, so the next attach must be made whichever context makes it.
+        a.last = 0;
     }
 
     fn host_mem(self: &Arc<Self>) -> Result<Arc<DevMem>, i64> {

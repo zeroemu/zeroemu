@@ -819,9 +819,9 @@ impl GpuBackend for Gfxstream {
 
     fn ctx_detach_resource(&self, ctx_id: u32, handle: u32) {
         self.for_resource(handle, || unsafe { (self.api.ctx_detach)(ctx_id as i32, handle as i32) });
-        if let Some(p) = self.pipes.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&handle)
-            && p.ctx == ctx_id
-        {
+        // The renderer drops the resource's pipe on any detach, whichever context
+        // attached it last (VirtioGpuResource::DetachFromContext).
+        if let Some(p) = self.pipes.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&handle) {
             p.ctx = 0;
         }
     }

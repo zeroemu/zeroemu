@@ -1369,8 +1369,12 @@ fn virt_res_create(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let (handle, _) = o.gems.lock().unwrap().insert(res);
     wu32(&mut b, 40, handle);
     wu32(&mut b, 44, id);
+    // Linux writes back only the two handles (virtio_gpu_resource_create_ioctl). The size
+    // is the object's, never less than the guest asked, which gfxstream's guest library
+    // maps (LinuxVirtGpuDevice::createResource). The stride is left as the guest gave it:
+    // neither that library nor minigbm reads it back, and one row's bytes don't describe
+    // a planar format.
     wu32(&mut b, 48, size as u32);
-    wu32(&mut b, 52, width.saturating_mul(bytes_per_pixel(args.format)));
     store(io, arg, &b)?;
     Ok(0)
 }
@@ -2558,6 +2562,29 @@ mod tests {
         assert_eq!(yv12, 98_304u32.next_multiple_of(page));
         let (_, _, p010) = try_res_create(&f, &mut m, 314, 0, 16, 256, 0).unwrap();
         assert_eq!(p010, 12288u32.next_multiple_of(page));
+    }
+
+    /// RESOURCE_CREATE's reply leaves the stride as the guest gave it, as Linux does, and
+    /// gives the size the object has: a 1080p NV12 frame with its 1,920-byte luma rows was
+    /// told rows of 7,680 bytes, which times its height is more than it has, and a packed
+    /// buffer made as minigbm makes one, with no stride, was told one.
+    #[test]
+    fn resource_create_leaves_the_stride_and_gives_the_size() {
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let (f, _) = render_with_context(&dev, &mut m);
+        let page = crate::mm::program_page_size() as u32;
+        let create = |m: &mut Mem, format: u32, width: u32, height: u32, size: u32, stride: u32| {
+            m.buf[..56].fill(0);
+            for (at, v) in [(4, format), (12, width), (16, height), (48, size), (52, stride)] {
+                wu32(&mut m.buf, at, v);
+            }
+            ioctl(&f, ioc(3, 0x44, 56), 0, m).unwrap();
+            (ru32(&m.buf, 48), ru32(&m.buf, 52))
+        };
+        assert_eq!(create(&mut m, 166, 1920, 1080, 3_110_400, 1920), (3_110_400u32.next_multiple_of(page), 1920));
+        assert_eq!(create(&mut m, 67, 64, 64, 0, 0), ((64 * 64 * 4u32).next_multiple_of(page), 0));
     }
 
     /// RESOURCE_CREATE refuses a size its 32-bit reply can't give, as 4 GiB would read as 0.

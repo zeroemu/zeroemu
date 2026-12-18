@@ -271,6 +271,10 @@ struct Resource {
     guest: Mutex<Option<Arc<crate::mm::SharedObject>>>,
     /// Its guest pages are made on first use (see `guest_pages`).
     lazy: bool,
+    /// The width, height, and depth times array size of the image a resource made with
+    /// RESOURCE_CREATE other than a pipe was declared as, which its transfers stay in (see
+    /// `virt_transfer`). None for a pipe, a blob or a dumb buffer.
+    image: Option<(u32, u32, u64)>,
     mapped: Mutex<Weak<DevMem>>,
     mapped_once: AtomicBool,
     /// Behind an Arc of its own, so that `stats` can read it without holding the
@@ -1238,9 +1242,10 @@ fn guest_backing(phys: &Arc<PhysMem>, size: u64) -> Result<(Arc<crate::mm::Share
     Ok((obj, iov))
 }
 
-/// `ctx` is the context it was created attached to, if any.
+/// `ctx` is the context it was created attached to, if any; `image` its declared image
+/// (see `Resource::image`).
 /// A resource with neither guest pages nor host memory gets its guest pages on first use.
-fn new_res(dev: &Device, id: u32, size: u64, blob_mem: u32, guest: Option<Arc<crate::mm::SharedObject>>, ctx: u32) -> Arc<Resource> {
+fn new_res(dev: &Device, id: u32, size: u64, blob_mem: u32, guest: Option<Arc<crate::mm::SharedObject>>, ctx: u32, image: Option<(u32, u32, u64)>) -> Arc<Resource> {
     RES_ALIVE.fetch_add(1, Ordering::Relaxed);
     RES_BYTES.fetch_add(size, Ordering::Relaxed);
     Arc::new(Resource {
@@ -1248,6 +1253,7 @@ fn new_res(dev: &Device, id: u32, size: u64, blob_mem: u32, guest: Option<Arc<cr
         size,
         blob_mem,
         lazy: guest.is_none() && blob_mem == 0,
+        image,
         guest: Mutex::new(guest),
         mapped: Mutex::new(Weak::new()),
         mapped_once: AtomicBool::new(false),
@@ -1358,7 +1364,7 @@ fn virt_res_create(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     // Opening a handle attaches the object to the file's context (drm_gem_handle_create).
     let ctx = o.st.lock().unwrap().ctx;
     o.dev.gpu.resource_create(&args, iov, ctx)?;
-    let res = new_res(&o.dev, id, size, 0, guest, ctx);
+    let res = new_res(&o.dev, id, size, 0, guest, ctx, (!pipe).then_some((width, height, depth as u64 * array as u64)));
     o.dev.track_res(&res);
     let (handle, _) = o.gems.lock().unwrap().insert(res);
     wu32(&mut b, 40, handle);
@@ -1399,7 +1405,7 @@ fn virt_create_blob(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let blob = Blob { blob_mem: mem, blob_flags: flags, blob_id, size };
     // Host blobs have no guest pages.
     o.dev.gpu.resource_create_blob(ctx, id, &blob, iov, &cmd)?;
-    let res = new_res(&o.dev, id, size, mem, guest, ctx);
+    let res = new_res(&o.dev, id, size, mem, guest, ctx, None);
     o.dev.track_res(&res);
     let (handle, _) = o.gems.lock().unwrap().insert(res);
     wu32(&mut b, 8, handle);
@@ -1452,6 +1458,16 @@ fn virt_transfer(o: &Open, cmd: u64, arg: u64, io: &mut dyn Io) -> Result<i64, i
     // (TransferWithIov). No transfer the guest means goes past the resource: a row of
     // any resource is at most its size.
     if t.bx.x as u64 + t.bx.w as u64 > gem.res.size {
+        return Err(EINVAL);
+    }
+    // A transfer of a resource made as an image also stays in the image. The renderer
+    // checks the first row against the height, and the last row's end only against its
+    // copy of the guest pages (TransferWithIov), which the guest's size can make larger
+    // than the image, so a box past the last row would otherwise be taken. Linux leaves it
+    // to the host. Level 0's image, as a smaller level's box is within it.
+    if let Some((width, height, layers)) = gem.res.image
+        && (t.bx.x as u64 + t.bx.w as u64 > width as u64 || t.bx.y as u64 + t.bx.h as u64 > height as u64 || t.bx.z as u64 + t.bx.d as u64 > layers)
+    {
         return Err(EINVAL);
     }
     if gem.res.lazy {
@@ -1943,7 +1959,7 @@ fn mode_create_dumb(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
         flags: 0,
     };
     o.dev.gpu.resource_create(&args, iov, 0)?;
-    let res = new_res(&o.dev, id, size, 0, Some(guest), 0);
+    let res = new_res(&o.dev, id, size, 0, Some(guest), 0, None);
     o.dev.track_res(&res);
     let (handle, _) = o.gems.lock().unwrap().insert(res);
     wu32(&mut b, 16, handle);
@@ -2343,7 +2359,7 @@ mod tests {
         // Made attached to context 1, then imported by 2 every frame, once by 3 (which
         // then dies), and again by 2. The renderer must see 2 attach it after 3 did, or
         // it keeps 3's pipe alive.
-        let res = new_res(&dev, 5, 4096, 0, None, 1);
+        let res = new_res(&dev, 5, 4096, 0, None, 1, None);
         for ctx in [1, 2, 2, 2, 3, 2, 2, 0] {
             res.attach(ctx);
         }
@@ -2488,6 +2504,37 @@ mod tests {
         // renderer's own check of a pipe read passes.
         assert_eq!(transfer(&f, &mut m, pipe, false, 0xffff_fff8, 16), Err(EINVAL));
         assert_eq!(transfer(&f, &mut m, pipe, true, (1 << 20) - 8, 16), Err(EINVAL));
+    }
+
+    /// A transfer stays in the image the resource was declared as, whatever size the guest
+    /// backed it with: the renderer checks only a transfer's first row against the height,
+    /// and its end against the backing, so two rows from the last of a 64x64 image with 64
+    /// KiB behind it went through.
+    #[test]
+    fn a_transfer_past_the_declared_image_is_refused() {
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let (f, _) = render_with_context(&dev, &mut m);
+        let (img, img_id, size) = try_res_create(&f, &mut m, 67, 0, 64, 64, 1 << 16).unwrap();
+        assert_eq!(size, 1 << 16);
+        let xfer = |m: &mut Mem, handle: u32, (x, y, z): (u32, u32, u32), (w, h, d): (u32, u32, u32)| {
+            m.buf[..48].fill(0);
+            for (at, v) in [(0, handle), (4, x), (8, y), (12, z), (16, w), (20, h), (24, d)] {
+                wu32(&mut m.buf, at, v);
+            }
+            ioctl(&f, ioc(1, 0x47, 48), 0, m)
+        };
+        assert_eq!(xfer(&mut m, img, (0, 62, 0), (64, 2, 1)), Ok(0));
+        assert_eq!(xfer(&mut m, img, (0, 63, 0), (64, 2, 1)), Err(EINVAL));
+        assert_eq!(xfer(&mut m, img, (1, 0, 0), (64, 1, 1)), Err(EINVAL));
+        assert_eq!(xfer(&mut m, img, (0, 0, 1), (64, 1, 1)), Err(EINVAL));
+        assert_eq!(xfer(&mut m, img, (0, u32::MAX, 0), (64, 2, 1)), Err(EINVAL));
+        // A box the guest pages couldn't take is refused before any are made.
+        let (lazy, lazy_id, _) = try_res_create(&f, &mut m, 67, 0, 64, 64, 1 << 16).unwrap();
+        assert_eq!(xfer(&mut m, lazy, (0, 64, 0), (64, 1, 1)), Err(EINVAL));
+        assert_eq!(fake.backing_of(lazy_id), None);
+        assert_eq!(fake.backing_of(img_id), Some(1 << 16));
     }
 
     /// The YUV formats are as big as the renderer lays them out (GetTransferSize): a

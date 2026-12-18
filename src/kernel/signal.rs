@@ -330,6 +330,23 @@ impl Thread {
     }
 
     pub(super) fn has_deliverable_signal(&self) -> bool {
+        // One queued while blocked may be ignored now: it interrupts nothing
+        // (deliver_signals drops it). The root process is always pid 1.
+        self.any_unblocked_pending(|s, act| !ignored(act, s, self.proc.pid == 1))
+    }
+
+    /// Whether a signal it doesn't block is pending whose action ends the process: one
+    /// left to a default that terminates or dumps core (sig_fatal, include/linux/signal.h),
+    /// and never for the root process, which deliver_signals lets live. Linux makes such
+    /// a signal a group exit when it is sent (complete_signal, kernel/signal.c); here that
+    /// happens when the thread delivers it, so a wait that no other signal ends must end
+    /// for this one, or the process lives on while the wait lasts.
+    pub(super) fn fatal_signal_pending(&self) -> bool {
+        self.proc.pid != 1 && self.any_unblocked_pending(|s, act| act.handler == SIG_DFL && !ignored(act, s, false))
+    }
+
+    /// Whether a pending signal it doesn't block passes `f`, given its action.
+    fn any_unblocked_pending(&self, f: impl Fn(u32, &SigAction) -> bool) -> bool {
         if !self.unblocked_pending() {
             return false;
         }
@@ -342,10 +359,8 @@ impl Thread {
         if sigs.is_empty() {
             return false;
         }
-        // One queued while blocked may be ignored now: it interrupts nothing
-        // (deliver_signals drops it). The root process is always pid 1.
         let actions = self.proc.sig.lock().unwrap();
-        sigs.into_iter().any(|s| !ignored(&actions.get(s), s, self.proc.pid == 1))
+        sigs.into_iter().any(|s| f(s, &actions.get(s)))
     }
 
     /// The lowest pending signal in `set` (this thread's first), dequeued.

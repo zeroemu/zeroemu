@@ -55,6 +55,8 @@ typedef unsigned int u32;
 #define NR_epoll_ctl 21
 #define NR_epoll_pwait 22
 #define NR_shutdown 210
+#define NR_sendfile 71
+#define NR_copy_file_range 285
 
 #define BINDER_WRITE_READ 0xc0306201
 #define BINDER_SET_CONTEXT_MGR 0x40046207
@@ -548,6 +550,22 @@ static void interruptible(void) {
     sys(NR_rt_sigaction, 14 /* SIGALRM */, act, 0, 8);
     sys(NR_rt_sigaction, 13 /* SIGPIPE */, act, 0, 8);
 }
+static i64 now_ms(void) { i64 ts[2]; sys(NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, ts); return ts[0] * 1000 + ts[1] / 1000000; }
+// A blocked socket send sleeps at most two seconds before it looks again whatever
+// happens (IDLE, the fallback of unix.rs's wait_or_give_up), so a return that only took
+// that long says nothing of a wake: a woken one must come well inside it.
+#define WOKEN_MS 500
+// Whether thread `tid` (ctid[k]) is in a syscall, as /proc says, and still is after long
+// enough to have got from its entry to its wait. zeroemu shows nothing of the wait itself:
+// /proc says S from the syscall's entry, and nothing else a guest can see tells a
+// thread asleep from one about to be. With the margin, a wake that never comes leaves the
+// thread for most of WOKEN_MS's fallback, and one that came too early to test the wake
+// shows as a pass, never as a failure.
+static int settled(i64 tid, int k) {
+    if (!in_call(tid, k)) return 0;
+    nap_ms(100);
+    return in_call(tid, k);
+}
 
 // A splice out of a pipe into a socket that waits for room, on ctid[0], and another reader
 // of that pipe, on ctid[1]: a read, or a splice into another pipe.
@@ -700,16 +718,18 @@ static i64 send_after_shut_rd(void) {
     full_socket(s, 0);
     send_fd = s[0], ctid[0] = 1;
     i64 sender = spawn(stacks[0] + 16384, blocked_send, 0, &ctid[0]);
-    if (!in_call(sender, 0)) return 1;
+    if (!settled(sender, 0)) return 1;
+    i64 t0 = now_ms();
     sys(NR_shutdown, s[1], 0 /* SHUT_RD */);
-    if (!gone_in(0, 1, 2000) || send_n != -32) return 2;
+    if (!gone_in(0, 1, 2000) || send_n != -32 || now_ms() - t0 > WOKEN_MS) return 2;
     // One that put a byte in first.
     int full = full_socket(t, 1);
     send_fd = t[0], send_n = 99, ctid[0] = 1;
-    spawn(stacks[0] + 16384, blocked_send, 0, &ctid[0]);
-    if (!pending_reaches(t[1], full, 2000)) return 3;
+    sender = spawn(stacks[0] + 16384, blocked_send, 0, &ctid[0]);
+    if (!pending_reaches(t[1], full, 2000) || !settled(sender, 0)) return 3;
+    t0 = now_ms();
     sys(NR_shutdown, t[1], 0);
-    if (!gone_in(0, 1, 2000) || send_n != 1) return 4;
+    if (!gone_in(0, 1, 2000) || send_n != 1 || now_ms() - t0 > WOKEN_MS) return 4;
     // One that starts after it, with room: EPIPE and SIGPIPE.
     static char b[100];
     sys(NR_read, s[1], b, sizeof b);
@@ -723,9 +743,10 @@ static i64 splice_after_shut_rd(void) {
     sys(NR_pipe2, p, 0);
     sys(NR_write, p[1], "0123456789", 10);
     i64 holder = start_holder(p[0], s[0], 10);
-    if (!in_call(holder, 0)) return 1;
+    if (!settled(holder, 0)) return 1;
+    i64 t0 = now_ms();
     sys(NR_shutdown, s[1], 0 /* SHUT_RD */);
-    if (!gone_in(0, 1, 2000) || held_n != -32) return 2;
+    if (!gone_in(0, 1, 2000) || held_n != -32 || now_ms() - t0 > WOKEN_MS) return 2;
     char got[16];
     set_nonblock(p[0], 1);
     return sys(NR_read, p[0], got, sizeof got) == 10 && seq(got, "0123456789", 10) ? 0 : 3;
@@ -757,6 +778,155 @@ static i64 splice_outlives_reader(void) {
     // The next one finds no reader: EPIPE, and a SIGPIPE.
     sys(NR_write, s[0], "x", 1);
     return sys(NR_splice, s[1], 0, p[1], 0, 1, 0) == -32 && handled == 1 ? 0 : 3;
+}
+
+// A second blocked sender, a write, on ctid[2].
+static volatile i64 send2_n = 99;
+static volatile int send2_fd;
+static void blocked_send2(void *arg) { (void)arg; static char b[100]; send2_n = sys(NR_write, send2_fd, b, sizeof b); }
+static i64 start_sender(int fd) {
+    send2_fd = fd, send2_n = 99, ctid[2] = 1;
+    return spawn(stacks[2] + 16384, blocked_send2, 0, &ctid[2]);
+}
+
+// A write and a splice, both waiting for room in a unix stream, and then the stream's other
+// end is closed (`shut` < 0) or this end shuts down writing (`shut` == SHUT_WR): both are
+// EPIPE, at once, and the splice leaves its pipe's bytes for a reader. Closing frees the
+// other end's socket (unix_release_sock: SOCK_DEAD, and SEND_SHUTDOWN for the survivor),
+// whoever holds it, and sock_alloc_send_pskb and unix_stream_sendmsg look at both on every
+// pass. Each sender held the closed socket, which counted as open while two of them did;
+// and a sender looked only at the peer's shutdown, never at its own.
+static i64 senders_end(int shut) {
+    interruptible();
+    int s[2], p[2];
+    full_socket(s, 0);
+    sys(NR_pipe2, p, 0);
+    sys(NR_write, p[1], "0123456789", 10);
+    i64 holder = start_holder(p[0], s[0], 10);
+    i64 writer = start_sender(s[0]);
+    if (!settled(holder, 0) || !settled(writer, 2)) return 1;
+    i64 t0 = now_ms();
+    if (shut < 0) sys(NR_close, s[1]);
+    else sys(NR_shutdown, s[0], shut);
+    if (!gone_in(0, 1, 2000) || !gone_in(2, 3, 2000)) return 2;
+    if (now_ms() - t0 > WOKEN_MS) return 3;
+    if (held_n != -32 || send2_n != -32) return 4;
+    char got[16];
+    set_nonblock(p[0], 1);
+    return sys(NR_read, p[0], got, sizeof got) == 10 && seq(got, "0123456789", 10) ? 0 : 5;
+}
+static i64 close_ends_senders(void) { return senders_end(-1); }
+static i64 shut_wr_ends_senders(void) { return senders_end(1 /* SHUT_WR */); }
+
+// Whether process `pid` is in a syscall, as /proc/<pid>/stat says, within two seconds.
+static int proc_in_call(i64 pid) {
+    char path[48];
+    num_path(path, "/proc/", pid, "/stat");
+    for (int ms = 0; ms < 2000; ms++) {
+        i64 fd = sys(NR_openat, -100, path, 0, 0);
+        i64 n = fd < 0 ? -1 : sys(NR_read, fd, pbuf, sizeof pbuf - 1);
+        sys(NR_close, fd);
+        char *p = pbuf;
+        if (n > 0) {
+            pbuf[n] = 0;
+            while (*p && *p != ')') p++;
+            if (*p && p[1] == ' ' && p[2] == 'S') return 1;
+        }
+        nap_ms(1);
+    }
+    return 0;
+}
+// And still is a while later, not having exited (as settled).
+static int proc_settled(i64 pid) {
+    int st;
+    if (!proc_in_call(pid)) return 0;
+    nap_ms(100);
+    return proc_in_call(pid) && sys(NR_wait4, pid, &st, 1 /* WNOHANG */, 0) == 0;
+}
+// Its wait status within `ms`, or -1 (and then it is killed).
+static i64 exits_within(i64 pid, i64 ms) {
+    int st = 0;
+    for (i64 t0 = now_ms(); now_ms() - t0 < ms; nap_ms(5))
+        if (sys(NR_wait4, pid, &st, 1 /* WNOHANG */, 0) == pid) return st;
+    sys(NR_kill, pid, 9);
+    sys(NR_wait4, pid, &st, 0, 0);
+    return -1;
+}
+
+// A process whose only thread waits to read a pipe that another process's splice holds ends
+// when sent a signal whose default action ends it, while the splice still holds the pipe.
+// A caught signal doesn't end that wait: the read then gets the bytes, and the handler
+// runs after it. The wait looked only at whether the thread was dying, and zeroemu starts
+// the group exit for SIGTERM only when the thread delivers it.
+static void caught_usr1(void) {
+    i64 act[4] = {(i64)handler, 0, 0, 0}; // no SA_RESTART: a wait it ended would be EINTR
+    sys(NR_rt_sigaction, 10 /* SIGUSR1 */, act, 0, 8);
+}
+static i64 fatal_ends_held_wait(void) {
+    interruptible();
+    int s[2], p[2];
+    int full = full_socket(s, 1);
+    sys(NR_pipe2, p, 0);
+    static char pat[100], got[128];
+    for (int i = 0; i < 100; i++) pat[i] = (char)('A' + i % 26);
+    sys(NR_write, p[1], pat, sizeof pat);
+    i64 holder = start_holder(p[0], s[0], sizeof pat);
+    if (!pending_reaches(s[1], full, 2000)) return 1; // in its write, holding the pipe
+    i64 c = fork_();
+    if (c == 0) sys(NR_exit_group, sys(NR_read, p[0], got, sizeof got) == 99 ? 0 : 1);
+    if (!proc_settled(c)) return 2;
+    sys(NR_kill, c, 15 /* SIGTERM */);
+    i64 st = exits_within(c, 1000);
+    if (st < 0 || (st & 0x7f) != 15) return 3;
+    if (!ctid[0] || pending(s[1]) != full) return 4; // the splice still holds the pipe
+    c = fork_();
+    if (c == 0) {
+        caught_usr1();
+        handled = 0;
+        i64 n = sys(NR_read, p[0], got, sizeof got);
+        sys(NR_exit_group, n == 99 && seq(got, pat + 1, 99) && handled == 1 ? 0 : 1);
+    }
+    if (!proc_settled(c)) return 5;
+    sys(NR_kill, c, 10 /* SIGUSR1 */);
+    int ws;
+    nap_ms(300);
+    if (sys(NR_wait4, c, &ws, 1 /* WNOHANG */, 0) != 0) return 6; // still waiting
+    sys(NR_tkill, holder, 14); // the splice lets go, its socket having taken one byte
+    if (!gone_in(0, 1, 2000) || held_n != 1) return 7;
+    return exits_within(c, 2000) == 0 ? 0 : 8;
+}
+
+// A pipe-to-pipe splice prepares both pipes before it waits for their locks
+// (splice_pipe_to_pipe: ipipe_prep, opipe_prep, then pipe_double_lock), and the input,
+// held by a splice out of it, still has its bytes: with the output full, SPLICE_F_NONBLOCK
+// is EAGAIN at once, and a blocking one waits for room as a signal may end. Once the output
+// has room, it waits for the hold and then moves what the holder's output didn't take. It
+// waited for the hold first, as no signal ends that wait.
+static i64 held_input_full_output(void) {
+    interruptible();
+    int s[2], a[2], b[2];
+    int full = full_socket(s, 1);
+    sys(NR_pipe2, a, 0);
+    sys(NR_pipe2, b, 0);
+    static char pat[100], got[65536];
+    for (int i = 0; i < 100; i++) pat[i] = (char)('a' + i % 26);
+    sys(NR_write, a[1], pat, sizeof pat);
+    fill_pipe(b[1]);
+    i64 holder = start_holder(a[0], s[0], sizeof pat);
+    if (!pending_reaches(s[1], full, 2000)) return 1; // in its write, holding `a`
+    i64 t0 = now_ms();
+    if (splice_nowait(a[0], 0, b[1], 0, sizeof pat, 2 /* SPLICE_F_NONBLOCK */) != -11 || now_ms() - t0 > 200) return 2;
+    if (splice_nowait(a[0], 0, b[1], 0, sizeof pat, 0) != -4) return 3; // the timer's signal
+    set_nonblock(b[0], 1);
+    while (sys(NR_read, b[0], got, sizeof got) > 0) {}
+    set_nonblock(b[0], 0);
+    i64 other = start_other(a[0], b[1], sizeof pat, 1);
+    if (!in_call(other, 1) || gone_in(1, 2, 300)) return 4; // waits for the hold
+    sys(NR_tkill, holder, 14);
+    if (!gone_in(0, 1, 2000) || held_n != 1) return 5;
+    if (!gone_in(1, 2, 2000) || other_n != 99) return 6;
+    set_nonblock(b[0], 1);
+    return sys(NR_read, b[0], got, sizeof got) == 99 && seq(got, pat + 1, 99) ? 0 : 7;
 }
 
 // Run in a child each, as they hang where they fail.
@@ -930,6 +1100,43 @@ __attribute__((noinline)) static void splice_checks(void) {
     check(dir >= 0 && splice_nowait(dir, 0, dp[1], 0, 16, 0) == -22 && pending(dp[0]) == 0, "splice from a directory is EINVAL");
     sys(NR_close, dir); sys(NR_close, dp[0]); sys(NR_close, dp[1]);
 
+    // sendfile can't read a pipe: do_sendfile reads through do_splice_read, EINVAL for a
+    // file with no splice_read, which pipes haven't, and an offset is ESPIPE first. Nor is
+    // a pipe either end of copy_file_range, which takes regular files only
+    // (generic_file_rw_checks). Both took the pipe's hold and then waited in their write
+    // into the same full pipe for readers that waited for that hold.
+    int fp[2];
+    sys(NR_pipe2, fp, 0);
+    fill_pipe(fp[1]);
+    i64 fpn = pending(fp[0]);
+    i64 itv[4] = {0, 0, 0, 300000}, none[4] = {0, 0, 0, 0};
+    sys(NR_setitimer, 0, itv, 0); // what waits shows as EINTR
+    i64 sf_self = sys(NR_sendfile, fp[1], fp[0], 0, 1);
+    sys(NR_setitimer, 0, itv, 0);
+    i64 cfr_self = sys(NR_copy_file_range, fp[0], 0, fp[1], 0, 1, 0);
+    sys(NR_setitimer, 0, none, 0);
+    check(sf_self == -22 && pending(fp[0]) == fpn, "sendfile from a pipe, even into itself full, is EINVAL at once");
+    zero = 0;
+    check(sys(NR_sendfile, m, fp[0], &zero, 1) == -29, "and with an offset, ESPIPE");
+    check(cfr_self == -22 && sys(NR_copy_file_range, fp[0], 0, m, 0, 1, 0) == -22 && sys(NR_copy_file_range, m, 0, fp[1], 0, 1, 0) == -22 &&
+              pending(fp[0]) == fpn,
+          "copy_file_range with a pipe at either end is EINVAL at once");
+    sys(NR_close, fp[0]); sys(NR_close, fp[1]);
+    // From a file into a pipe and into a socket, and between files, they still copy.
+    int sf = (int)sys(NR_memfd_create, "sendfile", 0), sf2 = (int)sys(NR_memfd_create, "copied", 0), sp[2], ss[2];
+    sys(NR_write, sf, "sendfile", 8);
+    sys(NR_pipe2, sp, 0);
+    sys(NR_socketpair, 1, 1, 0, ss);
+    i64 o1 = 0, o2 = 0, o3 = 0, o4 = 0;
+    char sgot[8];
+    check(sys(NR_sendfile, sp[1], sf, &o1, 8) == 8 && o1 == 8 && sys(NR_read, sp[0], sgot, 8) == 8 && seq(sgot, "sendfile", 8),
+          "sendfile from a file into a pipe still copies");
+    check(sys(NR_sendfile, ss[0], sf, &o2, 8) == 8 && sys(NR_read, ss[1], sgot, 8) == 8 && seq(sgot, "sendfile", 8),
+          "and into a socket");
+    check(sys(NR_copy_file_range, sf, &o3, sf2, &o4, 8, 0) == 8 && sys(NR_pread64, sf2, sgot, 8, 0) == 8 && seq(sgot, "sendfile", 8),
+          "and copy_file_range between files");
+    sys(NR_close, sf); sys(NR_close, sf2); sys(NR_close, sp[0]); sys(NR_close, sp[1]); sys(NR_close, ss[0]); sys(NR_close, ss[1]);
+
     sys(NR_close, q[0]); sys(NR_close, q[1]);
     sys(NR_close, full[0]); sys(NR_close, full[1]);
     sys(NR_close, sv[0]); sys(NR_close, sv[1]);
@@ -951,6 +1158,10 @@ __attribute__((noinline)) static void splice_checks(void) {
     check(within(send_after_shut_rd, 5000), "a send to a unix stream whose peer shut down reading is EPIPE, waiting or not, or what it queued");
     check(within(splice_after_shut_rd, 3000), "and so is a splice waiting there, which leaves its pipe's bytes for a reader");
     check(within(splice_outlives_reader, 3000), "a splice that found the pipe's reader puts its bytes in the pipe though the reader closes meanwhile, with no SIGPIPE");
+    check(within(close_ends_senders, 5000), "closing a unix stream ends a write and a splice both waiting to send to it, with EPIPE, and the splice leaves its pipe's bytes");
+    check(within(shut_wr_ends_senders, 5000), "and so does another thread shutting the sending end down for writing");
+    check(within(fatal_ends_held_wait, 8000), "a process waiting to read a pipe another's splice holds dies of SIGTERM, and a caught signal doesn't end that wait");
+    check(within(held_input_full_output, 5000), "a pipe-to-pipe splice from a held input into a full pipe is EAGAIN at once with SPLICE_F_NONBLOCK, interruptible without");
 }
 
 // fstat of a device fd describes the node it was opened from: its device, inode and

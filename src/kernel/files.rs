@@ -259,11 +259,15 @@ struct Entry {
     cloexec: bool,
 }
 
-/// The open file description is gone: so are its OFD and flock locks, and
-/// a written file's watchers hear IN_CLOSE_WRITE.
+/// The open file description is gone: so are its OFD and flock locks, a written
+/// file's watchers hear IN_CLOSE_WRITE, and a unix socket is closed (unix_release),
+/// whoever else still holds the socket itself.
 impl Drop for File {
     fn drop(&mut self) {
         super::locks::LOCKS.release(super::locks::Owner::File(self as *const File as usize));
+        if let Kind::Socket(s) = &self.kind {
+            s.release();
+        }
         if let Kind::Mem(m) = &self.kind
             && m.writable
             && let Some(n) = &m.node
@@ -484,13 +488,17 @@ impl Pipe {
 
     /// One wait for a splice out of the pipe to let go of its read side (Held), as for
     /// pipe->mutex, which pipe_read and the splices take with mutex_lock: no signal
-    /// ends that wait, so none ends this one, and a nonblocking caller waits too. Only
-    /// dying does. The holder lets go once its output has written or failed, and a
-    /// signal to the holder ends its output's wait. The caller looks again after each.
+    /// ends that wait, so no caught, ignored or blocked one ends this one, and a
+    /// nonblocking caller waits too. Dying does, and so does a pending signal whose
+    /// default action ends the process, which Linux would have made a group exit when it
+    /// was sent (complete_signal) but which ends the group here only once this thread
+    /// delivers it: what the call returns then never reaches the program. The holder
+    /// lets go once its output has written or failed, and a signal to the holder ends
+    /// its output's wait. The caller looks again after each.
     fn wait_held<'a>(
         &'a self, t: &Thread, st: std::sync::MutexGuard<'a, PipeState>, yielded: &mut bool,
     ) -> Result<std::sync::MutexGuard<'a, PipeState>, i64> {
-        if t.dying.load(Ordering::Acquire) {
+        if t.dying.load(Ordering::Acquire) || t.fatal_signal_pending() {
             return Err(ERESTARTSYS);
         }
         if !*yielded {
@@ -624,10 +632,13 @@ impl Pipe {
     /// It waits as ipipe_prep and opipe_prep do: for input while the input is empty and
     /// has writers, then for room while the output is full and has readers. EPIPE
     /// (for the caller to signal) when the output has no readers, before the input's end.
-    /// An input whose read side a splice out of it holds is waited for first, as
-    /// pipe_double_lock waits for its mutex: the bytes that splice's output doesn't take
-    /// are still the input's, so it is never empty for want of them. The output may be
-    /// held by a splice out of it: this only adds behind, as a write does.
+    /// An input whose read side a splice out of it holds is waited for only once the move
+    /// could go ahead, as pipe_double_lock waits for its mutex after ipipe_prep and
+    /// opipe_prep, which look without the input's: those see the held bytes, which are
+    /// still the input's, so a full output is EAGAIN under SPLICE_F_NONBLOCK, or waited
+    /// for as a signal may end, whoever has the input. Both pipes are looked at again
+    /// once the hold ends. The output may be held by a splice out of it: this only adds
+    /// behind, as a write does.
     fn splice_to(&self, out: &Pipe, t: &Thread, max: usize, nonblock: bool) -> Result<usize, i64> {
         debug_assert!(!std::ptr::eq(self, out), "the caller refuses a pipe into itself");
         let mut yielded = false;
@@ -639,11 +650,6 @@ impl Pipe {
                 let o = out.st.lock().unwrap();
                 (self.st.lock().unwrap(), o)
             };
-            if i.held {
-                drop(o);
-                drop(self.wait_held(t, i, &mut yielded)?);
-                continue;
-            }
             let wait_on = if i.buf.is_empty() && i.writers > 0 {
                 Some(self)
             } else if o.room() == 0 && o.readers > 0 {
@@ -654,6 +660,11 @@ impl Pipe {
             let Some(p) = wait_on else {
                 if o.readers == 0 {
                     return Err(EPIPE);
+                }
+                if i.held {
+                    drop(o);
+                    drop(self.wait_held(t, i, &mut yielded)?);
+                    continue;
                 }
                 let n = max.min(i.buf.len()).min(o.room());
                 if n == 0 {
@@ -1354,6 +1365,14 @@ impl Kernel {
                     return Err(EINVAL);
                 }
                 let input = t.files().get(in_fd)?;
+                // A pipe can't be read from: do_sendfile reads with do_splice_read, which is
+                // EINVAL for a file with no splice_read, and pipefifo_fops has none. With an
+                // offset it is ESPIPE first, as a pipe has no FMODE_PREAD. Either before
+                // anything is held or waited for, so that only splice holds a pipe's read
+                // side. Linux waits for room in an output pipe before it finds the EINVAL.
+                if matches!(&input.kind, Kind::Pipe(end) if !end.write) {
+                    return Err(if off != 0 { ESPIPE } else if may_write(&out) { EINVAL } else { EBADF });
+                }
                 let at = if off == 0 { None } else { Some(t.proc.mm().read_u64(off)?) };
                 self.copy_between(t, &input, at, &out, None, count, off, false, None)
             }
@@ -1463,6 +1482,13 @@ impl Kernel {
                 let to = if out_off == 0 { None } else { Some(t.proc.mm().read_u64(out_off)?) };
                 let input = t.files().get(int(a[0]))?;
                 let output = t.files().get(int(a[2]))?;
+                // Regular files only, a pipe at either end being EINVAL before access is
+                // looked at (generic_file_rw_checks), and before anything is held or waited
+                // for: a copy from a full pipe into itself would wait in its write for
+                // readers that wait for its own hold.
+                if pipe_of(&input).is_some() || pipe_of(&output).is_some() {
+                    return Err(EINVAL);
+                }
                 let n = self.copy_between(t, &input, at, &output, to, a[4], in_off, false, None)?;
                 if let Some(o) = to {
                     t.proc.mm().write_u64(out_off, o + n as u64)?;
@@ -2882,8 +2908,9 @@ impl Kernel {
         }
         // Reading moves the input's position; note where it was, for a short write.
         let start = if at.is_none() { file_pos(input) } else { None };
-        // From a pipe, the output writes a copy while the bytes stay in the pipe, its
-        // read side held, and only what the output took then leaves it (Held). Every
+        // From a pipe, which only splice gives it, the output writes a copy while the
+        // bytes stay in the pipe, its read side held, and only what the output took then
+        // leaves it (Held). Every
         // other reader of the pipe waits meanwhile, as on Linux, so a thread that
         // splices a pipe into a full socket whose only reader is itself waiting to read
         // that pipe waits until a signal ends the splice's write, as it would there.

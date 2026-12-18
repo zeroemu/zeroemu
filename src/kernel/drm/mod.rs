@@ -415,24 +415,23 @@ struct Gem {
     mmap_off: u64,
 }
 
+#[derive(Clone)]
 pub struct DmaBuf {
     gem: Arc<Gem>,
+    /// Counts the export once, however many clones an import or a map holds of it.
+    _export: Arc<Export>,
 }
+
+struct Export;
 
 impl DmaBuf {
     fn new(gem: Arc<Gem>) -> DmaBuf {
         DMABUFS.fetch_add(1, Ordering::Relaxed);
-        DmaBuf { gem }
+        DmaBuf { gem, _export: Arc::new(Export) }
     }
 }
 
-impl Clone for DmaBuf {
-    fn clone(&self) -> DmaBuf {
-        DmaBuf::new(self.gem.clone())
-    }
-}
-
-impl Drop for DmaBuf {
+impl Drop for Export {
     fn drop(&mut self) {
         DMABUFS.fetch_sub(1, Ordering::Relaxed);
     }
@@ -625,8 +624,9 @@ impl Device {
 /// all the GL objects of that context, for as long as a resource it attached last lives.
 /// It runs on the presenting thread and in a memory dump, so it waits for nothing that
 /// waits for the renderer: an attachment record an attach or detach holds across its
-/// renderer call is skipped and counted as busy. And it holds no resource, so it never
-/// frees one. The device lives as long as the kernel.
+/// renderer call is skipped and counted as busy, and if the device itself is held, only
+/// the counts kept outside it are given. And it holds no resource, so it never frees one.
+/// The device lives as long as the kernel.
 pub fn stats() -> Option<String> {
     let dev = DEVICE.lock().unwrap().upgrade()?;
     Some(dev.stats())
@@ -638,8 +638,20 @@ impl Device {
         // A context is gone if the renderer had destroyed it when this looked: made by then
         // (ids only grow) and no longer in `made`. One being created or closed meanwhile is
         // still in it, and its resources are detached before it leaves.
+        const MB: u64 = 1 << 20;
+        let counts = format!(
+            "gpu objects: {} resources ({} MB), {} handles, {} dma-bufs",
+            RES_ALIVE.load(Ordering::Relaxed),
+            RES_BYTES.load(Ordering::Relaxed) / MB,
+            HANDLES.load(Ordering::Relaxed),
+            DMABUFS.load(Ordering::Relaxed)
+        );
         let (made, last_made, fbs, records) = {
-            let g = self.inner.lock().unwrap();
+            let g = match self.inner.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return format!("{counts}; device busy"),
+            };
             let records: Vec<(Weak<Resource>, u64, Arc<Mutex<Attached>>)> =
                 g.resources.values().filter(|t| t.res.strong_count() > 0).map(|t| (t.res.clone(), t.size, t.attached.clone())).collect();
             (g.made.clone(), g.next_ctx, g.kms.fbs.len(), records)
@@ -672,13 +684,8 @@ impl Device {
                 on_dead_pipe += 1;
             }
         }
-        const MB: u64 = 1 << 20;
         format!(
-            "gpu objects: {} resources ({} MB), {} handles, {} dma-bufs, {} contexts, {} fbs; renderer attachments {}, {} resources ({} MB) still attached to {} contexts that are gone, {} on a gone context's pipe{}",
-            RES_ALIVE.load(Ordering::Relaxed),
-            RES_BYTES.load(Ordering::Relaxed) / MB,
-            HANDLES.load(Ordering::Relaxed),
-            DMABUFS.load(Ordering::Relaxed),
+            "{counts}, {} contexts, {} fbs; renderer attachments {}, {} resources ({} MB) still attached to {} contexts that are gone, {} on a gone context's pipe{}",
             made.len(),
             fbs,
             attachments,
@@ -1629,11 +1636,16 @@ fn write_ids(io: &mut dyn Io, ptr: u64, count: u32, ids: &[u32]) -> Result<(), i
 fn mode_getcrtc(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     card(o)?;
     let mut b = load(io, arg, 0xa1, 104)?;
-    let k = &o.dev.inner.lock().unwrap().kms;
+    // Not held across the store, which takes the address space's lock, which a thread can
+    // hold across a resource's last unmap and so across a renderer call: `stats` takes it.
+    let (fb, active) = {
+        let k = &o.dev.inner.lock().unwrap().kms;
+        (k.fb, k.crtc_active)
+    };
     wu32(&mut b, 12, ID_CRTC);
-    wu32(&mut b, 16, k.fb);
-    wu32(&mut b, 32, u32::from(k.crtc_active));
-    if k.crtc_active {
+    wu32(&mut b, 16, fb);
+    wu32(&mut b, 32, u32::from(active));
+    if active {
         b[36..36 + 68].copy_from_slice(&modeinfo(o.dev.display));
     }
     store(io, arg, &b)?;
@@ -2862,6 +2874,71 @@ mod tests {
         let line = dev.stats();
         assert!(line.contains("0 resources (0 MB) still attached to 0 contexts that are gone"), "{line}");
         drop(sf);
+    }
+
+    /// Guest memory that notes whether the device was held by a write to it: the write's
+    /// address-space lock can be held across a renderer call (see `mode_getcrtc`).
+    struct Watched<'a> {
+        mem: Mem,
+        dev: &'a Device,
+        held: bool,
+    }
+
+    impl Io for Watched<'_> {
+        fn read_mem(&mut self, addr: u64, n: usize) -> Result<Vec<u8>, i64> {
+            self.mem.read_mem(addr, n)
+        }
+        fn write_mem(&mut self, addr: u64, data: &[u8]) -> Result<(), i64> {
+            self.held |= self.dev.inner.try_lock().is_err();
+            self.mem.write_mem(addr, data)
+        }
+        fn add_sync(&mut self, sync: SyncFile, cloexec: bool) -> Result<i64, i64> {
+            self.mem.add_sync(sync, cloexec)
+        }
+        fn add_dma(&mut self, dma: DmaBuf, cloexec: bool) -> Result<i64, i64> {
+            self.mem.add_dma(dma, cloexec)
+        }
+        fn sync_of(&mut self, fd: i64) -> Result<SyncFile, i64> {
+            self.mem.sync_of(fd)
+        }
+        fn dma_of(&mut self, fd: i64) -> Result<DmaBuf, i64> {
+            self.mem.dma_of(fd)
+        }
+        fn comm(&self) -> String {
+            self.mem.comm()
+        }
+        fn wait_until(&mut self, pred: &mut dyn FnMut() -> bool) -> Result<(), i64> {
+            self.mem.wait_until(pred)
+        }
+    }
+
+    /// GETCRTC writes its reply with the device let go, which `stats` takes: a write that
+    /// waits for the renderer would otherwise hold up the stats line behind it.
+    #[test]
+    fn getcrtc_lets_go_of_the_device_before_it_writes_its_reply() {
+        let dev = Device::new(gpu::fake::Fake::new(), PhysMem::new(Arc::new(NoHv)));
+        let card = dev.open(card_rdev());
+        let mut m = Watched { mem: Mem { buf: vec![0u8; 4096], syncs: Vec::new(), dmas: Vec::new() }, dev: &dev, held: false };
+        ioctl(&card, ioc(3, 0xa1, 104), 0, &mut m).unwrap();
+        assert_eq!(ru32(&m.mem.buf, 12), ID_CRTC);
+        assert!(!m.held, "GETCRTC held the device while it wrote its reply");
+    }
+
+    /// The stats line doesn't wait for the device either: held, it gives the counts kept
+    /// outside it and says the device is busy.
+    #[test]
+    fn stats_say_the_device_is_busy_rather_than_wait_for_it() {
+        let dev = Device::new(gpu::fake::Fake::new(), PhysMem::new(Arc::new(NoHv)));
+        let held = dev.inner.lock().unwrap();
+        let (line, got) = std::sync::mpsc::channel();
+        let d = dev.clone();
+        std::thread::spawn(move || {
+            let _ = line.send(d.stats());
+        });
+        let line = got.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        let line = line.expect("the stats waited for the device");
+        assert!(line.starts_with("gpu objects: ") && line.ends_with(" dma-bufs; device busy"), "{line}");
     }
 
     /// A close of a buffer's last handle detaches it from the file's context when that

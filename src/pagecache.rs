@@ -689,10 +689,15 @@ impl PageCache {
         }
     }
 
-    /// `balance` for kswapd's tick. Only a fill calls `balance` otherwise, so when apps
-    /// close and unmap what they had, nothing would trim those pages until something
-    /// reads a file again. Over the limit or not is one atomic load, so a tick with
-    /// nothing to do takes no lock.
+    /// `balance` for kswapd's tick. Otherwise only bringing pages in calls `balance`: a
+    /// fill of a file's window here, and SharedObject::make_room after a page of an
+    /// object with a pager is faulted in or written. So when apps close and unmap what
+    /// they had, nothing would trim those pages until something reads or writes a file
+    /// again. Under the limit a tick costs two relaxed loads and takes no lock. Over it,
+    /// it costs what a fill's `balance` does: a sweep of up to SCAN_BUDGET clock entries,
+    /// then up to SCAN_BUDGET eviction steps, each taking the page owner's lock and
+    /// writing a dirty page out to the host before it goes. kswapd's next tick, and the
+    /// clocks it moves, wait for that.
     pub fn trim(&self) {
         if self.phys.cached_idle_frames() > self.idle_limit.load(Ordering::Relaxed) {
             self.balance();

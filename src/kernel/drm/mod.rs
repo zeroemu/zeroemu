@@ -1297,6 +1297,11 @@ fn virt_res_create(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
         .and_then(|s| s.checked_mul(depth as u64))
         .and_then(|s| s.checked_mul(array as u64))
         .ok_or(EINVAL)?;
+    // Refused before it is rounded: a product near u64::MAX rounds up past it, to 0, and
+    // the reply could not give it anyway.
+    if least > u32::MAX as u64 {
+        return Err(EINVAL);
+    }
     // The guest's size, as Linux backs the object with (virtio_gpu_resource_create_ioctl,
     // virtgpu_ioctl.c): minigbm and gfxstream's pipes say what they need there. But never
     // less than the renderer may touch, as its transfers are bounded by the resource's
@@ -2481,6 +2486,14 @@ mod tests {
         assert_eq!(try_res_create(&f, &mut m, 64, 0, 16, 1, 0xffff_f001), Err(EINVAL));
         let (_, _, size) = try_res_create(&f, &mut m, 64, 0, 16, 1, 0x8000_0000).unwrap();
         assert_eq!(size, 0x8000_0000);
+        // R8 641 x 6,700,417 x u32::MAX is 2^64 - 1 bytes, which page rounding would wrap to 0.
+        m.buf[..56].fill(0);
+        wu32(&mut m.buf, 4, 64);
+        wu32(&mut m.buf, 12, 641);
+        wu32(&mut m.buf, 16, 6_700_417);
+        wu32(&mut m.buf, 20, u32::MAX);
+        wu32(&mut m.buf, 24, 1);
+        assert_eq!(ioctl(&f, ioc(3, 0x44, 56), 0, &mut m), Err(EINVAL));
     }
 
     /// PRIME_HANDLE_TO_FD then the fd's DmaBuf.

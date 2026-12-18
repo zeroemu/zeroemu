@@ -49,6 +49,8 @@ typedef unsigned int u32;
 #define NR_mknodat 33
 #define NR_unlinkat 35
 #define NR_lseek 62
+#define NR_ppoll 73
+#define NR_clock_gettime 113
 
 #define BINDER_WRITE_READ 0xc0306201
 #define BINDER_SET_CONTEXT_MGR 0x40046207
@@ -484,6 +486,90 @@ static i64 splice_keeps_files(void) {
     return n == 10 && r == 10 && seq(got, "0123456789", 10) && sys(NR_lseek, m, 0, 2 /* SEEK_END */) == 0 ? 0 : 1;
 }
 
+// A splice out of a pipe keeps the room of what it took until its output has it: Linux
+// consumes a pipe buffer only once the output took it (splice_to_socket). A writer let
+// into that room while the socket write waited overfilled the pipe when the bytes the
+// socket never took went back.
+static i64 splice_out_keeps_room(void) {
+    int s[2], p[2];
+    static char big[65536], as[16384], wr[16384], got[16384];
+    sys(NR_socketpair, 1, 1 | 04000 /* SOCK_STREAM | SOCK_NONBLOCK */, 0, s);
+    while (sys(NR_write, s[0], big, sizeof big) > 0) {}
+    while (sys(NR_write, s[0], big, 1) > 0) {}
+    set_nonblock(s[0], 0); // full, and blocking from now on
+    sys(NR_pipe2, p, 0);
+    sys(NR_fcntl, p[1], 1031 /* F_SETPIPE_SZ */, 16384);
+    i64 cap = sys(NR_fcntl, p[1], 1032 /* F_GETPIPE_SZ */);
+    memset(as, 'A', sizeof as);
+    memset(wr, 'W', sizeof wr);
+    if (cap != 16384 || sys(NR_write, p[1], as, cap) != cap) return 1;
+    i64 writer = fork_();
+    if (writer == 0) {
+        sys(NR_close, p[0]);
+        nap_ms(150); // the splice below has taken the pipe's bytes and waits for the socket
+        set_nonblock(p[1], 1);
+        sys(NR_exit_group, sys(NR_write, p[1], wr, cap) == -11 ? 0 : 1);
+    }
+    i64 r = splice_nowait(p[0], 0, s[0], 0, cap, 0); // interrupted while the socket stays full
+    if (r != -4 || reap(writer, 2000) != 0) return 2;
+    i64 n = pending(p[0]);
+    if (n > sys(NR_fcntl, p[1], 1032)) return 3;
+    return n == cap && sys(NR_read, p[0], got, sizeof got) == cap && seq(got, as, cap) ? 0 : 4;
+}
+
+// Growing a pipe tells pollers there is room: pipe_resize_ring wakes the write
+// waitqueue. A splice waiting for its input holds all of an empty pipe's room, so a
+// poll for POLLOUT waits, and only the resize can end that wait.
+static volatile int grow_in, grow_out;
+static void splice_waiting(void *arg) { (void)arg; sys(NR_splice, grow_in, 0, grow_out, 0, 65536, 0); }
+static void grow_pipe(void *arg) { (void)arg; nap_ms(200); sys(NR_fcntl, grow_out, 1031 /* F_SETPIPE_SZ */, 32768); }
+static i64 now_ms(void) { i64 ts[2]; sys(NR_clock_gettime, 1 /* CLOCK_MONOTONIC */, ts); return ts[0] * 1000 + ts[1] / 1000000; }
+static i64 splice_grow_wakes_poll(void) {
+    int s[2], p[2];
+    sys(NR_socketpair, 1, 1, 0, s);
+    sys(NR_pipe2, p, 0);
+    sys(NR_fcntl, p[1], 1031, 16384);
+    grow_in = s[1], grow_out = p[1];
+    spawn(stacks[0] + 16384, splice_waiting, 0, &ctid[0]);
+    nap_ms(100); // the splice holds the pipe's room by now
+    int pfd[2] = {p[1], 4 /* POLLOUT */};
+    i64 now[2] = {0, 0};
+    if (sys(NR_ppoll, pfd, 1, now, 0, 8) != 0) return 1; // full, to a poll
+    spawn(stacks[1] + 16384, grow_pipe, 0, &ctid[1]);
+    i64 t0 = now_ms(), two[2] = {2, 0};
+    i64 r = sys(NR_ppoll, pfd, 1, two, 0, 8);
+    i64 took = now_ms() - t0;
+    return r == 1 && (pfd[1] >> 16) == 4 && took < 1000 ? 0 : 2;
+}
+
+// A splice that has found the pipe's reader puts what it then reads in the pipe even
+// if that reader closes meanwhile: Linux holds the pipe's lock from wait_for_space to
+// the end of the read (splice_file_to_pipe), and pipe_release waits for it. The bytes
+// were taken from the socket and dropped, with EPIPE and a SIGPIPE.
+static volatile i64 late_n = 99;
+static volatile int late_in, late_out;
+static void splice_late(void *arg) { (void)arg; late_n = sys(NR_splice, late_in, 0, late_out, 0, 100, 0); }
+static i64 splice_outlives_reader(void) {
+    int s[2], p[2];
+    sys(NR_socketpair, 1, 1, 0, s);
+    sys(NR_pipe2, p, 0);
+    i64 act[4] = {(i64)handler, 0, 0, 0};
+    sys(NR_rt_sigaction, 13 /* SIGPIPE */, act, 0, 8);
+    handled = 0;
+    late_in = s[1], late_out = p[1];
+    ctid[0] = 1;
+    spawn(stacks[0] + 16384, splice_late, 0, &ctid[0]);
+    nap_ms(150); // the splice has found the reader and waits for the socket
+    sys(NR_close, p[0]);
+    nap_ms(50);
+    sys(NR_write, s[0], "0123456789", 10);
+    if (!gone(0, 1)) return 1;
+    if (late_n != 10 || handled != 0) return 2;
+    // The next one finds no reader: EPIPE, and a SIGPIPE.
+    sys(NR_write, s[0], "x", 1);
+    return sys(NR_splice, s[1], 0, p[1], 0, 1, 0) == -32 && handled == 1 ? 0 : 3;
+}
+
 // Run in a child each, as they hang where they fail.
 static int within(i64 (*fn)(void), i64 ms) {
     i64 pid = fork_();
@@ -593,14 +679,57 @@ __attribute__((noinline)) static void splice_checks(void) {
     for (int i = 0; i < 1000; i++) pat[i] = (char)(i * 13 + i / 256);
     sys(NR_write, q[1], pat, sizeof pat);
     check(splice_nowait(q[0], 0, full[0], 0, sizeof pat, 0) == -11 && pending(q[0]) == 1000, "splice into a full O_NONBLOCK socket is EAGAIN, and leaves the pipe as it was");
-    sys(NR_read, full[1], big, 100); // a little room
+    // Reading the first 100 bytes, which went as one write, frees exactly their room in
+    // the socket, whatever the page size.
+    sys(NR_read, full[1], big, 100);
     if (pending(q[0]) > 0) sys(NR_read, q[0], back, sizeof back);
     sys(NR_write, q[1], pat, sizeof pat); // the same again, whatever the last check did
     i64 took = splice_nowait(q[0], 0, full[0], 0, sizeof pat, 0);
-    i64 sent = took > 0 ? took : 0;
     i64 left = pending(q[0]);
-    check((took > 0 || took == -11) && left == 1000 - sent && sys(NR_read, q[0], back, sizeof back) == left && seq(back, pat + sent, left),
-          "what the socket doesn't take of a splice stays in the pipe, in order");
+    check(took == 100 && left == 900 && sys(NR_read, q[0], back, sizeof back) == 900 && seq(back, pat + 100, 900),
+          "what the socket doesn't take of a splice stays in the pipe, in order: it took the 100 bytes it had room for");
+
+    // An O_PATH descriptor is neither readable nor writable (do_dentry_open), so splice
+    // is EBADF through it, even when it asked for O_RDWR.
+    int pw = (int)sys(NR_openat, -100, "/tmp/splice-path", 01102 /* O_RDWR|O_CREAT|O_TRUNC */, 0600);
+    sys(NR_write, pw, "path", 4);
+    sys(NR_close, pw);
+    int po = (int)sys(NR_openat, -100, "/tmp/splice-path", 010000000 /* O_PATH */, 0);
+    int prw = (int)sys(NR_openat, -100, "/tmp/splice-path", 010000000 | 2 /* O_PATH|O_RDWR */, 0);
+    int pp[2];
+    sys(NR_pipe2, pp, 0);
+    check(po >= 0 && splice_nowait(po, 0, pp[1], 0, 4, 0) == -9 && pending(pp[0]) == 0, "splice from an O_PATH descriptor is EBADF");
+    sys(NR_write, pp[1], "abcd", 4);
+    check(prw >= 0 && splice_nowait(pp[0], 0, prw, 0, 4, 0) == -9 && pending(pp[0]) == 4, "and into one opened O_PATH|O_RDWR, leaving the pipe as it was");
+    sys(NR_close, po); sys(NR_close, prw); sys(NR_close, pp[0]); sys(NR_close, pp[1]);
+    sys(NR_unlinkat, -100, "/tmp/splice-path", 0);
+
+    // Only a file whose operations have a splice_read can be spliced from (do_splice_read)
+    // and one with a splice_write into (do_splice_from): eventfd has neither, and either
+    // way is EINVAL before anything waits, its count is read or the pipe is held.
+    // /dev/null has only a splice_write; /dev/zero has both.
+    int ev = (int)sys(NR_eventfd2, 0, 0);
+    int ep[2];
+    sys(NR_pipe2, ep, 0);
+    check(splice_nowait(ev, 0, ep[1], 0, 64, NB) == -22 && splice_nowait(ev, 0, ep[1], 0, 64, 0) == -22 && pending(ep[0]) == 0,
+          "splice from an unsignalled eventfd is EINVAL at once, with or without SPLICE_F_NONBLOCK");
+    u64 count = 5;
+    sys(NR_write, ev, &count, 8);
+    count = 0;
+    check(splice_nowait(ev, 0, ep[1], 0, 64, 0) == -22 && pending(ep[0]) == 0 && sys(NR_read, ev, &count, 8) == 8 && count == 5,
+          "and from a signalled one, leaving its count");
+    count = 3;
+    sys(NR_write, ep[1], &count, 8);
+    check(splice_nowait(ep[0], 0, ev, 0, 8, 0) == -22 && pending(ep[0]) == 8, "splice into an eventfd is EINVAL, leaving the pipe as it was");
+    int dn = (int)sys(NR_openat, -100, "/dev/null", 0, 0);
+    check(dn >= 0 && splice_nowait(dn, 0, ep[1], 0, 16, 0) == -22, "splice from /dev/null is EINVAL");
+    sys(NR_close, dn);
+    int dz = (int)sys(NR_openat, -100, "/dev/zero", 0, 0);
+    dn = (int)sys(NR_openat, -100, "/dev/null", 1 /* O_WRONLY */, 0);
+    check(dz >= 0 && splice_nowait(dz, 0, ep[1], 0, 16, 0) == 16 && pending(ep[0]) == 24 && dn >= 0 && splice_nowait(ep[0], 0, dn, 0, 24, 0) == 24 &&
+              pending(ep[0]) == 0,
+          "but from /dev/zero, and into /dev/null, it moves what it is asked to");
+    sys(NR_close, dz); sys(NR_close, dn); sys(NR_close, ev); sys(NR_close, ep[0]); sys(NR_close, ep[1]);
 
     sys(NR_close, q[0]); sys(NR_close, q[1]);
     sys(NR_close, full[0]); sys(NR_close, full[1]);
@@ -614,6 +743,9 @@ __attribute__((noinline)) static void splice_checks(void) {
 
     check(within(splice_holds_room, 3000), "a splice into a pipe keeps the room it found while it waits for its input");
     check(within(splice_keeps_files, 3000), "a splice writes to the file it started with, whatever another thread puts at its number");
+    check(within(splice_out_keeps_room, 3000), "a splice out of a pipe keeps the room of what it took until its output has it, so the pipe never holds more than it can");
+    check(within(splice_grow_wakes_poll, 4000), "growing a pipe whose room a waiting splice holds wakes a poll for POLLOUT");
+    check(within(splice_outlives_reader, 3000), "a splice that found the pipe's reader puts its bytes in the pipe though the reader closes meanwhile, with no SIGPIPE");
 }
 
 // fstat of a device fd describes the node it was opened from: its device, inode and
@@ -967,6 +1099,9 @@ int cmain(void) {
 
     // --- RSS: pages counted as they come and go, as Linux's mm counters count them
     memset(pbuf, 0, sizeof pbuf);
+    // Once before counting, so the pages of its own code are in: the part that runs
+    // after its read may be on a page no earlier call reached.
+    resident();
     i64 r0 = resident();
     char *mem = (char *)sys(NR_mmap, 0, 64 * PAGE, 3, 0x22, -1, 0);
     for (int i = 0; i < 64; i++) mem[i * PAGE] = 1;

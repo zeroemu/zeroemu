@@ -1686,18 +1686,77 @@ mod tests {
     use super::*;
 
     /// Guest pages of 64 bytes in runs of 5, 7 and 52, so that the connect and the id
-    /// both cross the end of a run: (start, runs). Touched only through the pointer.
-    fn pages(mem: &mut [u8; 64]) -> (*mut u8, Iov) {
-        let base = mem.as_mut_ptr();
-        (base, unsafe { vec![(base, 5), (base.add(5), 7), (base.add(12), 52)] })
+    /// both cross the end of a run. The runs lie apart, with sentinel bytes before, between
+    /// and after them, as a run in the guest's pages ends where the host's address does
+    /// not go on: code that took the first run's start for the whole would read and write
+    /// the sentinels, which are checked untouched when the pages go. Touched only through
+    /// `base`.
+    struct Pages {
+        base: *mut u8,
+        _mem: Box<[u8]>,
     }
 
-    fn put(base: *mut u8, at: usize, data: &[u8]) {
-        unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), base.add(at), data.len()) }
+    const RUNS: [usize; 3] = [5, 7, 52];
+    const GAP: usize = 4;
+    const SENTINEL: u8 = 0xa5;
+
+    impl Pages {
+        fn new() -> Pages {
+            let mut mem = vec![SENTINEL; RUNS.iter().sum::<usize>() + GAP * (RUNS.len() + 1)].into_boxed_slice();
+            let base = mem.as_mut_ptr();
+            let pages = Pages { base, _mem: mem };
+            pages.put(0, &[0; 64]);
+            pages
+        }
+
+        /// Where each run starts in the buffer, and its length.
+        fn runs() -> impl Iterator<Item = (usize, usize)> {
+            RUNS.iter().scan(GAP, |at, &n| {
+                let run = (*at, n);
+                *at += n + GAP;
+                Some(run)
+            })
+        }
+
+        fn iov(&self) -> Iov {
+            Pages::runs().map(|(at, n)| (unsafe { self.base.add(at) }, n)).collect()
+        }
+
+        /// Where byte `at` of the pages is in the buffer.
+        fn place(at: usize) -> usize {
+            let (mut start, mut i) = (0, 0);
+            for (place, n) in Pages::runs() {
+                if at < start + n {
+                    return place + at - start;
+                }
+                start += n;
+                i += 1;
+            }
+            panic!("byte {at} is past the {i} runs");
+        }
+
+        fn put(&self, at: usize, data: &[u8]) {
+            for (i, &b) in data.iter().enumerate() {
+                unsafe { *self.base.add(Pages::place(at + i)) = b };
+            }
+        }
+
+        fn get(&self, at: usize, n: usize) -> Vec<u8> {
+            (at..at + n).map(|i| unsafe { *self.base.add(Pages::place(i)) }).collect()
+        }
     }
 
-    fn get(base: *mut u8, at: usize, n: usize) -> Vec<u8> {
-        unsafe { std::slice::from_raw_parts(base.add(at), n).to_vec() }
+    impl Drop for Pages {
+        fn drop(&mut self) {
+            let mut at = 0;
+            for (place, n) in Pages::runs().chain([(RUNS.iter().sum::<usize>() + GAP * (RUNS.len() + 1), 0)]) {
+                let gap = unsafe { std::slice::from_raw_parts(self.base.add(at), place - at) };
+                if !std::thread::panicking() {
+                    assert!(gap.iter().all(|&b| b == SENTINEL), "the gap before byte {at} of the buffer was written: {gap:02x?}");
+                }
+                at = place + n;
+            }
+        }
     }
 
     /// The pipes of contexts `ctxs`, as made.
@@ -1727,8 +1786,8 @@ mod tests {
     }
 
     /// Connects resource `handle` to `name`, written at the start of its pages.
-    fn connect(p: &mut Pipes, base: *mut u8, handle: u32, name: &[u8]) {
-        put(base, 0, name);
+    fn connect(p: &mut Pipes, mem: &Pages, handle: u32, name: &[u8]) {
+        mem.put(0, name);
         assert_eq!(done(p, handle, &row(0, name.len() as u32), true), Some(Ok(())), "the connect");
     }
 
@@ -1736,18 +1795,18 @@ mod tests {
     /// renderer wrote into its pages: it reads -1, wherever the runs of its pages end.
     #[test]
     fn a_process_pipe_hands_the_guest_minus_one_across_runs_of_its_pages() {
-        let mut mem = [0u8; 64];
-        let (base, iov) = pages(&mut mem);
+        let mem = Pages::new();
+        let iov = mem.iov();
         let mut p = contexts(&[1]);
         pipe(&mut p, 7, 1, 64, 1, &iov);
-        connect(&mut p, base, 7, b"pipe:GLProcessPipe\0");
+        connect(&mut p, &mem, 7, b"pipe:GLProcessPipe\0");
         assert!(p.streams[&1].connected && p.streams[&1].process == ProcessPipe::Connected);
         // The confirmation is no business of zeroemu's.
         assert!(p.handshake(7, &row(19, 4), true).is_none());
         // The renderer's own id, from its counter.
-        put(base, 0, &7u64.to_le_bytes());
+        mem.put(0, &7u64.to_le_bytes());
         assert_eq!(done(&mut p, 7, &row(0, 8), false), Some(Ok(())));
-        assert_eq!(get(base, 0, 8), NO_PROCESS_ID);
+        assert_eq!(mem.get(0, 8), NO_PROCESS_ID);
         assert!(p.streams[&1].process == ProcessPipe::Done);
         // What the pipe carries after is left alone.
         assert!(p.handshake(7, &row(0, 8), false).is_none());
@@ -1757,27 +1816,27 @@ mod tests {
     /// a wider one gets -1 there, and the rest as the renderer gave it.
     #[test]
     fn a_wider_id_read_gets_minus_one_in_its_first_eight_bytes() {
-        let mut mem = [0u8; 64];
-        let (base, iov) = pages(&mut mem);
+        let mem = Pages::new();
+        let iov = mem.iov();
         let mut p = contexts(&[1]);
         pipe(&mut p, 7, 1, 64, 1, &iov);
-        connect(&mut p, base, 7, b"pipe:GLProcessPipe\0");
-        put(base, 3, &7u64.to_le_bytes());
-        put(base, 11, b"renderer");
+        connect(&mut p, &mem, 7, b"pipe:GLProcessPipe\0");
+        mem.put(3, &7u64.to_le_bytes());
+        mem.put(11, b"renderer");
         assert_eq!(done(&mut p, 7, &row(3, 16), false), Some(Ok(())));
-        assert_eq!(get(base, 3, 8), NO_PROCESS_ID);
-        assert_eq!(get(base, 11, 8), b"renderer");
+        assert_eq!(mem.get(3, 8), NO_PROCESS_ID);
+        assert_eq!(mem.get(11, 8), b"renderer");
         assert!(p.streams[&1].process == ProcessPipe::Done);
     }
 
     /// A pipe to another service is connected and left alone.
     #[test]
     fn another_pipe_is_left_alone() {
-        let mut mem = [0u8; 64];
-        let (base, iov) = pages(&mut mem);
+        let mem = Pages::new();
+        let iov = mem.iov();
         let mut p = contexts(&[1]);
         pipe(&mut p, 7, 1, 64, 1, &iov);
-        connect(&mut p, base, 7, b"pipe:opengles\0");
+        connect(&mut p, &mem, 7, b"pipe:opengles\0");
         assert!(p.streams[&1].connected && p.streams[&1].process == ProcessPipe::No);
         assert!(p.handshake(7, &row(0, 8), false).is_none());
     }
@@ -1785,8 +1844,8 @@ mod tests {
     /// An id that can't be replaced isn't taken for done.
     #[test]
     fn an_id_past_the_pages_is_not_done() {
-        let mut mem = [0u8; 64];
-        let (_, iov) = pages(&mut mem);
+        let mem = Pages::new();
+        let iov = mem.iov();
         let mut p = contexts(&[1]);
         p.streams.insert(1, Stream { connected: true, process: ProcessPipe::Connected });
         pipe(&mut p, 7, 1, 64, 1, &iov);
@@ -1799,34 +1858,34 @@ mod tests {
     /// another as -1 all the same.
     #[test]
     fn the_id_read_through_another_resource_of_the_context_is_minus_one() {
-        let (mut one, mut two) = ([0u8; 64], [0u8; 64]);
-        let ((base1, iov1), (base2, iov2)) = (pages(&mut one), pages(&mut two));
+        let (one, two) = (Pages::new(), Pages::new());
+        let (iov1, iov2) = (one.iov(), two.iov());
         let mut p = contexts(&[1]);
         pipe(&mut p, 7, 1, 64, 1, &iov1);
         pipe(&mut p, 8, 1, 64, 1, &iov2);
-        connect(&mut p, base1, 7, b"pipe:GLProcessPipe\0");
+        connect(&mut p, &one, 7, b"pipe:GLProcessPipe\0");
         // Connected: the second resource's first write is no connect of its own.
         assert!(p.handshake(8, &row(0, 4), true).is_none());
-        put(base2, 0, &7u64.to_le_bytes());
+        two.put(0, &7u64.to_le_bytes());
         assert_eq!(done(&mut p, 8, &row(0, 8), false), Some(Ok(())));
-        assert_eq!(get(base2, 0, 8), NO_PROCESS_ID);
+        assert_eq!(two.get(0, 8), NO_PROCESS_ID);
     }
 
     /// A resource connected as a process pipe and then attached to another context
     /// transfers through that context's pipe: an ordinary GL stream there keeps its reads.
     #[test]
     fn a_process_pipe_attached_elsewhere_leaves_that_contexts_reads_alone() {
-        let (mut one, mut two) = ([0u8; 64], [0u8; 64]);
-        let ((base1, iov1), (base2, iov2)) = (pages(&mut one), pages(&mut two));
+        let (one, two) = (Pages::new(), Pages::new());
+        let (iov1, iov2) = (one.iov(), two.iov());
         let mut p = contexts(&[1, 2]);
         pipe(&mut p, 7, 1, 64, 1, &iov1);
         pipe(&mut p, 8, 2, 64, 1, &iov2);
-        connect(&mut p, base1, 7, b"pipe:GLProcessPipe\0");
-        connect(&mut p, base2, 8, b"pipe:opengles\0");
+        connect(&mut p, &one, 7, b"pipe:GLProcessPipe\0");
+        connect(&mut p, &two, 8, b"pipe:opengles\0");
         p.attached(7, 2);
-        put(base1, 0, b"GL reply");
+        one.put(0, b"GL reply");
         assert!(p.handshake(7, &row(0, 8), false).is_none());
-        assert_eq!(get(base1, 0, 8), b"GL reply");
+        assert_eq!(one.get(0, 8), b"GL reply");
         // Context 1's pipe still hands its id through what is attached to it.
         assert!(p.streams[&1].process == ProcessPipe::Connected);
     }
@@ -1836,20 +1895,20 @@ mod tests {
     /// goes to bytes 32 on, and its first 8 bytes are not rewritten, nor its own.
     #[test]
     fn a_transfer_off_the_first_row_is_left_alone() {
-        let mut mem = [0u8; 64];
-        let (base, iov) = pages(&mut mem);
+        let mem = Pages::new();
+        let iov = mem.iov();
         let mut p = contexts(&[1]);
         p.streams.insert(1, Stream { connected: true, process: ProcessPipe::Connected });
         pipe(&mut p, 7, 1, 32, 2, &iov);
-        put(base, 0, b"row zero");
-        put(base, 32, b"row one!");
+        mem.put(0, b"row zero");
+        mem.put(32, b"row one!");
         let t = Transfer { bx: Box3 { x: 0, y: 1, z: 0, w: 8, h: 1, d: 1 }, ..Transfer::default() };
         assert_eq!(done(&mut p, 7, &t, false), Some(Err(Miss::Id)));
-        assert_eq!((get(base, 0, 8), get(base, 32, 8)), (b"row zero".to_vec(), b"row one!".to_vec()));
+        assert_eq!((mem.get(0, 8), mem.get(32, 8)), (b"row zero".to_vec(), b"row one!".to_vec()));
         // Nor is a connect read from there: it can't be told for a process pipe's.
         let mut p = contexts(&[1]);
         pipe(&mut p, 7, 1, 32, 2, &iov);
-        put(base, 0, b"pipe:GLProcessPipe\0");
+        mem.put(0, b"pipe:GLProcessPipe\0");
         assert_eq!(done(&mut p, 7, &row(0, 19), true), Some(Err(Miss::Connect)));
         assert!(p.streams[&1].connected && p.streams[&1].process == ProcessPipe::No);
     }

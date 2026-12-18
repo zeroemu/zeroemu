@@ -2678,12 +2678,14 @@ mod tests {
         let (in_submit, wait) = std::sync::mpsc::channel();
         let (release, released) = std::sync::mpsc::channel::<()>();
         let released = Mutex::new(released);
+        // Holds the submit until `release` is gone, which every path below lets go of
+        // before it joins anything.
         fake.on_submit(Arc::new(move || {
-            in_submit.send(()).unwrap();
+            let _ = in_submit.send(());
             let _ = released.lock().unwrap().recv();
         }));
         let f = &f;
-        std::thread::scope(|s| {
+        let (submitted, closed, alive, exec) = std::thread::scope(|s| {
             let exec = s.spawn(move || {
                 let mut m = Mem { buf: vec![0u8; 1 << 12], syncs: Vec::new(), dmas: Vec::new() };
                 wu32(&mut m.buf, 0x500, handle);
@@ -2691,21 +2693,29 @@ mod tests {
                 wu32(&mut m.buf, 24, 1);
                 ioctl(f, ioc(3, 0x42, 48), 0, &mut m)
             });
-            wait.recv_timeout(std::time::Duration::from_secs(5)).expect("the execbuffer never submitted");
+            let submitted = wait.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
             // The submit has started: the handle was looked up. Close it on another thread.
-            let (closed_tx, done) = std::sync::mpsc::channel();
-            let closing = s.spawn(move || {
-                gem_close(f, handle);
-                closed_tx.send(()).unwrap();
-            });
-            let closed = done.recv_timeout(std::time::Duration::from_secs(5));
-            let alive = fake.has_resource(id);
-            release.send(()).unwrap();
-            closing.join().unwrap();
-            assert!(closed.is_ok(), "the close waited for the submit");
-            assert!(alive, "the resource was freed before the submit that names it");
-            assert_eq!(exec.join().unwrap(), Ok(0));
+            let (closing, closed, alive) = if submitted {
+                let (closed_tx, done) = std::sync::mpsc::channel();
+                let closing = s.spawn(move || {
+                    gem_close(f, handle);
+                    let _ = closed_tx.send(());
+                });
+                let closed = done.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+                (Some(closing), closed, fake.has_resource(id))
+            } else {
+                (None, false, false)
+            };
+            drop(release);
+            if let Some(closing) = closing {
+                closing.join().unwrap();
+            }
+            (submitted, closed, alive, exec.join().unwrap())
         });
+        assert!(submitted, "the execbuffer never submitted");
+        assert!(closed, "the close waited for the submit");
+        assert!(alive, "the resource was freed before the submit that names it");
+        assert_eq!(exec, Ok(0));
         assert!(fake.calls().contains(&("detach", ctx, id)));
         assert!(!fake.has_resource(id), "the submit's hold outlived it");
     }
@@ -2733,21 +2743,36 @@ mod tests {
         let (release, released) = std::sync::mpsc::channel::<()>();
         let released = Mutex::new(released);
         let once = AtomicBool::new(false);
+        // Holds the first detach until `release` is gone, which every path below lets go
+        // of before it joins the close.
         fake.on_detach(Arc::new(move || {
             if !once.swap(true, Ordering::SeqCst) {
-                in_detach.send(()).unwrap();
+                let _ = in_detach.send(());
                 let _ = released.lock().unwrap().recv();
             }
         }));
         let closing = std::thread::spawn(move || drop(app));
-        wait.recv().unwrap();
-        let (line, got) = std::sync::mpsc::channel();
-        let d = dev.clone();
-        std::thread::spawn(move || line.send(d.stats()).unwrap());
-        let line = got.recv_timeout(std::time::Duration::from_secs(5));
-        release.send(()).unwrap();
+        // The first detach, or the close over without one.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let detaching = loop {
+            match wait.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(()) => break true,
+                Err(_) if closing.is_finished() || std::time::Instant::now() >= deadline => break wait.try_recv().is_ok(),
+                Err(_) => {}
+            }
+        };
+        let line = detaching.then(|| {
+            let (line, got) = std::sync::mpsc::channel();
+            let d = dev.clone();
+            std::thread::spawn(move || {
+                let _ = line.send(d.stats());
+            });
+            got.recv_timeout(std::time::Duration::from_secs(5))
+        });
+        drop(release);
         closing.join().unwrap();
-        let line = line.expect("the stats waited for a detach in the renderer");
+        assert!(detaching, "the closing file detached nothing");
+        let line = line.unwrap().expect("the stats waited for a detach in the renderer");
         assert!(line.contains("0 resources (0 MB) still attached to 0 contexts that are gone, 0 on a gone context's pipe; 1 busy"), "{line}");
         // Once it has closed, nothing is attached to it.
         let line = dev.stats();

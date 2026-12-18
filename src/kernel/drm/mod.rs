@@ -1245,9 +1245,9 @@ fn is_pipe(args: &Resource3d) -> bool {
     args.target == PIPE_BUFFER && args.bind == VIRGL_BIND_CUSTOM
 }
 
-/// The bytes a pixel of a virgl format takes, as the renderer works out what a transfer
-/// touches (GetTransferSize). Four for any format not listed, which is what zeroemu took
-/// for every format before it honoured the guest's size.
+/// The bytes a pixel of a packed virgl format takes, as the renderer works out what a
+/// transfer touches (GetTransferSize). Four for any format not listed, which is what
+/// zeroemu took for every format before it honoured the guest's size.
 fn bytes_per_pixel(virgl_format: u32) -> u32 {
     match virgl_format {
         64 => 1,                // R8_UNORM, which pipes and blobs are made as
@@ -1258,6 +1258,28 @@ fn bytes_per_pixel(virgl_format: u32) -> u32 {
     }
 }
 
+/// The bytes a transfer of a whole image of a virgl format touches in the renderer's copy
+/// of the guest pages, as the renderer works it out (GetTransferSize in the SDK's 37.1.11
+/// library, the same layouts as upstream's virgl_format_to_total_xfer_len in
+/// VirtioGpuFormatUtils.h): rows of `bytes_per_pixel` for a packed format, and for the
+/// YUV formats a luma plane and chroma planes half its height, NV12 and P010 one of
+/// interleaved pairs, YV12 two of half its width with its luma rows padded to a multiple
+/// of 32 pixels. The renderer transfers no other format, which gets four bytes a pixel.
+fn image_size(virgl_format: u32, width: u32, height: u32) -> Option<u64> {
+    const YV12: u32 = 163;
+    const NV12: u32 = 166;
+    const P010: u32 = 314;
+    let (w, h) = (width as u64, height as u64);
+    // (bytes of a luma row, bytes of all the chroma rows of one luma row pair)
+    let (luma, chroma) = match virgl_format {
+        NV12 => (w, w),
+        P010 => (2 * w, 2 * w),
+        YV12 => (w.next_multiple_of(32), w.next_multiple_of(32)),
+        f => return (bytes_per_pixel(f) as u64).checked_mul(w)?.checked_mul(h),
+    };
+    luma.checked_mul(h)?.checked_add(chroma.checked_mul(h / 2)?)
+}
+
 fn virt_res_create(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let mut b = load(io, arg, 0x44, 56)?;
     let width = ru32(&b, 12);
@@ -1266,19 +1288,18 @@ fn virt_res_create(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let array = ru32(&b, 24).max(1);
     // Checked: a product that wrapped to something small would back the resource with
     // less than the renderer is about to be told it has.
-    let least = (bytes_per_pixel(ru32(&b, 4)) as u64)
-        .checked_mul(width as u64)
-        .and_then(|s| s.checked_mul(height as u64))
+    let least = image_size(ru32(&b, 4), width, height)
         .and_then(|s| s.checked_mul(depth as u64))
         .and_then(|s| s.checked_mul(array as u64))
         .ok_or(EINVAL)?;
-    // The guest's size, page-aligned, as Linux backs the object with
-    // (virtio_gpu_resource_create_ioctl, virtgpu_ioctl.c): minigbm and gfxstream's
-    // pipes say what they need there. But never less than the renderer may touch, as
-    // its transfers are bounded by the resource's format and size alone and run inside
-    // this process.
-    let size = (ru32(&b, 48) as u64).next_multiple_of(crate::mm::program_page_size()).max(least);
-    if least == 0 || size > (1 << 32) {
+    // The guest's size, as Linux backs the object with (virtio_gpu_resource_create_ioctl,
+    // virtgpu_ioctl.c): minigbm and gfxstream's pipes say what they need there. But never
+    // less than the renderer may touch, as its transfers are bounded by the resource's
+    // format and size alone and run inside this process. Page-aligned, as Linux's object
+    // is (drm_gem_shmem_create).
+    let size = (ru32(&b, 48) as u64).max(least).next_multiple_of(crate::mm::program_page_size());
+    // The reply and RESOURCE_INFO give the size in 32 bits: 4 GiB would read as none.
+    if least == 0 || size > u32::MAX as u64 {
         return Err(EINVAL);
     }
     let id = o.dev.alloc_res();
@@ -1393,11 +1414,13 @@ fn virt_transfer(o: &Open, cmd: u64, arg: u64, io: &mut dyn Io) -> Result<i64, i
         let dir = if ioc_nr(cmd) == 0x46 { "FROM_HOST" } else { "TO_HOST" };
         eprintln!("[drm] {} xfer {dir} res {} {}x{} at {},{} off {} size {}", io.comm(), gem.res.id, t.bx.w, t.bx.h, t.bx.x, t.bx.y, t.offset, gem.res.size);
     }
-    // A pipe transfer moves bytes [x, x + w) of the renderer's copy of the guest pages
-    // (VirtioGpuResource::WriteToPipeFromLinear), which is the resource's size. Newer
-    // renderers check that against the copy; the one the SDK ships has no such check
-    // (none of its messages says so), and it runs in this process. No transfer the guest
-    // means goes past it: a row of any resource is at most its size.
+    // A pipe transfer moves bytes [x, x + w) of the renderer's copy of the guest pages,
+    // which is the resource's size. The SDK's 37.1.11 library checks a read against the
+    // copy (ReadFromPipeToLinear) with x + w added in 32 bits, so a sum that wraps
+    // passes and the render thread's reply lands past the copy, in this process. A write
+    // is checked against the width and the copy as it is taken from the guest's pages
+    // (TransferWithIov). No transfer the guest means goes past the resource: a row of
+    // any resource is at most its size.
     if t.bx.x as u64 + t.bx.w as u64 > gem.res.size {
         return Err(EINVAL);
     }

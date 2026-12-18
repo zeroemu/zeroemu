@@ -543,7 +543,8 @@ impl Device {
             dev: self.clone(),
             card: block::minor(rdev) == 0,
             st: Mutex::new(OpenSt { ctx: 0, capset: 0, poll_mask: 0, atomic_cap: false }),
-            gems: Mutex::new(Gems { next: 1, off: crate::mm::program_page_size(), map: HashMap::new() }),
+            gems: Mutex::new(Gems { next: 1, off: crate::mm::program_page_size(), map: HashMap::new(), count: HashMap::new() }),
+            attaching: Mutex::new(()),
             events: Arc::new(Evq { q: Mutex::new(VecDeque::new()) }),
             name: if block::minor(rdev) == 0 { "/dev/dri/card0" } else { "/dev/dri/renderD128" },
         }
@@ -640,6 +641,8 @@ struct Gems {
     next: u32,
     off: u64,
     map: HashMap<u32, Arc<Gem>>,
+    /// How many of `map`'s handles each resource has, by id.
+    count: HashMap<u32, u32>,
 }
 
 impl Gems {
@@ -654,16 +657,23 @@ impl Gems {
         self.next = self.next.wrapping_add(1).max(1);
         let gem = Arc::new(Gem { mmap_off: self.alloc_off(res.size), res });
         self.map.insert(handle, gem.clone());
+        *self.count.entry(gem.res.id).or_default() += 1;
         HANDLES.fetch_add(1, Ordering::Relaxed);
         (handle, gem)
     }
 
-    fn remove(&mut self, handle: u32) -> Option<Arc<Gem>> {
-        let gem = self.map.remove(&handle);
-        if gem.is_some() {
-            HANDLES.fetch_sub(1, Ordering::Relaxed);
+    /// The handle's object, and whether it was the file's last handle to its resource.
+    fn remove(&mut self, handle: u32) -> Option<(Arc<Gem>, bool)> {
+        let gem = self.map.remove(&handle)?;
+        HANDLES.fetch_sub(1, Ordering::Relaxed);
+        let n = self.count.get_mut(&gem.res.id).map(|n| {
+            *n -= 1;
+            *n
+        });
+        if n == Some(0) {
+            self.count.remove(&gem.res.id);
         }
-        gem
+        Some((gem, n == Some(0)))
     }
 }
 
@@ -685,6 +695,17 @@ pub struct Open {
     card: bool,
     st: Mutex<OpenSt>,
     gems: Mutex<Gems>,
+    /// Held while a handle comes or goes together with the renderer attachment that
+    /// follows it, and while an execbuffer looks its objects up and attaches them, so that
+    /// the renderer's attachments are always those of the handles this file has: a close
+    /// can't detach an object an import on another thread has just given a handle again,
+    /// and an execbuffer can't attach one whose last handle a close has just let go of,
+    /// which nothing would detach. A create needs no hold: nothing can reach its object
+    /// before its handle is in. Order: this, then `gems` (never held across a renderer
+    /// call, so that other ioctls' lookups don't wait for the renderer) or the resource's
+    /// `attached`, then the renderer's own locks. The device's lock is never taken under
+    /// it, and the renderer's fence callbacks, which take that, take none of these.
+    attaching: Mutex<()>,
     events: Arc<Evq>,
     name: &'static str,
 }
@@ -996,18 +1017,13 @@ fn set_client_cap(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
 
 fn gem_close(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let b = io.read_mem(arg, 4)?;
-    let (gem, last) = {
-        let mut gems = o.gems.lock().unwrap();
-        let gem = gems.remove(ru32(&b, 0));
-        // Linux gives a file one handle per object, where zeroemu makes one for each
-        // import: the object is the file's until its last.
-        let last = gem.as_ref().is_some_and(|g| !gems.map.values().any(|h| h.res.id == g.res.id));
-        (gem, last)
-    };
-    if let Some(gem) = gem
-        && last
-    {
-        gem.res.detach(o.st.lock().unwrap().ctx);
+    let ctx = o.st.lock().unwrap().ctx;
+    let _attaching = o.attaching.lock().unwrap();
+    // Linux gives a file one handle per object, where zeroemu makes one for each
+    // import: the object is the file's until its last.
+    let gem = o.gems.lock().unwrap().remove(ru32(&b, 0));
+    if let Some((gem, true)) = gem {
+        gem.res.detach(ctx);
     }
     Ok(0)
 }
@@ -1025,8 +1041,10 @@ fn prime_fd_to_handle(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let mut b = io.read_mem(arg, 12)?;
     let dma = io.dma_of(ru32(&b, 8) as i32 as i64)?;
     let ctx = o.st.lock().unwrap().ctx;
+    let attaching = o.attaching.lock().unwrap();
     dma.gem.res.attach(ctx);
     let (handle, _) = o.gems.lock().unwrap().insert(dma.gem.res.clone());
+    drop(attaching);
     wu32(&mut b, 0, handle);
     store(io, arg, &b)?;
     Ok(0)
@@ -1389,6 +1407,7 @@ fn virt_exec(o: &Open, cmd: u64, arg: u64, io: &mut dyn Io) -> Result<i64, i64> 
     }
     if nbo > 0 {
         let raw = io.read_mem(bos, nbo * 4)?;
+        let _attaching = o.attaching.lock().unwrap();
         for i in 0..nbo {
             o.gem(ru32(&raw, i * 4))?.res.attach(ctx);
         }

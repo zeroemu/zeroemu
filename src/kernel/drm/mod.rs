@@ -1303,6 +1303,10 @@ fn virt_res_create(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     // format and size alone and run inside this process. Page-aligned, as Linux's object
     // is (drm_gem_shmem_create).
     let size = (ru32(&b, 48) as u64).max(least).next_multiple_of(crate::mm::program_page_size());
+    if trace() {
+        let (format, bind) = (ru32(&b, 4), ru32(&b, 8));
+        eprintln!("[drm] {} res_create format {format} {width}x{height}x{depth} bind {bind:#x} asked {} least {least} size {size}", io.comm(), ru32(&b, 48));
+    }
     // The reply and RESOURCE_INFO give the size in 32 bits: 4 GiB would read as none.
     if least == 0 || size > u32::MAX as u64 {
         return Err(EINVAL);

@@ -4,6 +4,7 @@ typedef unsigned long u64;
 typedef long i64;
 typedef unsigned int u32;
 
+#define NR_eventfd2 19
 #define NR_ioctl 29
 #define NR_symlinkat 36
 #define NR_ftruncate 46
@@ -326,6 +327,13 @@ static int saw(int fd, u32 want) {
 }
 
 int cmain(void) {
+    // --- eventfd2 refuses flags it doesn't know: Chromium's mojo probes for eventfd
+    // with every bit set and kills the process if it gets a descriptor.
+    check(sys(NR_eventfd2, 0, 0xffffffff) == -22, "eventfd2 with unknown flags is EINVAL");
+    i64 efd = sys(NR_eventfd2, 0, 1 /* EFD_SEMAPHORE */ | 04000 /* O_NONBLOCK */ | 02000000 /* O_CLOEXEC */);
+    check(efd >= 0, "and takes the ones it knows");
+    sys(NR_close, efd);
+
     // --- FIONREAD on a pipe
     int p[2]; sys(NR_pipe2, p, 0); sys(NR_write, p[1], "hello", 5);
     int avail = -1;

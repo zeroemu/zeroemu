@@ -9,6 +9,7 @@ typedef unsigned int u32;
 #define NR_ioctl 29
 #define NR_openat 56
 #define NR_write 64
+#define NR_newfstatat 79
 #define NR_fstat 80
 #define NR_exit_group 94
 #define NR_munmap 215
@@ -86,6 +87,12 @@ int cmain(void) {
 
     static u64 st[16];
     check(sys(NR_fstat, fd, st) == 0 && (((u32 *)st)[4] & 0170000) == 0020000 && st[4] == ((10 << 8) | 61), "fstat: the ashmem char device");
+    // Chromium's base (base/android/linker/ashmem.cc, IsAshmemFd) takes an fd for an
+    // ashmem region only if fstat's st_dev is the one stat("/dev/ashmem") gives, and
+    // not 0; otherwise its CHECKs kill the process that shares the region.
+    static u64 node[16];
+    check(sys(NR_newfstatat, -100, "/dev/ashmem", node, 0) == 0 && node[0] != 0 && st[0] == node[0] && st[1] == node[1],
+          "fstat: the device and inode of the /dev node it was opened from");
 
     if (failures) {
         puts_("SOME CHECKS FAILED\n");

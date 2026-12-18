@@ -749,9 +749,10 @@ pub struct Open {
     /// can't detach an object an import on another thread has just given a handle again,
     /// and an execbuffer can't attach one whose last handle a close has just let go of,
     /// which nothing would detach. A create needs no hold: nothing can reach its object
-    /// before its handle is in. Order: this, then `gems` (never held across a renderer
-    /// call, so that other ioctls' lookups don't wait for the renderer) or the resource's
-    /// `attached`, then the renderer's own locks. The device's lock is never taken under
+    /// before its handle is in. The file's context is read under it, as CONTEXT_INIT may
+    /// publish one meanwhile. Order: this, then `st` or `gems` (neither held across a
+    /// renderer call, so that other ioctls' lookups don't wait for the renderer) or the
+    /// resource's `attached`, then the renderer's own locks. The device's lock is never taken under
     /// it, and the renderer's fence callbacks, which take that, take none of these.
     attaching: Mutex<()>,
     /// Held while CONTEXT_INIT checks the file has no context, creates one and publishes
@@ -1075,8 +1076,10 @@ fn set_client_cap(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
 
 fn gem_close(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let b = io.read_mem(arg, 4)?;
-    let ctx = o.st.lock().unwrap().ctx;
     let _attaching = o.attaching.lock().unwrap();
+    // Read under `attaching`: one read before could be 0 for a buffer made before
+    // CONTEXT_INIT that an execbuffer then attached to the new context, and detach nothing.
+    let ctx = o.st.lock().unwrap().ctx;
     // Linux gives a file one handle per object, where zeroemu makes one for each
     // import: the object is the file's until its last.
     let gem = o.gems.lock().unwrap().remove(ru32(&b, 0));
@@ -1098,8 +1101,8 @@ fn prime_handle_to_fd(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
 fn prime_fd_to_handle(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let mut b = io.read_mem(arg, 12)?;
     let dma = io.dma_of(ru32(&b, 8) as i32 as i64)?;
-    let ctx = o.st.lock().unwrap().ctx;
     let attaching = o.attaching.lock().unwrap();
+    let ctx = o.st.lock().unwrap().ctx;
     dma.gem.res.attach(ctx);
     let (handle, _) = o.gems.lock().unwrap().insert(dma.gem.res.clone());
     drop(attaching);
@@ -1511,6 +1514,9 @@ fn virt_exec(o: &Open, cmd: u64, arg: u64, io: &mut dyn Io) -> Result<i64, i64> 
     // Only the lifetime is held, not the attachment: in Linux a close after the lookup
     // queues its detach on the control queue the submit goes to next, so the renderer
     // may see the detach first, and `attaching` is let go of before the submit as well.
+    // The context read at the start is the one to attach to, though read outside
+    // `attaching`: it is not 0, and a file that has a context keeps it until it closes
+    // (CONTEXT_INIT refuses a second).
     let mut named = Vec::with_capacity(nbo);
     if nbo > 0 {
         let raw = io.read_mem(bos, nbo * 4)?;
@@ -2747,6 +2753,46 @@ mod tests {
         let line = dev.stats();
         assert!(line.contains("0 resources (0 MB) still attached to 0 contexts that are gone"), "{line}");
         drop(sf);
+    }
+
+    /// A close of a buffer's last handle detaches it from the file's context when that
+    /// context came while the close waited for `attaching`, and an execbuffer attached the
+    /// buffer to it first: a close that read the context before waiting read none and
+    /// detached nothing, and the buffer, outliving the file through its dma-buf, kept the
+    /// context's pipe once the context was gone.
+    #[test]
+    fn a_close_detaches_from_a_context_made_while_it_waited() {
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let f = dev.open(render_rdev());
+        // Made and exported before CONTEXT_INIT, so attached to no context.
+        let (handle, id) = res_create(&f, &mut m, 67, 0, 64, 64, 0);
+        let dma = export(&f, &mut m, handle);
+        let file = &f;
+        let ctx = std::thread::scope(|s| {
+            let attaching = file.attaching.lock().unwrap();
+            let closing = s.spawn(move || gem_close(file, handle));
+            // The close has started and waits for `attaching`.
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            m.buf[..16].fill(0);
+            wu64(&mut m.buf, 0x300, 1);
+            wu64(&mut m.buf, 0x308, gpu::CAPSET_GFXSTREAM_GLES as u64);
+            wu32(&mut m.buf, 0, 1);
+            wu64(&mut m.buf, 8, 0x300);
+            ioctl(file, ioc(3, 0x4b, 16), 0, &mut m).unwrap();
+            let ctx = file.st.lock().unwrap().ctx;
+            // What an execbuffer naming the buffer does under `attaching` (virt_exec),
+            // done here, as a real one couldn't be made to go before the waiting close.
+            file.gem(handle).unwrap().res.attach(ctx);
+            drop(attaching);
+            closing.join().unwrap();
+            ctx
+        });
+        assert_eq!(fake.calls(), vec![("attach", ctx, id), ("detach", ctx, id)]);
+        drop(f);
+        assert!(fake.on_pipe_of(ctx).is_empty(), "the buffer outlived its file attached to its gone context");
+        drop(dma);
     }
 
     #[test]

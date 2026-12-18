@@ -57,6 +57,14 @@ typedef unsigned int u32;
 #define NR_shutdown 210
 #define NR_sendfile 71
 #define NR_copy_file_range 285
+#define NR_socket 198
+#define NR_bind 200
+#define NR_listen 201
+#define NR_connect 203
+#define NR_sendto 206
+#define NR_recvfrom 207
+#define NR_accept4 242
+#define NR_prlimit64 261
 
 #define BINDER_WRITE_READ 0xc0306201
 #define BINDER_SET_CONTEXT_MGR 0x40046207
@@ -1127,6 +1135,8 @@ __attribute__((noinline)) static void splice_checks(void) {
     sys(NR_write, sf, "sendfile", 8);
     sys(NR_pipe2, sp, 0);
     sys(NR_socketpair, 1, 1, 0, ss);
+    set_nonblock(sp[0], 1); // bytes a copy reported but didn't queue show as EAGAIN, not as a wait
+    set_nonblock(ss[1], 1);
     i64 o1 = 0, o2 = 0, o3 = 0, o4 = 0;
     char sgot[8];
     check(sys(NR_sendfile, sp[1], sf, &o1, 8) == 8 && o1 == 8 && sys(NR_read, sp[0], sgot, 8) == 8 && seq(sgot, "sendfile", 8),
@@ -1181,6 +1191,172 @@ __attribute__((noinline)) static void device_fstat(void) {
               (((u32 *)st)[4] & 0170000) == 0020000,
           "fstat of a device whose node is gone: the same device, inode and number, with no links");
     sys(NR_close, fd);
+}
+
+// The abstract unix address "\0" `name` in `sa`; its length.
+static u64 abstract_addr(char *sa, const char *name) {
+    u64 n = slen(name);
+    sa[0] = 1, sa[1] = 0, sa[2] = 0; // AF_UNIX, and the abstract name's NUL
+    for (u64 i = 0; i < n; i++) sa[3 + i] = name[i];
+    return 3 + n;
+}
+// A datagram socket bound to the abstract `name`, or -1.
+static int dgram_at(const char *name) {
+    char sa[32];
+    u64 len = abstract_addr(sa, name);
+    int s = (int)sys(NR_socket, 1, 2 /* SOCK_DGRAM */, 0);
+    return s >= 0 && sys(NR_bind, s, sa, len) == 0 ? s : -1;
+}
+// Sends from `s`, to the abstract `name` or to its peer, until the receiver has no room:
+// whether that ended in EAGAIN.
+static int fill_dgram(int s, const char *name) {
+    static char b[1024];
+    char sa[32];
+    u64 len = name ? abstract_addr(sa, name) : 0;
+    i64 n;
+    while ((n = sys(NR_sendto, s, b, sizeof b, 0x40 /* MSG_DONTWAIT */, name ? sa : 0, len)) == (i64)sizeof b) {}
+    return n == -11;
+}
+// A datagram send that waits for room, on ctid[0]: to the abstract name `dsend_to`, or to the
+// socket's peer.
+static volatile i64 dsend_n = 99;
+static volatile int dsend_fd;
+static const char *volatile dsend_to;
+static void blocked_dgram(void *arg) {
+    (void)arg;
+    char sa[32];
+    u64 len = dsend_to ? abstract_addr(sa, dsend_to) : 0;
+    dsend_n = sys(NR_sendto, dsend_fd, "x", 1, 0, dsend_to ? sa : 0, len);
+}
+static i64 start_dgram(int fd, const char *to) {
+    dsend_fd = fd, dsend_to = to, dsend_n = 99, ctid[0] = 1;
+    return spawn(stacks[0] + 16384, blocked_dgram, 0, &ctid[0]);
+}
+
+// A connected datagram send waiting for room ends when the receiver closes, ECONNREFUSED,
+// and ends the association with it: the next send without an address is ENOTCONN
+// (unix_dgram_sendmsg finds SOCK_DEAD and, as other is still unix_peer(sk), clears it).
+// The waiting send reported the closing and left the association, and the next send
+// reported it again.
+static i64 dgram_peer_closes(void) {
+    interruptible();
+    char sa[32];
+    u64 len = abstract_addr(sa, "r5-recv");
+    int r = dgram_at("r5-recv"), s = (int)sys(NR_socket, 1, 2, 0);
+    if (r < 0 || sys(NR_connect, s, sa, len) != 0 || !fill_dgram(s, 0)) return 1;
+    i64 sender = start_dgram(s, 0);
+    if (!settled(sender, 0)) return 2;
+    i64 t0 = now_ms();
+    sys(NR_close, r);
+    if (!gone_in(0, 1, 2000) || dsend_n != -111 || now_ms() - t0 > WOKEN_MS) return 3;
+    return sys(NR_sendto, s, "y", 1, 0x40, 0, 0) == -107 ? 0 : 4;
+}
+
+// A send to an address, waiting for room there, ends ECONNREFUSED when that socket closes,
+// and leaves the sender's association with another socket as it was: unix_dgram_sendmsg
+// clears unix_peer(sk) only when it is the dead one.
+static i64 dgram_sendto_closed(void) {
+    interruptible();
+    char sa[32];
+    u64 len = abstract_addr(sa, "r5-live");
+    int l = dgram_at("r5-live"), d = dgram_at("r5-dead"), s = (int)sys(NR_socket, 1, 2, 0);
+    if (l < 0 || d < 0 || sys(NR_connect, s, sa, len) != 0 || !fill_dgram(s, "r5-dead")) return 1;
+    i64 sender = start_dgram(s, "r5-dead");
+    if (!settled(sender, 0)) return 2;
+    sys(NR_close, d);
+    if (!gone_in(0, 1, 2000) || dsend_n != -111) return 3;
+    char got[4];
+    if (sys(NR_sendto, s, "y", 1, 0x40, 0, 0) != 1) return 4;
+    return sys(NR_recvfrom, l, got, sizeof got, 0x40, 0, 0) == 1 && got[0] == 'y' ? 0 : 5;
+}
+
+// accept with no descriptor to give is EMFILE before it looks at the backlog: an empty one,
+// nonblocking, is not EAGAIN (__sys_accept4_file takes the descriptor before do_accept).
+static i64 accept_no_fd(void) {
+    char sa[32];
+    u64 len = abstract_addr(sa, "r5-accept");
+    int l = (int)sys(NR_socket, 1, 1 | 04000 /* SOCK_STREAM | SOCK_NONBLOCK */, 0);
+    if (sys(NR_bind, l, sa, len) != 0 || sys(NR_listen, l, 1) != 0) return 1;
+    int lowest = (int)sys(NR_fcntl, l, 0 /* F_DUPFD */, 0); // the lowest free descriptor
+    sys(NR_close, lowest);
+    u64 old[2], lim[2];
+    if (sys(NR_prlimit64, 0, 7 /* RLIMIT_NOFILE */, 0, old) != 0) return 2;
+    lim[0] = (u64)lowest, lim[1] = old[1];
+    if (sys(NR_prlimit64, 0, 7, lim, 0) != 0) return 3;
+    i64 r = sys(NR_accept4, l, 0, 0, 0);
+    sys(NR_prlimit64, 0, 7, old, 0);
+    sys(NR_close, l);
+    return r == -24 ? 0 : 4;
+}
+
+// A bind of socket B to a listener's abstract name, again and again (EADDRINUSE), while B
+// connects to that listener, round after round, each on its own thread (ctid[3] and
+// ctid[4]). Neither waits for the other: Linux's bind takes B's bindlock and the name
+// table's lock, never the lock of the socket that has the name (unix_bind_abstract). The
+// bind held B's lock and the table's and took the listener's to see whether it was closed,
+// while the connect held the listener's and took B's: both hung within a few dozen rounds,
+// and every abstract name with them. A hang shows as a round that doesn't end in a second.
+static volatile int bc_round, bc_connected, bc_bound, bc_stop, bc_fd;
+static char bc_sa[32];
+static volatile u64 bc_len;
+static void bc_connector(void *arg) {
+    (void)arg;
+    for (int seen = 0; !bc_stop;) {
+        if (bc_round == seen) continue;
+        seen = bc_round;
+        sys(NR_connect, bc_fd, bc_sa, bc_len);
+        bc_connected = seen;
+    }
+}
+static void bc_binder(void *arg) {
+    (void)arg;
+    for (int seen = 0; !bc_stop;) {
+        if (bc_round == seen) continue;
+        seen = bc_round;
+        while (bc_connected != seen) sys(NR_bind, bc_fd, bc_sa, bc_len);
+        bc_bound = seen;
+    }
+}
+static i64 bind_races_connect(void) {
+    bc_len = abstract_addr(bc_sa, "r5-race");
+    int l = (int)sys(NR_socket, 1, 1 | 04000, 0);
+    if (sys(NR_bind, l, bc_sa, bc_len) != 0 || sys(NR_listen, l, 4096) != 0) return 1;
+    ctid[3] = ctid[4] = 1;
+    spawn(stacks[3] + 16384, bc_connector, 0, &ctid[3]);
+    spawn(stacks[4] + 16384, bc_binder, 0, &ctid[4]);
+    i64 t0 = now_ms();
+    for (int i = 1; now_ms() - t0 < 1500; i++) {
+        bc_fd = (int)sys(NR_socket, 1, 1, 0);
+        bc_round = i;
+        for (i64 w = now_ms(); bc_connected != i || bc_bound != i;)
+            if (now_ms() - w > 1000) return 2;
+        sys(NR_close, sys(NR_accept4, l, 0, 0, 0));
+        sys(NR_close, bc_fd);
+    }
+    bc_stop = 1;
+    return 0;
+}
+
+// As within, but a child that hasn't ended by then is killed and left: one whose threads
+// hang on a lock inside zeroemu can't end, and waiting for it would hang the suite.
+static int ends_within(i64 (*fn)(void), i64 ms) {
+    i64 pid = fork_();
+    if (pid == 0) sys(NR_exit_group, fn());
+    int st = 0;
+    for (i64 t0 = now_ms(); now_ms() - t0 < ms; nap_ms(20))
+        if (sys(NR_wait4, pid, &st, 1 /* WNOHANG */, 0) == pid) return st == 0;
+    sys(NR_kill, pid, 9);
+    return 0;
+}
+
+// What a datagram sender waiting at a unix socket that closes is told, accept with no
+// descriptor to give, and a bind to a name whose socket the binder is connecting to.
+__attribute__((noinline)) static void unix_close_checks(void) {
+    check(within(dgram_peer_closes, 5000), "a connected datagram send waiting for room is ECONNREFUSED when the receiver closes, and the next is ENOTCONN");
+    check(within(dgram_sendto_closed, 5000), "a datagram sendto waiting at a socket that closes is ECONNREFUSED, and leaves the sender connected to another");
+    check(within(accept_no_fd, 3000), "accept with no descriptor free is EMFILE, before it looks at an empty backlog");
+    // Last: a hang there holds the abstract names' lock for good.
+    check(ends_within(bind_races_connect, 4000), "a bind to a listener's abstract name and a connect to it from the same socket, racing, never hang");
 }
 
 int cmain(void) {
@@ -1592,6 +1768,7 @@ int cmain(void) {
     splice_socket_to_pipe();
     splice_checks();
     device_fstat();
+    unix_close_checks();
     puts_(failures ? "SOME CHECKS FAILED\n" : "all checks passed\n");
     return failures;
 }

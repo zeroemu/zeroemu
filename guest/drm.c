@@ -164,6 +164,49 @@ int cmain(void) {
         check(xioctl(rd, ioc(3, 'd', 0x09, 8), buf) == 0, "GEM_CLOSE 3D buffer");
     }
 
+    // gfxstream's pipe: 1 MiB of R8 asking for 2 MiB, which it gets, as the guest says;
+    // and never less than the 1 MiB its format and size take.
+    memset(buf, 0, 56);
+    w32(buf, 4, 64);        // R8_UNORM
+    w32(buf, 8, 1 << 17);   // VIRGL_BIND_CUSTOM
+    w32(buf, 12, 1 << 20);
+    w32(buf, 16, 1);
+    w32(buf, 48, 2 << 20);
+    check(xioctl(rd, ioc(3, 'd', 0x44, 56), buf) == 0 && r32(buf, 48) == 2 << 20, "RESOURCE_CREATE takes the guest's size");
+    {
+        u32 handle = r32(buf, 40);
+        memset(buf, 0, 16);
+        w32(buf, 0, handle);
+        check(xioctl(rd, ioc(3, 'd', 0x45, 16), buf) == 0 && r32(buf, 8) == 2 << 20, "RESOURCE_INFO says the guest's size");
+        // A read whose x + w wraps in 32 bits, which the SDK's renderer's own check of a
+        // pipe read passes, writing the reply past its copy of the pages: zeroemu
+        // refuses it. (The fake backend takes any transfer, so this is zeroemu's check.)
+        u8 xfer[44];
+        memset(xfer, 0, 44);
+        w32(xfer, 0, handle);
+        w32(xfer, 4, 0xfffffff8u); // box x, then w, h, d
+        w32(xfer, 16, 16);
+        w32(xfer, 20, 1);
+        w32(xfer, 24, 1);
+        check(xioctl(rd, ioc(3, 'd', 0x46, 44), xfer) == -EINVAL, "a transfer past the end of a resource is refused");
+        memset(buf, 0, 8);
+        w32(buf, 0, handle);
+        check(xioctl(rd, ioc(3, 'd', 0x09, 8), buf) == 0, "GEM_CLOSE pipe");
+    }
+    memset(buf, 0, 56);
+    w32(buf, 4, 64);
+    w32(buf, 8, 1 << 17);
+    w32(buf, 12, 1 << 20);
+    w32(buf, 16, 1);
+    w32(buf, 48, 4096);
+    check(xioctl(rd, ioc(3, 'd', 0x44, 56), buf) == 0 && r32(buf, 48) == 1 << 20, "RESOURCE_CREATE backs at least what the format takes");
+    {
+        u32 handle = r32(buf, 40);
+        memset(buf, 0, 8);
+        w32(buf, 0, handle);
+        check(xioctl(rd, ioc(3, 'd', 0x09, 8), buf) == 0, "GEM_CLOSE small pipe");
+    }
+
     memset(buf, 0, 12);
     w32(buf, 0, hhandle);
     check(xioctl(rd, ioc(3, 'd', 0x2d, 12), buf) == 0, "PRIME handle to fd");

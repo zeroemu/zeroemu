@@ -12,7 +12,7 @@ use crate::arch::Sysno;
 use crate::errno::*;
 use crate::vfs::{FileSystem, Node, S_IFMT, Vfs};
 use std::collections::{BTreeMap, VecDeque};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
@@ -279,6 +279,11 @@ pub struct Socket {
     cred: Cred,
     rx: Mutex<Queue>,
     st: Mutex<State>,
+    /// Its last descriptor is gone (release), though threads sending to it may still
+    /// hold the socket: what unix_release_sock makes it, SOCK_DEAD. Set under `st`, so a
+    /// sender that looks under `st` queues nothing after it; read without `st` by those
+    /// that only look, as another socket's lock may be held then.
+    closed: AtomicBool,
     /// Answered inside the kernel (e.g. the property service), not by a process.
     service: Option<Arc<dyn Service>>,
     svc_buf: Mutex<Vec<u8>>,
@@ -298,7 +303,7 @@ pub trait Service: Send + Sync {
 }
 
 fn service_socket(vfs: &Vfs, path: &str, ty: u32, perm: u32, owner: (u32, u32), service: Arc<dyn Service>, listening: bool) -> Arc<Socket> {
-    let sock = Arc::new(Socket { ty, cred: Cred { pid: 1, uid: 0, gid: 0, sid: 0 }, rx: Mutex::new(Queue::default()), st: Mutex::new(State::default()), service: Some(service), svc_buf: Mutex::new(Vec::new()) });
+    let sock = Arc::new(Socket { ty, cred: Cred { pid: 1, uid: 0, gid: 0, sid: 0 }, rx: Mutex::new(Queue::default()), st: Mutex::new(State::default()), closed: AtomicBool::new(false), service: Some(service), svc_buf: Mutex::new(Vec::new()) });
     {
         let mut st = sock.st.lock().unwrap();
         st.name = Some(path.as_bytes().to_vec());
@@ -403,7 +408,11 @@ impl Drop for Socket {
 
 impl Socket {
     fn new(ty: u32, cred: Cred) -> Arc<Socket> {
-        Arc::new(Socket { ty, cred, rx: Mutex::new(Queue::default()), st: Mutex::new(State::default()), service: None, svc_buf: Mutex::new(Vec::new()) })
+        Arc::new(Socket { ty, cred, rx: Mutex::new(Queue::default()), st: Mutex::new(State::default()), closed: AtomicBool::new(false), service: None, svc_buf: Mutex::new(Vec::new()) })
+    }
+
+    pub(super) fn is_stream(&self) -> bool {
+        self.ty == SOCK_STREAM
     }
 
     /// Sends a packet to the client of a kernel-service connection.
@@ -470,6 +479,35 @@ impl Socket {
         self.st.lock().unwrap().peer.as_ref().and_then(Weak::upgrade)
     }
 
+    /// Whether its last descriptor is gone (release).
+    fn closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    /// The open file of the socket is gone: its last descriptor is closed, and none
+    /// is left in a queue as SCM_RIGHTS, which keeps the file. As unix_release_sock: the
+    /// peer gets no more and reads the end once it has what was queued, connections
+    /// not yet accepted go too, and whoever waits to send to it or polls it is woken.
+    /// What counts closure must not count the socket's holders: a thread waiting to send
+    /// holds the socket it sends to, so with two of them the socket would outlive its
+    /// file, and neither would see it go.
+    pub(super) fn release(&self) {
+        let (peer, backlog) = {
+            let mut st = self.st.lock().unwrap();
+            self.closed.store(true, Ordering::Release);
+            (st.peer.as_ref().and_then(Weak::upgrade), st.backlog.take())
+        };
+        if self.ty != SOCK_DGRAM
+            && let Some(peer) = peer
+        {
+            peer.rx.lock().unwrap().write_closed = true;
+        }
+        for conn in backlog.into_iter().flatten() {
+            conn.release();
+        }
+        EVENTS.bump_key(self.key());
+    }
+
     /// FIONREAD: the bytes a stream has waiting, or the size of the next datagram.
     pub fn unread(&self) -> usize {
         let q = self.rx.lock().unwrap();
@@ -510,6 +548,7 @@ impl Socket {
         let peer = st.peer.as_ref().and_then(Weak::upgrade);
         let (connected, shut_rd, shut_wr) = (st.connected, st.shut_rd, st.shut_wr);
         drop(st);
+        let peer = peer.filter(|p| !p.closed());
         let rx = self.rx.lock().unwrap();
         let gone = connected && self.ty != SOCK_DGRAM && peer.is_none();
         let mut r = 0;
@@ -533,8 +572,10 @@ impl Socket {
         r
     }
 
-    /// Queues a message for `target` (the peer, or a bound datagram socket).
-    fn deliver(&self, t: &Thread, target: &Arc<Socket>, msg: Msg, nonblock: bool) -> Result<(), i64> {
+    /// Queues a message for `target` (the peer, or a bound datagram socket), and gives
+    /// back a copy of a datagram queued for logd's socket, for the caller to show once
+    /// the locks are let go.
+    fn deliver(&self, t: &Thread, target: &Arc<Socket>, msg: Msg, nonblock: bool) -> Result<Option<Vec<u8>>, i64> {
         let until = deadline(self.st.lock().unwrap().opts.sndtimeo);
         // Watched only when the queue is full: the sender would otherwise move its place
         // in EVENTS to the target's key and back, and stay among the key's watchers until
@@ -542,20 +583,80 @@ impl Socket {
         let mut seen = None;
         loop {
             {
+                // Closed meanwhile: unix_dgram_sendmsg looks for SOCK_DEAD under the
+                // receiver's lock and holds it through the enqueue, and release marks it
+                // under that lock, so nothing is queued once it is closed. EPIPE for a
+                // seqpacket (and a stream's empty send), ECONNREFUSED for a datagram.
+                let ts = target.st.lock().unwrap();
+                if target.closed() {
+                    drop(ts);
+                    if self.ty != SOCK_DGRAM {
+                        return Err(EPIPE);
+                    }
+                    // The send that finds its peer dead ends the association, if it is
+                    // still with that peer (unix_dgram_sendmsg: unix_peer(sk) == other):
+                    // the next send without an address is ENOTCONN. One to an address
+                    // leaves an association with another socket alone.
+                    let mut st = self.st.lock().unwrap();
+                    if st.peer.as_ref().is_some_and(|p| std::ptr::eq(p.as_ptr(), Arc::as_ptr(target))) {
+                        st.connected = false;
+                        st.peer = None;
+                        st.peer_cred = Cred::default();
+                    }
+                    return Err(ECONNREFUSED);
+                }
+                // A datagram socket connected elsewhere only takes from its peer:
+                // unix_may_send, under the receiver's lock on every pass, so a sender that
+                // waited for room is refused once the receiver has connected elsewhere.
+                // Linux looks before SOCK_DEAD, but unix_release_sock clears unix_peer under
+                // the lock it marks the socket dead under, so a closed receiver always
+                // passes it and gets ECONNREFUSED, as above. A seqpacket's target is its
+                // peer by construction.
+                if self.ty == SOCK_DGRAM && ts.peer.as_ref().is_some_and(|p| !std::ptr::eq(p.as_ptr(), self)) {
+                    return Err(EPERM);
+                }
+                // A receiver that has shut down reading takes nothing more: unix_dgram_sendmsg
+                // looks at its RCV_SHUTDOWN under this lock, after the peer filter and the
+                // dead check and before the queue's room, on every pass, so a sender that
+                // waited for room finds it too. unix_seqpacket_sendmsg goes through it, so a
+                // seqpacket gets the same. EPIPE, with no SIGPIPE (only unix_stream_sendmsg
+                // raises one). A stream's empty send doesn't look (unix_stream_sendmsg
+                // queues nothing for it).
+                if ts.shut_rd && self.ty != SOCK_STREAM {
+                    return Err(EPIPE);
+                }
                 let mut q = target.rx.lock().unwrap();
                 if q.bytes + msg.data.len() <= QUEUE_LIMIT || q.bytes == 0 {
+                    let tap = (self.ty == SOCK_DGRAM && ts.log_tap).then(|| msg.data.clone());
                     q.bytes += msg.data.len();
                     q.msgs.push_back(msg);
                     drop(q);
+                    drop(ts);
                     target.serve();
                     EVENTS.bump_key(target.key());
-                    return Ok(());
+                    return Ok(tap);
                 }
             }
             if nonblock {
                 return Err(EAGAIN);
             }
-            watch_or_wait(t, &mut seen, &key_mask(target.key()), until)?;
+            // A seqpacket's shutdown bumps its peer's key, the target's; a datagram's bumps
+            // only its own, so a datagram sender watches that too, to be woken by it below.
+            let watch = if self.ty == SOCK_DGRAM { key_mask(target.key()) | key_mask(self.key()) } else { key_mask(target.key()) };
+            watch_or_wait(t, &mut seen, &watch, until)?;
+            // Nothing is queued once this end has shut down writing, which another thread
+            // may do while this waits: a sender on a connected pair waits for room in
+            // sock_alloc_send_pskb, which looks at SEND_SHUTDOWN each time round and is
+            // EPIPE, and unix_shutdown wakes it there (sk_state_change on the sender).
+            // Looked at after the watch and each wait, without the target's lock, as the
+            // target may be this socket; send has looked before the first pass, and a
+            // shutdown after the look is a send that came first. A datagram sender waiting
+            // at a receiver not connected back to it sleeps in unix_wait_for_peer on Linux,
+            // which neither wakes for its own shutdown nor looks at it again; zeroemu has
+            // one wait for both and ends it alike.
+            if self.st.lock().unwrap().shut_wr {
+                return Err(EPIPE);
+            }
         }
     }
 
@@ -574,33 +675,29 @@ impl Socket {
             let target = match dest {
                 Some(d) => d,
                 None if !connected => return Err(ENOTCONN),
-                None => match peer.as_ref().and_then(Weak::upgrade) {
+                None => match peer.as_ref().and_then(Weak::upgrade).filter(|p| !p.closed()) {
                     Some(p) => p,
                     None => {
-                        // The peer is gone: report it once, then act unconnected.
+                        // The peer is gone: report it once, then act unconnected, if the
+                        // association is still with it. Another thread may have connected
+                        // this elsewhere since it was read, and unix_dgram_sendmsg clears
+                        // unix_peer(sk) only while it is the dead one.
                         let mut st = self.st.lock().unwrap();
-                        st.connected = false;
-                        st.peer = None;
-                        st.peer_cred = Cred::default();
+                        if st.peer.as_ref().zip(peer.as_ref()).is_some_and(|(now, then)| now.ptr_eq(then)) {
+                            st.connected = false;
+                            st.peer = None;
+                            st.peer_cred = Cred::default();
+                        }
                         return Err(ECONNREFUSED);
                     }
                 },
             };
-            let tap = {
-                let ts = target.st.lock().unwrap();
-                // A datagram socket connected elsewhere only takes from its peer.
-                if ts.peer.as_ref().is_some_and(|p| !std::ptr::eq(p.as_ptr(), Arc::as_ptr(self))) {
-                    return Err(EPERM);
-                }
-                ts.log_tap
-            };
-            let copy = tap.then(|| data.clone());
-            self.deliver(t, &target, Msg { data, off: 0, fds, from: name, cred: Cred::of(t) }, nonblock)?;
-            if let Some(d) = copy {
+            if let Some(d) = self.deliver(t, &target, Msg { data, off: 0, fds, from: name, cred: Cred::of(t) }, nonblock)? {
                 logd::tap(&d, t.proc.pid);
             }
             return Ok(len);
         }
+        // A closed peer is EPIPE from the look each delivery makes under its lock.
         let peer = self.peer().ok_or(if connected { EPIPE } else { ENOTCONN })?;
         if self.ty == SOCK_STREAM && len > 0 {
             return self.deliver_stream(t, peer, data, fds, name, nonblock);
@@ -621,7 +718,25 @@ impl Socket {
         let mut seen = None;
         loop {
             let room = {
+                // A peer that has shut down reading, or been closed, takes no more: EPIPE,
+                // or what was already queued. unix_stream_sendmsg checks before it queues
+                // each part, under the peer's lock that unix_shutdown and
+                // unix_release_sock take, and a sender already waiting for room is woken
+                // by either and finds it then (sock_alloc_send_pskb, which looks at the
+                // SEND_SHUTDOWN unix_release_sock gives the survivor). The callers raise
+                // SIGPIPE for either, where Linux raises it only for the first.
+                let ts = target.st.lock().unwrap();
+                if ts.shut_rd || target.closed() {
+                    return stop(done, EPIPE);
+                }
                 let mut q = target.rx.lock().unwrap();
+                // Nor once this end has shut down writing, which another thread may do
+                // while this waits: sock_alloc_send_pskb looks at SEND_SHUTDOWN before
+                // each wait and after it. The shutdown marks the peer's queue under its
+                // lock, so no part is queued after it.
+                if q.write_closed {
+                    return stop(done, EPIPE);
+                }
                 let room = QUEUE_LIMIT.saturating_sub(q.bytes).min(data.len() - done);
                 if room > 0 {
                     q.bytes += room;
@@ -638,10 +753,6 @@ impl Socket {
                     return Ok(done);
                 }
                 continue; // the reader may have made room meanwhile
-            }
-            // Nothing else holds the other end: every descriptor for it is closed.
-            if Arc::strong_count(&target) == 1 {
-                return stop(done, EPIPE);
             }
             if nonblock {
                 return stop(done, EAGAIN);
@@ -664,14 +775,14 @@ impl Socket {
         // poll that said there was.
         let mut seen = None;
         loop {
-            let (connected, shut_rd, gone) = {
+            let (connected, shut_rd, peer) = {
                 let st = self.st.lock().unwrap();
                 if st.backlog.is_some() {
                     return Err(EINVAL);
                 }
-                let gone = st.connected && self.ty != SOCK_DGRAM && st.peer.as_ref().and_then(Weak::upgrade).is_none();
-                (st.connected, st.shut_rd, gone)
+                (st.connected, st.shut_rd, st.peer.as_ref().and_then(Weak::upgrade))
             };
+            let gone = connected && self.ty != SOCK_DGRAM && peer.is_none_or(|p| p.closed());
             if self.ty != SOCK_DGRAM && !connected {
                 return Err(ENOTCONN);
             }
@@ -899,6 +1010,10 @@ impl Kernel {
                     Some(n) => n,
                     None => return autobind(&sock).map(|_| 0),
                 };
+                // The socket the name leads to, held until ABSTRACT and this socket's lock
+                // are let go: it may be the last reference to it by then, and Socket::drop
+                // takes ABSTRACT.
+                let found;
                 let mut st = sock.st.lock().unwrap();
                 if st.name.is_some() {
                     return Err(EINVAL);
@@ -906,7 +1021,10 @@ impl Kernel {
                 if name[0] == 0 {
                     let mut names = ABSTRACT.lock().unwrap();
                     let key = (sock.ty, name.clone());
-                    if names.get(&key).is_some_and(|w| w.strong_count() > 0) {
+                    found = names.get(&key).and_then(Weak::upgrade);
+                    // A closed socket's name is free again (unix_release_sock unhashes it),
+                    // though a thread sending to it may still hold it.
+                    if found.as_ref().is_some_and(|s| !s.closed()) {
                         return Err(EADDRINUSE);
                     }
                     names.insert(key, Arc::downgrade(&sock));
@@ -943,6 +1061,11 @@ impl Kernel {
             accept | accept4 => {
                 let (sock, file) = self.sock(t, int(a[0]))?;
                 let flags = if no == accept4 { a[3] } else { 0 };
+                // No descriptor to give it: EMFILE before the backlog is looked at, as
+                // __sys_accept4_file takes the descriptor before do_accept waits.
+                if !t.files().has_room() {
+                    return Err(EMFILE);
+                }
                 let until = deadline(sock.st.lock().unwrap().opts.rcvtimeo);
                 let conn = loop {
                     let seen = EVENTS.watch_key(sock.key());
@@ -965,17 +1088,20 @@ impl Kernel {
                     conn.st.lock().unwrap().passcred = true;
                 }
                 let peer_name = conn.peer().and_then(|p| p.st.lock().unwrap().name.clone());
-                let f = File::new(Kind::Socket(conn.clone()), (flags & SOCK_NONBLOCK) as u32);
-                let fd = match t.files().alloc(f, flags & SOCK_CLOEXEC != 0, 0) {
-                    Ok(fd) => fd,
-                    Err(e) => {
-                        // No descriptor for it: it stays for when there is one.
+                let fd = {
+                    let mut files = t.files();
+                    // No descriptor for it, the table having filled since the look above: it
+                    // stays for when there is one. Looked for before its file is made, as
+                    // that file's going would close the connection.
+                    if !files.has_room() {
+                        drop(files);
                         if let Some(backlog) = sock.st.lock().unwrap().backlog.as_mut() {
                             backlog.push_front(conn);
                         }
                         EVENTS.bump_key(sock.key());
-                        return Err(e);
+                        return Err(EMFILE);
                     }
+                    files.alloc(File::new(Kind::Socket(conn.clone()), (flags & SOCK_NONBLOCK) as u32), flags & SOCK_CLOEXEC != 0, 0)?
                 };
                 if a[1] != 0 {
                     self.write_addr(t, a[1], a[2], peer_name.as_deref())?;
@@ -1008,7 +1134,7 @@ impl Kernel {
                 let listener = target;
                 if let Some(svc) = &listener.service {
                     // A kernel-side service answers on its own; nothing to accept.
-                    let server = Arc::new(Socket { ty: sock.ty, cred: Cred { pid: 1, uid: 0, gid: 0, sid: 0 }, rx: Mutex::new(Queue::default()), st: Mutex::new(State::default()), service: Some(svc.clone()), svc_buf: Mutex::new(Vec::new()) });
+                    let server = Arc::new(Socket { ty: sock.ty, cred: Cred { pid: 1, uid: 0, gid: 0, sid: 0 }, rx: Mutex::new(Queue::default()), st: Mutex::new(State::default()), closed: AtomicBool::new(false), service: Some(svc.clone()), svc_buf: Mutex::new(Vec::new()) });
                     server.st.lock().unwrap().name = listener.st.lock().unwrap().name.clone();
                     let mut client = Cred::of(t);
                     client.sid = sock.cred.sid;
@@ -1053,7 +1179,7 @@ impl Kernel {
                 let data = t.proc.mm().read_vec(a[1], a[2].min(IO_MAX) as usize)?;
                 let dest = self.send_dest(t, &sock, a[4], a[5])?;
                 let nonblock = file.nonblock() || a[3] & MSG_DONTWAIT != 0;
-                self.finish_send(t, sock.send(t, data, Vec::new(), dest, nonblock), a[3])
+                self.finish_send(t, &sock, sock.send(t, data, Vec::new(), dest, nonblock), a[3])
             }
             recvfrom => {
                 let (sock, file) = self.sock(t, int(a[0]))?;
@@ -1163,9 +1289,11 @@ impl Kernel {
         }
     }
 
-    fn finish_send(&self, t: &Arc<Thread>, r: Result<usize, i64>, flags: u64) -> Result<i64, i64> {
+    /// A send's result, with the SIGPIPE a stream's EPIPE raises: only unix_stream_sendmsg
+    /// sends one, and unix_dgram_sendmsg, which seqpacket sends go through, never does.
+    fn finish_send(&self, t: &Arc<Thread>, sock: &Socket, r: Result<usize, i64>, flags: u64) -> Result<i64, i64> {
         match r {
-            Err(EPIPE) => {
+            Err(EPIPE) if sock.is_stream() => {
                 if flags & MSG_NOSIGNAL == 0 {
                     self.send_thread_signal(t, SIGPIPE, SigInfo::user(SIGPIPE, t.proc.pid));
                 }
@@ -1196,8 +1324,10 @@ impl Kernel {
     /// The socket bound at a name (connect, sendto): the socket node a path
     /// resolves to (symlinks followed), or an abstract name.
     fn find(&self, t: &Thread, name: &[u8], ty: u32) -> Result<Arc<Socket>, i64> {
+        // A socket whose last descriptor is gone isn't found, though a sender may hold it.
         let sock = if name[0] == 0 {
-            ABSTRACT.lock().unwrap().get(&(ty, name.to_vec())).and_then(Weak::upgrade).ok_or(ECONNREFUSED)?
+            let found = ABSTRACT.lock().unwrap().get(&(ty, name.to_vec())).and_then(Weak::upgrade);
+            found.filter(|s| !s.closed()).ok_or(ECONNREFUSED)?
         } else {
             let vfs = self.vfs.as_deref().ok_or(ENOENT)?;
             let node = self.resolve(t, AT_FDCWD, &String::from_utf8_lossy(name), true)?;
@@ -1208,7 +1338,8 @@ impl Kernel {
                 return Err(ECONNREFUSED);
             }
             let key = node_key(&vfs.fs_arc(&node), node.ino);
-            BOUND.lock().unwrap().get(&key).and_then(|(_, s)| s.upgrade()).ok_or(ECONNREFUSED)?
+            let found = BOUND.lock().unwrap().get(&key).and_then(|(_, s)| s.upgrade());
+            found.filter(|s| !s.closed()).ok_or(ECONNREFUSED)?
         };
         if sock.ty != ty {
             return Err(EPROTOTYPE);
@@ -1287,7 +1418,7 @@ impl Kernel {
         }
         let dest = self.send_dest(t, &sock, name, namelen)?;
         let nonblock = file.nonblock() || flags & MSG_DONTWAIT != 0;
-        self.finish_send(t, sock.send(t, data, fds, dest, nonblock), flags)
+        self.finish_send(t, &sock, sock.send(t, data, fds, dest, nonblock), flags)
     }
 
     fn recvmsg(&self, t: &Thread, fd: i64, msg: u64, flags: u64) -> Result<i64, i64> {
@@ -1370,6 +1501,9 @@ fn autobind(sock: &Arc<Socket>) -> Result<(), i64> {
     for _ in 0..0x100000 {
         let name = format!("\0{:05x}", NEXT.fetch_add(1, Ordering::Relaxed) & 0xfffff).into_bytes();
         let key = (sock.ty, name.clone());
+        // Not upgraded to see whether it is closed: the reference upgraded could be the
+        // last by the time it went, under ABSTRACT, which Socket::drop takes. Any free name
+        // will do, so a closed socket that a sender still holds keeps its name from this.
         if names.get(&key).is_none_or(|w| w.strong_count() == 0) {
             names.insert(key, Arc::downgrade(sock));
             st.name = Some(name);

@@ -244,6 +244,24 @@ impl SyncFile {
     }
 }
 
+/// Live counts of what the guest holds of the GPU, for ZEROEMU_GPU_STATS and
+/// ZEROEMU_MEMSTAT: resources and their bytes, handles and dma-bufs.
+static RES_ALIVE: AtomicU64 = AtomicU64::new(0);
+static RES_BYTES: AtomicU64 = AtomicU64::new(0);
+static HANDLES: AtomicU64 = AtomicU64::new(0);
+static DMABUFS: AtomicU64 = AtomicU64::new(0);
+/// The device, for `stats`.
+static DEVICE: Mutex<Weak<Device>> = Mutex::new(Weak::new());
+
+/// Which contexts the renderer has a resource attached to, as zeroemu has told it.
+#[derive(Default)]
+struct Attached {
+    ctxs: Vec<u32>,
+    /// The one it attached to last, whose pipe the renderer points the resource at; 0 if
+    /// none (see `Resource::attach`).
+    last: u32,
+}
+
 struct Resource {
     id: u32,
     size: u64,
@@ -253,10 +271,15 @@ struct Resource {
     guest: Mutex<Option<Arc<crate::mm::SharedObject>>>,
     /// Its guest pages are made on first use (see `guest_pages`).
     lazy: bool,
+    /// The width, height, and depth times array size of the image a resource made with
+    /// RESOURCE_CREATE other than a pipe was declared as, which its transfers stay in (see
+    /// `virt_transfer`). None for a pipe, a blob or a dumb buffer.
+    image: Option<(u32, u32, u64)>,
     mapped: Mutex<Weak<DevMem>>,
     mapped_once: AtomicBool,
-    /// The context the renderer attached it to last, 0 if none (see `attach`).
-    last_ctx: Mutex<u32>,
+    /// Behind an Arc of its own, so that `stats` can read it without holding the
+    /// resource, and so never be the one that frees it.
+    attached: Arc<Mutex<Attached>>,
     gpu: Arc<dyn GpuBackend>,
     phys: Arc<PhysMem>,
 }
@@ -268,6 +291,8 @@ impl Drop for Resource {
         // view before the resource itself goes.
         let backed = self.guest.get_mut().unwrap_or_else(|p| p.into_inner()).is_some();
         self.gpu.resource_unref(self.id, self.mapped_once.load(Ordering::Acquire), backed);
+        RES_ALIVE.fetch_sub(1, Ordering::Relaxed);
+        RES_BYTES.fetch_sub(self.size, Ordering::Relaxed);
     }
 }
 
@@ -277,20 +302,51 @@ impl Resource {
     /// imports the buffer it is about to show every frame. The renderer
     /// (VirtioGpuContext::AttachResource) adds it to two sets and points it at the
     /// context's pipe, letting go of the pipe it pointed at before. Only a pipe resource
-    /// reads that, but the reference keeps a destroyed context's pipe and render thread
-    /// alive (VirtioGpuFrontend::destroyContext detaches nothing) until another context
-    /// attaches the resource or it is freed. zeroemu never detaches, so a repeat by the
-    /// context that attached it last is the only attach that changes nothing.
+    /// reads that, but the reference keeps the context's pipe alive, and with it the
+    /// context's render thread, until the resource is detached from that context or
+    /// freed (see `detach`). So a repeat by the context that attached it last is the
+    /// only attach that changes nothing.
     fn attach(&self, ctx: u32) {
         if ctx == 0 {
             return;
         }
         // Held across the call, so that the renderer's last attach is the one recorded.
-        let mut last = self.last_ctx.lock().unwrap();
-        if *last != ctx {
+        let mut a = self.attached.lock().unwrap();
+        if a.last != ctx {
             self.gpu.ctx_attach_resource(ctx, self.id);
-            *last = ctx;
+            a.last = ctx;
+            if !a.ctxs.contains(&ctx) {
+                a.ctxs.push(ctx);
+            }
         }
+    }
+
+    /// Detaches it from a context, as Linux does when a file closes its last handle to
+    /// it (virtio_gpu_gem_object_close, drivers/gpu/drm/virtio/virtgpu_gem.c), which a
+    /// closing file does for every handle before its context goes (drm_release runs
+    /// drm_gem_release before virtio_gpu_driver_postclose). The renderer then lets go
+    /// of whichever pipe the resource points at, the detached context's or not
+    /// (VirtioGpuResource::DetachFromContext clears it every time). Without a detach, a
+    /// buffer that outlives the process that attached it last (one SurfaceFlinger, the
+    /// launcher or a task snapshot still holds) keeps the dead context's pipe, and with
+    /// it that context's render thread, which the renderer waits for before it frees
+    /// what the context made (FrameBuffer::cleanupGuestProcess).
+    /// So a pipe resource that two files share through PRIME stops carrying transfers for
+    /// either when one of them closes its handle, until an import or execbuffer attaches it
+    /// again, as a TRANSFER doesn't. Linux does the same with this renderer: its transfer
+    /// ioctls attach nothing (virtgpu_ioctl.c), and the SDK's 37.1.11 library clears the
+    /// pipe in DetachFromContext as upstream does. No guest code is known to share one.
+    fn detach(&self, ctx: u32) {
+        if ctx == 0 {
+            return;
+        }
+        let mut a = self.attached.lock().unwrap();
+        let Some(i) = a.ctxs.iter().position(|&c| c == ctx) else { return };
+        a.ctxs.swap_remove(i);
+        self.gpu.ctx_detach_resource(ctx, self.id);
+        // The renderer points it at no pipe now, even if another context attached it
+        // last, so the next attach must be made whichever context makes it.
+        a.last = 0;
     }
 
     fn host_mem(self: &Arc<Self>) -> Result<Arc<DevMem>, i64> {
@@ -362,6 +418,23 @@ struct Gem {
 #[derive(Clone)]
 pub struct DmaBuf {
     gem: Arc<Gem>,
+    /// Counts the export once, however many clones an import or a map holds of it.
+    _export: Arc<Export>,
+}
+
+struct Export;
+
+impl DmaBuf {
+    fn new(gem: Arc<Gem>) -> DmaBuf {
+        DMABUFS.fetch_add(1, Ordering::Relaxed);
+        DmaBuf { gem, _export: Arc::new(Export) }
+    }
+}
+
+impl Drop for Export {
+    fn drop(&mut self) {
+        DMABUFS.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl DmaBuf {
@@ -409,11 +482,23 @@ struct Inner {
     next_res: u32,
     next_ctx: u32,
     next_fence: u64,
-    /// Those alive, for a debugging dump. Handles and dma-bufs keep them so.
-    resources: HashMap<u32, Weak<Resource>>,
+    /// Those alive, for a debugging dump and `stats`. Handles and dma-bufs keep them so.
+    resources: HashMap<u32, Tracked>,
     fences: HashMap<u64, FenceRec>,
     ctxs: HashMap<u32, Watch>,
+    /// The contexts the renderer has, for `stats`: each from just before it is created
+    /// until its destroy has returned, where `ctxs` lets go of it before its resources
+    /// are detached.
+    made: std::collections::HashSet<u32>,
     kms: Kms,
+}
+
+/// A resource as `stats` sees it, which holds nothing of the resource but its
+/// attachment record.
+struct Tracked {
+    res: Weak<Resource>,
+    size: u64,
+    attached: Arc<Mutex<Attached>>,
 }
 
 pub struct Device {
@@ -441,9 +526,11 @@ impl Device {
                 resources: HashMap::new(),
                 fences: HashMap::new(),
                 ctxs: HashMap::new(),
+                made: std::collections::HashSet::new(),
                 kms: Kms { fbs: HashMap::new(), blobs: HashMap::new(), next_fb: 1000, next_blob: 2000, fb: 0, crtc_active: false, seq: 0 },
             }),
         });
+        *DEVICE.lock().unwrap() = Arc::downgrade(&dev);
         let weak = Arc::downgrade(&dev);
         gpu.set_fence_handler(Arc::new(move |f| {
             if let Some(d) = weak.upgrade() {
@@ -479,9 +566,13 @@ impl Device {
             dev: self.clone(),
             card: block::minor(rdev) == 0,
             st: Mutex::new(OpenSt { ctx: 0, capset: 0, poll_mask: 0, atomic_cap: false }),
-            gems: Mutex::new(Gems { next: 1, off: crate::mm::program_page_size(), map: HashMap::new() }),
+            gems: Mutex::new(Gems { next: 1, off: crate::mm::program_page_size(), map: HashMap::new(), count: HashMap::new() }),
+            attaching: Mutex::new(()),
+            creating: Mutex::new(()),
             events: Arc::new(Evq { q: Mutex::new(VecDeque::new()) }),
             name: if block::minor(rdev) == 0 { "/dev/dri/card0" } else { "/dev/dri/renderD128" },
+            #[cfg(test)]
+            on_close: Mutex::new(None),
         }
     }
 
@@ -521,9 +612,89 @@ impl Device {
         let mut g = self.inner.lock().unwrap();
         // Now and then, so that the map stays the size of what is alive.
         if g.resources.len().is_power_of_two() {
-            g.resources.retain(|_, r| r.strong_count() > 0);
+            g.resources.retain(|_, t| t.res.strong_count() > 0);
         }
-        g.resources.insert(res.id, Arc::downgrade(res));
+        g.resources.insert(res.id, Tracked { res: Arc::downgrade(res), size: res.size, attached: res.attached.clone() });
+    }
+}
+
+/// What the guest holds of the GPU, for ZEROEMU_GPU_STATS and ZEROEMU_MEMSTAT. Besides
+/// the resources alive, it counts those the renderer still has attached to a context
+/// that is gone: the renderer keeps a context's pipe, and with it the render thread and
+/// all the GL objects of that context, for as long as a resource it attached last lives.
+/// It runs on the presenting thread and in a memory dump, so it waits for nothing that
+/// waits for the renderer: an attachment record an attach or detach holds across its
+/// renderer call is skipped and counted as busy, and if the device itself is held, only
+/// the counts kept outside it are given. And it holds no resource, so it never frees one.
+/// The device lives as long as the kernel.
+pub fn stats() -> Option<String> {
+    let dev = DEVICE.lock().unwrap().upgrade()?;
+    Some(dev.stats())
+}
+
+impl Device {
+    /// See `stats`.
+    fn stats(&self) -> String {
+        // A context is gone if the renderer had destroyed it when this looked: made by then
+        // (ids only grow) and no longer in `made`. One being created or closed meanwhile is
+        // still in it, and its resources are detached before it leaves.
+        const MB: u64 = 1 << 20;
+        let counts = format!(
+            "gpu objects: {} resources ({} MB), {} handles, {} dma-bufs",
+            RES_ALIVE.load(Ordering::Relaxed),
+            RES_BYTES.load(Ordering::Relaxed) / MB,
+            HANDLES.load(Ordering::Relaxed),
+            DMABUFS.load(Ordering::Relaxed)
+        );
+        let (made, last_made, fbs, records) = {
+            let g = match self.inner.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => return format!("{counts}; device busy"),
+            };
+            let records: Vec<(Weak<Resource>, u64, Arc<Mutex<Attached>>)> =
+                g.resources.values().filter(|t| t.res.strong_count() > 0).map(|t| (t.res.clone(), t.size, t.attached.clone())).collect();
+            (g.made.clone(), g.next_ctx, g.kms.fbs.len(), records)
+        };
+        let gone = |c: u32| c <= last_made && !made.contains(&c);
+        let (mut to_dead, mut dead_bytes, mut on_dead_pipe, mut busy) = (0, 0, 0, 0);
+        let mut dead = std::collections::HashSet::new();
+        let mut attachments = 0;
+        for (res, size, a) in &records {
+            let a = match a.try_lock() {
+                Ok(a) => a,
+                Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    busy += 1;
+                    continue;
+                }
+            };
+            // Freed since: the renderer has let go of it.
+            if res.strong_count() == 0 {
+                continue;
+            }
+            attachments += a.ctxs.len();
+            let to: Vec<u32> = a.ctxs.iter().copied().filter(|&c| gone(c)).collect();
+            if !to.is_empty() {
+                to_dead += 1;
+                dead_bytes += size;
+                dead.extend(to);
+            }
+            if a.last != 0 && gone(a.last) {
+                on_dead_pipe += 1;
+            }
+        }
+        format!(
+            "{counts}, {} contexts, {} fbs; renderer attachments {}, {} resources ({} MB) still attached to {} contexts that are gone, {} on a gone context's pipe{}",
+            made.len(),
+            fbs,
+            attachments,
+            to_dead,
+            dead_bytes / MB,
+            dead.len(),
+            on_dead_pipe,
+            if busy > 0 { format!("; {busy} busy, not counted") } else { String::new() }
+        )
     }
 }
 
@@ -531,6 +702,8 @@ struct Gems {
     next: u32,
     off: u64,
     map: HashMap<u32, Arc<Gem>>,
+    /// How many of `map`'s handles each resource has, by id.
+    count: HashMap<u32, u32>,
 }
 
 impl Gems {
@@ -545,7 +718,29 @@ impl Gems {
         self.next = self.next.wrapping_add(1).max(1);
         let gem = Arc::new(Gem { mmap_off: self.alloc_off(res.size), res });
         self.map.insert(handle, gem.clone());
+        *self.count.entry(gem.res.id).or_default() += 1;
+        HANDLES.fetch_add(1, Ordering::Relaxed);
         (handle, gem)
+    }
+
+    /// The handle's object, and whether it was the file's last handle to its resource.
+    fn remove(&mut self, handle: u32) -> Option<(Arc<Gem>, bool)> {
+        let gem = self.map.remove(&handle)?;
+        HANDLES.fetch_sub(1, Ordering::Relaxed);
+        let n = self.count.get_mut(&gem.res.id).map(|n| {
+            *n -= 1;
+            *n
+        });
+        if n == Some(0) {
+            self.count.remove(&gem.res.id);
+        }
+        Some((gem, n == Some(0)))
+    }
+}
+
+impl Drop for Gems {
+    fn drop(&mut self) {
+        HANDLES.fetch_sub(self.map.len() as u64, Ordering::Relaxed);
     }
 }
 
@@ -561,8 +756,33 @@ pub struct Open {
     card: bool,
     st: Mutex<OpenSt>,
     gems: Mutex<Gems>,
+    /// Held while a handle comes or goes together with the renderer attachment that
+    /// follows it, and while an execbuffer looks its objects up and attaches them, so that
+    /// the renderer's attachments are always those of the handles this file has: a close
+    /// can't detach an object an import on another thread has just given a handle again,
+    /// and an execbuffer can't attach one whose last handle a close has just let go of,
+    /// which nothing would detach. A create needs no hold: nothing can reach its object
+    /// before its handle is in. The file's context is read under it, as CONTEXT_INIT may
+    /// publish one meanwhile. Order: this, then `st` or `gems` (neither held across a
+    /// renderer call, so that other ioctls' lookups don't wait for the renderer) or the
+    /// resource's `attached`, then the renderer's own locks. The device's lock is never taken under
+    /// it, and the renderer's fence callbacks, which take that, take none of these.
+    attaching: Mutex<()>,
+    /// Held while CONTEXT_INIT checks the file has no context, creates one and publishes
+    /// it, as Linux holds `vfpriv->context_lock` (virtio_gpu_context_init_ioctl,
+    /// virtgpu_ioctl.c): two threads that both saw none made two, and the file kept and
+    /// destroyed only one. A lock of its own, not `attaching`, as it is held across
+    /// taking the device's lock, which `attaching` never is, and so that an import or
+    /// close doesn't wait for a context the renderer is creating. Order: this, then `st`
+    /// or the device's lock, one at a time, then the renderer's own locks; nothing takes
+    /// it holding another lock.
+    creating: Mutex<()>,
     events: Arc<Evq>,
     name: &'static str,
+    /// Called as GEM_CLOSE is about to take `attaching`, for tests that publish a context
+    /// only once a close has got there.
+    #[cfg(test)]
+    on_close: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Drop for Open {
@@ -583,8 +803,20 @@ impl Drop for Open {
         // whose fence callbacks take it.
         drop(k);
         drop(gone);
+        // As Linux closes a file (drm_release): its handles first, each detaching its
+        // object from the file's context (see Resource::detach), then the context.
+        let gems = std::mem::take(&mut self.gems.get_mut().unwrap_or_else(|p| p.into_inner()).map);
+        HANDLES.fetch_sub(gems.len() as u64, Ordering::Relaxed);
+        let mut done = std::collections::HashSet::new();
+        for g in gems.values() {
+            if done.insert(g.res.id) {
+                g.res.detach(ctx);
+            }
+        }
+        drop(gems);
         if ctx != 0 {
             self.dev.gpu.context_destroy(ctx);
+            self.dev.inner.lock().unwrap().made.remove(&ctx);
         }
     }
 }
@@ -861,14 +1093,27 @@ fn set_client_cap(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
 
 fn gem_close(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let b = io.read_mem(arg, 4)?;
-    o.gems.lock().unwrap().map.remove(&ru32(&b, 0));
+    #[cfg(test)]
+    if let Some(f) = o.on_close.lock().unwrap().clone() {
+        f();
+    }
+    let _attaching = o.attaching.lock().unwrap();
+    // Read under `attaching`: one read before could be 0 for a buffer made before
+    // CONTEXT_INIT that an execbuffer then attached to the new context, and detach nothing.
+    let ctx = o.st.lock().unwrap().ctx;
+    // Linux gives a file one handle per object, where zeroemu makes one for each
+    // import: the object is the file's until its last.
+    let gem = o.gems.lock().unwrap().remove(ru32(&b, 0));
+    if let Some((gem, true)) = gem {
+        gem.res.detach(ctx);
+    }
     Ok(0)
 }
 
 fn prime_handle_to_fd(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let mut b = io.read_mem(arg, 12)?;
     let gem = o.gem(ru32(&b, 0))?;
-    let fd = io.add_dma(DmaBuf { gem }, ru32(&b, 4) & O_CLOEXEC_FLAG != 0)?;
+    let fd = io.add_dma(DmaBuf::new(gem), ru32(&b, 4) & O_CLOEXEC_FLAG != 0)?;
     wu32(&mut b, 8, fd as u32);
     store(io, arg, &b)?;
     Ok(0)
@@ -877,9 +1122,11 @@ fn prime_handle_to_fd(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
 fn prime_fd_to_handle(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let mut b = io.read_mem(arg, 12)?;
     let dma = io.dma_of(ru32(&b, 8) as i32 as i64)?;
+    let attaching = o.attaching.lock().unwrap();
     let ctx = o.st.lock().unwrap().ctx;
     dma.gem.res.attach(ctx);
     let (handle, _) = o.gems.lock().unwrap().insert(dma.gem.res.clone());
+    drop(attaching);
     wu32(&mut b, 0, handle);
     store(io, arg, &b)?;
     Ok(0)
@@ -930,6 +1177,7 @@ fn virt_get_caps(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
 }
 
 fn virt_context_init(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
+    let _creating = o.creating.lock().unwrap();
     if o.st.lock().unwrap().ctx != 0 {
         return Err(EEXIST);
     }
@@ -973,15 +1221,21 @@ fn virt_context_init(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let mut g = o.dev.inner.lock().unwrap();
     g.next_ctx = g.next_ctx.wrapping_add(1).max(1);
     let ctx = g.next_ctx;
+    g.made.insert(ctx);
     drop(g);
-    o.dev.gpu.context_create(ctx, &name, capset)?;
+    if let Err(e) = o.dev.gpu.context_create(ctx, &name, capset) {
+        o.dev.inner.lock().unwrap().made.remove(&ctx);
+        return Err(e);
+    }
+    // The fence watch first: another ioctl uses the context once it sees it in `st`, and
+    // a fence it makes there that signals before the watch is in sends no event.
+    o.dev.inner.lock().unwrap().ctxs.insert(ctx, Watch { ev: Arc::downgrade(&o.events), mask });
     {
         let mut st = o.st.lock().unwrap();
         st.ctx = ctx;
         st.capset = capset;
         st.poll_mask = mask;
     }
-    o.dev.inner.lock().unwrap().ctxs.insert(ctx, Watch { ev: Arc::downgrade(&o.events), mask });
     let _ = rings;
     Ok(0)
 }
@@ -1005,18 +1259,22 @@ fn guest_backing(phys: &Arc<PhysMem>, size: u64) -> Result<(Arc<crate::mm::Share
     Ok((obj, iov))
 }
 
-/// `ctx` is the context it was created attached to, if any.
+/// `ctx` is the context it was created attached to, if any; `image` its declared image
+/// (see `Resource::image`).
 /// A resource with neither guest pages nor host memory gets its guest pages on first use.
-fn new_res(dev: &Device, id: u32, size: u64, blob_mem: u32, guest: Option<Arc<crate::mm::SharedObject>>, ctx: u32) -> Arc<Resource> {
+fn new_res(dev: &Device, id: u32, size: u64, blob_mem: u32, guest: Option<Arc<crate::mm::SharedObject>>, ctx: u32, image: Option<(u32, u32, u64)>) -> Arc<Resource> {
+    RES_ALIVE.fetch_add(1, Ordering::Relaxed);
+    RES_BYTES.fetch_add(size, Ordering::Relaxed);
     Arc::new(Resource {
         id,
         size,
         blob_mem,
         lazy: guest.is_none() && blob_mem == 0,
+        image,
         guest: Mutex::new(guest),
         mapped: Mutex::new(Weak::new()),
         mapped_once: AtomicBool::new(false),
-        last_ctx: Mutex::new(ctx),
+        attached: Arc::new(Mutex::new(if ctx == 0 { Attached::default() } else { Attached { ctxs: vec![ctx], last: ctx } })),
         gpu: dev.gpu.clone(),
         phys: dev.phys.clone(),
     })
@@ -1031,17 +1289,70 @@ fn is_pipe(args: &Resource3d) -> bool {
     args.target == PIPE_BUFFER && args.bind == VIRGL_BIND_CUSTOM
 }
 
+/// The bytes a pixel of a packed virgl format takes, as the renderer works out what a
+/// transfer touches (GetTransferSize). Four for any format not listed, which is what
+/// zeroemu took for every format before it honoured the guest's size.
+fn bytes_per_pixel(virgl_format: u32) -> u32 {
+    match virgl_format {
+        64 => 1,                // R8_UNORM, which pipes and blobs are made as
+        7 | 16 | 48 | 65 => 2,  // B5G6R5, Z16, R16, R8G8
+        66 => 3,                // R8G8B8
+        94 | 126 => 8,          // R16G16B16A16_FLOAT, Z32_FLOAT_S8X24_UINT
+        _ => 4,
+    }
+}
+
+/// The bytes a transfer of a whole image of a virgl format touches in the renderer's copy
+/// of the guest pages, as the renderer works it out (GetTransferSize in the SDK's 37.1.11
+/// library, the same layouts as upstream's virgl_format_to_total_xfer_len in
+/// VirtioGpuFormatUtils.h): rows of `bytes_per_pixel` for a packed format, and for the
+/// YUV formats a luma plane and chroma planes half its height, NV12 and P010 one of
+/// interleaved pairs, YV12 two of half its width with its luma rows padded to a multiple
+/// of 32 pixels. The renderer transfers no other format, which gets four bytes a pixel.
+fn image_size(virgl_format: u32, width: u32, height: u32) -> Option<u64> {
+    const YV12: u32 = 163;
+    const NV12: u32 = 166;
+    const P010: u32 = 314;
+    let (w, h) = (width as u64, height as u64);
+    // (bytes of a luma row, bytes of all the chroma rows of one luma row pair)
+    let (luma, chroma) = match virgl_format {
+        NV12 => (w, w),
+        P010 => (2 * w, 2 * w),
+        YV12 => (w.next_multiple_of(32), w.next_multiple_of(32)),
+        f => return (bytes_per_pixel(f) as u64).checked_mul(w)?.checked_mul(h),
+    };
+    luma.checked_mul(h)?.checked_add(chroma.checked_mul(h / 2)?)
+}
+
 fn virt_res_create(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let mut b = load(io, arg, 0x44, 56)?;
     let width = ru32(&b, 12);
     let height = ru32(&b, 16);
     let depth = ru32(&b, 20).max(1);
     let array = ru32(&b, 24).max(1);
-    let stride = width.saturating_mul(4);
     // Checked: a product that wrapped to something small would back the resource with
     // less than the renderer is about to be told it has.
-    let size = (stride as u64).checked_mul(height as u64).and_then(|s| s.checked_mul(depth as u64)).and_then(|s| s.checked_mul(array as u64)).ok_or(EINVAL)?;
-    if size == 0 || size > (1 << 32) {
+    let least = image_size(ru32(&b, 4), width, height)
+        .and_then(|s| s.checked_mul(depth as u64))
+        .and_then(|s| s.checked_mul(array as u64))
+        .ok_or(EINVAL)?;
+    // Refused before it is rounded: a product near u64::MAX rounds up past it, to 0, and
+    // the reply could not give it anyway.
+    if least > u32::MAX as u64 {
+        return Err(EINVAL);
+    }
+    // The guest's size, as Linux backs the object with (virtio_gpu_resource_create_ioctl,
+    // virtgpu_ioctl.c): minigbm and gfxstream's pipes say what they need there. But never
+    // less than the renderer may touch, as its transfers are bounded by the resource's
+    // format and size alone and run inside this process. Page-aligned, as Linux's object
+    // is (drm_gem_shmem_create).
+    let size = (ru32(&b, 48) as u64).max(least).next_multiple_of(crate::mm::program_page_size());
+    if trace() {
+        let (format, bind) = (ru32(&b, 4), ru32(&b, 8));
+        eprintln!("[drm] {} res_create format {format} {width}x{height}x{depth} bind {bind:#x} asked {} least {least} size {size}", io.comm(), ru32(&b, 48));
+    }
+    // The reply and RESOURCE_INFO give the size in 32 bits: 4 GiB would read as none.
+    if least == 0 || size > u32::MAX as u64 {
         return Err(EINVAL);
     }
     let id = o.dev.alloc_res();
@@ -1070,13 +1381,17 @@ fn virt_res_create(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     // Opening a handle attaches the object to the file's context (drm_gem_handle_create).
     let ctx = o.st.lock().unwrap().ctx;
     o.dev.gpu.resource_create(&args, iov, ctx)?;
-    let res = new_res(&o.dev, id, size, 0, guest, ctx);
+    let res = new_res(&o.dev, id, size, 0, guest, ctx, (!pipe).then_some((width, height, depth as u64 * array as u64)));
     o.dev.track_res(&res);
     let (handle, _) = o.gems.lock().unwrap().insert(res);
     wu32(&mut b, 40, handle);
     wu32(&mut b, 44, id);
+    // Linux writes back only the two handles (virtio_gpu_resource_create_ioctl). The size
+    // is the object's, never less than the guest asked, which gfxstream's guest library
+    // maps (LinuxVirtGpuDevice::createResource). The stride is left as the guest gave it:
+    // neither that library nor minigbm reads it back, and one row's bytes don't describe
+    // a planar format.
     wu32(&mut b, 48, size as u32);
-    wu32(&mut b, 52, stride);
     store(io, arg, &b)?;
     Ok(0)
 }
@@ -1111,7 +1426,7 @@ fn virt_create_blob(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let blob = Blob { blob_mem: mem, blob_flags: flags, blob_id, size };
     // Host blobs have no guest pages.
     o.dev.gpu.resource_create_blob(ctx, id, &blob, iov, &cmd)?;
-    let res = new_res(&o.dev, id, size, mem, guest, ctx);
+    let res = new_res(&o.dev, id, size, mem, guest, ctx, None);
     o.dev.track_res(&res);
     let (handle, _) = o.gems.lock().unwrap().insert(res);
     wu32(&mut b, 8, handle);
@@ -1155,6 +1470,26 @@ fn virt_transfer(o: &Open, cmd: u64, arg: u64, io: &mut dyn Io) -> Result<i64, i
     if trace() {
         let dir = if ioc_nr(cmd) == 0x46 { "FROM_HOST" } else { "TO_HOST" };
         eprintln!("[drm] {} xfer {dir} res {} {}x{} at {},{} off {} size {}", io.comm(), gem.res.id, t.bx.w, t.bx.h, t.bx.x, t.bx.y, t.offset, gem.res.size);
+    }
+    // A pipe transfer moves bytes [x, x + w) of the renderer's copy of the guest pages,
+    // which is the resource's size. The SDK's 37.1.11 library checks a read against the
+    // copy (ReadFromPipeToLinear) with x + w added in 32 bits, so a sum that wraps
+    // passes and the render thread's reply lands past the copy, in this process. A write
+    // is checked against the width and the copy as it is taken from the guest's pages
+    // (TransferWithIov). No transfer the guest means goes past the resource: a row of
+    // any resource is at most its size.
+    if t.bx.x as u64 + t.bx.w as u64 > gem.res.size {
+        return Err(EINVAL);
+    }
+    // A transfer of a resource made as an image also stays in the image. The renderer
+    // checks the first row against the height, and the last row's end only against its
+    // copy of the guest pages (TransferWithIov), which the guest's size can make larger
+    // than the image, so a box past the last row would otherwise be taken. Linux leaves it
+    // to the host. Level 0's image, as a smaller level's box is within it.
+    if let Some((width, height, layers)) = gem.res.image
+        && (t.bx.x as u64 + t.bx.w as u64 > width as u64 || t.bx.y as u64 + t.bx.h as u64 > height as u64 || t.bx.z as u64 + t.bx.d as u64 > layers)
+    {
+        return Err(EINVAL);
     }
     if gem.res.lazy {
         gem.res.guest_pages()?;
@@ -1207,13 +1542,32 @@ fn virt_exec(o: &Open, cmd: u64, arg: u64, io: &mut dyn Io) -> Result<i64, i64> 
             }
         }
     }
+    // Held until the renderer has the command, as Linux holds a reference to each object
+    // on the command until it completes (virtio_gpu_array_from_handles in
+    // virtio_gpu_init_submit_buflist, virtgpu_submit.c, let go in
+    // virtio_gpu_dequeue_ctrl_func, virtgpu_vq.c): a close of the last handle on another
+    // thread meanwhile can't free a resource the command names. The renderer looks those
+    // up while it handles the submit (VirtioGpuFrontend::SubmitCmd), before it returns.
+    // Only the lifetime is held, not the attachment: in Linux a close after the lookup
+    // queues its detach on the control queue the submit goes to next, so the renderer
+    // may see the detach first, and `attaching` is let go of before the submit as well.
+    // The context read at the start is the one to attach to, though read outside
+    // `attaching`: it is not 0, and a file that has a context keeps it until it closes
+    // (CONTEXT_INIT refuses a second).
+    let mut named = Vec::with_capacity(nbo);
     if nbo > 0 {
         let raw = io.read_mem(bos, nbo * 4)?;
+        let _attaching = o.attaching.lock().unwrap();
         for i in 0..nbo {
-            o.gem(ru32(&raw, i * 4))?.res.attach(ctx);
+            let gem = o.gem(ru32(&raw, i * 4))?;
+            gem.res.attach(ctx);
+            named.push(gem);
         }
     }
-    o.dev.gpu.submit(ctx, &cmd, &in_fences)?;
+    let submitted = o.dev.gpu.submit(ctx, &cmd, &in_fences);
+    // Not before: the last hold on a resource frees it in the renderer.
+    drop(named);
+    submitted?;
     if flags & EXEC_FENCE_OUT != 0 {
         let fd = make_fence(&o.dev, ctx, ring, io, true)?;
         wu32(&mut b, 28, fd as u32);
@@ -1282,11 +1636,16 @@ fn write_ids(io: &mut dyn Io, ptr: u64, count: u32, ids: &[u32]) -> Result<(), i
 fn mode_getcrtc(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     card(o)?;
     let mut b = load(io, arg, 0xa1, 104)?;
-    let k = &o.dev.inner.lock().unwrap().kms;
+    // Not held across the store, which takes the address space's lock, which a thread can
+    // hold across a resource's last unmap and so across a renderer call: `stats` takes it.
+    let (fb, active) = {
+        let k = &o.dev.inner.lock().unwrap().kms;
+        (k.fb, k.crtc_active)
+    };
     wu32(&mut b, 12, ID_CRTC);
-    wu32(&mut b, 16, k.fb);
-    wu32(&mut b, 32, u32::from(k.crtc_active));
-    if k.crtc_active {
+    wu32(&mut b, 16, fb);
+    wu32(&mut b, 32, u32::from(active));
+    if active {
         b[36..36 + 68].copy_from_slice(&modeinfo(o.dev.display));
     }
     store(io, arg, &b)?;
@@ -1626,7 +1985,7 @@ fn mode_create_dumb(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
         flags: 0,
     };
     o.dev.gpu.resource_create(&args, iov, 0)?;
-    let res = new_res(&o.dev, id, size, 0, Some(guest), 0);
+    let res = new_res(&o.dev, id, size, 0, Some(guest), 0, None);
     o.dev.track_res(&res);
     let (handle, _) = o.gems.lock().unwrap().insert(res);
     wu32(&mut b, 16, handle);
@@ -2026,11 +2385,609 @@ mod tests {
         // Made attached to context 1, then imported by 2 every frame, once by 3 (which
         // then dies), and again by 2. The renderer must see 2 attach it after 3 did, or
         // it keeps 3's pipe alive.
-        let res = new_res(&dev, 5, 4096, 0, None, 1);
+        let res = new_res(&dev, 5, 4096, 0, None, 1, None);
         for ctx in [1, 2, 2, 2, 3, 2, 2, 0] {
             res.attach(ctx);
         }
         assert_eq!(fake.attaches(), vec![(2, 5), (3, 5), (2, 5)]);
+    }
+
+    /// A render node with a gfxstream GLES context.
+    fn render_with_context(dev: &Arc<Device>, m: &mut Mem) -> (Open, u32) {
+        let f = dev.open(render_rdev());
+        m.buf[..16].fill(0);
+        wu64(&mut m.buf, 0x300, 1);
+        wu64(&mut m.buf, 0x308, gpu::CAPSET_GFXSTREAM_GLES as u64);
+        wu32(&mut m.buf, 0, 1);
+        wu64(&mut m.buf, 8, 0x300);
+        ioctl(&f, ioc(3, 0x4b, 16), 0, m).unwrap();
+        let ctx = f.st.lock().unwrap().ctx;
+        (f, ctx)
+    }
+
+    /// RESOURCE_CREATE: (bo handle, resource id).
+    fn res_create(f: &Open, m: &mut Mem, format: u32, bind: u32, width: u32, height: u32, size: u32) -> (u32, u32) {
+        m.buf[..56].fill(0);
+        wu32(&mut m.buf, 4, format);
+        wu32(&mut m.buf, 8, bind);
+        wu32(&mut m.buf, 12, width);
+        wu32(&mut m.buf, 16, height);
+        wu32(&mut m.buf, 48, size);
+        ioctl(f, ioc(3, 0x44, 56), 0, m).unwrap();
+        (ru32(&m.buf, 40), ru32(&m.buf, 44))
+    }
+
+    /// A file that closes lets go of its context's pipe in every resource that outlives
+    /// it, as Linux detaches each of its handles before it destroys the context. A
+    /// buffer the app drew into last, and that SurfaceFlinger still holds, kept the
+    /// app's pipe, render thread and GL objects in the renderer for good.
+    #[test]
+    fn closing_a_file_detaches_its_resources_before_its_context_goes() {
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let (app, app_ctx) = render_with_context(&dev, &mut m);
+        let (sf, sf_ctx) = render_with_context(&dev, &mut m);
+
+        // The app makes a window buffer and its pipe; SurfaceFlinger imports the buffer.
+        let (buf, buf_id) = res_create(&app, &mut m, 67, 0, 64, 64, 64 * 64 * 4);
+        let (_, pipe_id) = res_create(&app, &mut m, 64, 1 << 17, 1 << 20, 1, 1 << 20);
+        m.buf[..12].fill(0);
+        wu32(&mut m.buf, 0, buf);
+        ioctl(&app, ioc(3, 0x2d, 12), 0, &mut m).unwrap();
+        let fd = ru32(&m.buf, 8);
+        m.buf[..12].fill(0);
+        wu32(&mut m.buf, 8, fd);
+        ioctl(&sf, ioc(3, 0x2e, 12), 0, &mut m).unwrap();
+        let sf_buf = ru32(&m.buf, 0);
+        assert_eq!(fake.on_pipe_of(sf_ctx), vec![buf_id]);
+
+        // The app draws into it last: an execbuffer naming it.
+        wu32(&mut m.buf, 0x500, buf);
+        m.buf[..48].fill(0);
+        wu64(&mut m.buf, 16, 0x500);
+        wu32(&mut m.buf, 24, 1);
+        ioctl(&app, ioc(3, 0x42, 48), 0, &mut m).unwrap();
+        let mut pipes = fake.on_pipe_of(app_ctx);
+        pipes.sort();
+        assert_eq!(pipes, vec![buf_id, pipe_id]);
+
+        // The app dies. SurfaceFlinger (and the exported fd) still hold the buffer.
+        drop(app);
+        assert!(fake.on_pipe_of(app_ctx).is_empty(), "a live resource keeps the dead context's pipe");
+        let calls = fake.calls();
+        let destroyed = calls.iter().position(|c| *c == ("destroy", app_ctx, 0)).unwrap();
+        let detached = calls.iter().position(|c| *c == ("detach", app_ctx, buf_id)).unwrap();
+        assert!(detached < destroyed, "detached before the context went: {calls:?}");
+
+        // SurfaceFlinger closes its handle: the buffer is no longer attached to it.
+        m.buf[..8].fill(0);
+        wu32(&mut m.buf, 0, sf_buf);
+        ioctl(&sf, ioc(3, 0x09, 8), 0, &mut m).unwrap();
+        assert!(fake.calls().contains(&("detach", sf_ctx, buf_id)));
+    }
+
+    /// RESOURCE_CREATE: (bo handle, resource id, size), or the error.
+    fn try_res_create(f: &Open, m: &mut Mem, format: u32, bind: u32, width: u32, height: u32, size: u32) -> Result<(u32, u32, u32), i64> {
+        m.buf[..56].fill(0);
+        wu32(&mut m.buf, 4, format);
+        wu32(&mut m.buf, 8, bind);
+        wu32(&mut m.buf, 12, width);
+        wu32(&mut m.buf, 16, height);
+        wu32(&mut m.buf, 48, size);
+        ioctl(f, ioc(3, 0x44, 56), 0, m)?;
+        Ok((ru32(&m.buf, 40), ru32(&m.buf, 44), ru32(&m.buf, 48)))
+    }
+
+    /// A TRANSFER_TO_HOST (or FROM_HOST) of [x, x + w) of a resource's first row.
+    fn transfer(f: &Open, m: &mut Mem, handle: u32, to_host: bool, x: u32, w: u32) -> Result<i64, i64> {
+        m.buf[..48].fill(0);
+        wu32(&mut m.buf, 0, handle);
+        wu32(&mut m.buf, 4, x);
+        wu32(&mut m.buf, 16, w);
+        wu32(&mut m.buf, 20, 1);
+        wu32(&mut m.buf, 24, 1);
+        ioctl(f, ioc(1, if to_host { 0x47 } else { 0x46 }, 48), 0, m)
+    }
+
+    /// RESOURCE_CREATE backs a resource with the size the guest asks for, as Linux does,
+    /// and never with less than its format and size take: gfxstream's 1 MiB pipe is 1 MiB
+    /// of R8, not 4.
+    #[test]
+    fn resource_create_honours_the_guests_size() {
+        let phys = PhysMem::new(Arc::new(NoHv));
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), phys);
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let (f, _) = render_with_context(&dev, &mut m);
+        let info = |m: &mut Mem, handle: u32| {
+            m.buf[..16].fill(0);
+            wu32(&mut m.buf, 0, handle);
+            ioctl(&f, ioc(3, 0x45, 16), 0, m).unwrap();
+            ru32(&m.buf, 8)
+        };
+        let (pipe, pipe_id) = res_create(&f, &mut m, 64, 1 << 17, 1 << 20, 1, 1 << 20);
+        assert_eq!(info(&mut m, pipe), 1 << 20);
+        assert_eq!(fake.backing_of(pipe_id), Some(1 << 20), "the renderer's copy is the pipe's size");
+        // More than the format takes: the reply, RESOURCE_INFO and the backing all say so.
+        let (big, big_id, size) = try_res_create(&f, &mut m, 64, 1 << 17, 1 << 20, 1, 2 << 20).unwrap();
+        assert_eq!((size, info(&mut m, big), fake.backing_of(big_id)), (2 << 20, 2 << 20, Some(2 << 20)));
+        // The renderer forgets it once it is freed.
+        gem_close(&f, big);
+        assert_eq!(fake.backing_of(big_id), None);
+        // And for a buffer that gets its guest pages on first use.
+        let (lazy, lazy_id, size) = try_res_create(&f, &mut m, 67, 0, 64, 64, 1 << 16).unwrap();
+        assert_eq!((size, info(&mut m, lazy)), (1 << 16, 1 << 16));
+        transfer(&f, &mut m, lazy, true, 0, 64).unwrap();
+        assert_eq!(fake.backing_of(lazy_id), Some(1 << 16));
+        // Too small a size, or none, gets what the format takes.
+        let (rgba, _) = res_create(&f, &mut m, 67, 0, 64, 64, 4096);
+        assert_eq!(info(&mut m, rgba), 64 * 64 * 4);
+        let (fp16, _) = res_create(&f, &mut m, 94, 0, 64, 64, 0);
+        assert_eq!(info(&mut m, fp16), 64 * 64 * 8);
+        // A transfer past the end of the pipe is refused before the renderer sees it (the
+        // fake takes any): here one whose x + w wraps in 32 bits, which the SDK's
+        // renderer's own check of a pipe read passes.
+        assert_eq!(transfer(&f, &mut m, pipe, false, 0xffff_fff8, 16), Err(EINVAL));
+        assert_eq!(transfer(&f, &mut m, pipe, true, (1 << 20) - 8, 16), Err(EINVAL));
+    }
+
+    /// A transfer stays in the image the resource was declared as, whatever size the guest
+    /// backed it with: the renderer checks only a transfer's first row against the height,
+    /// and its end against the backing, so two rows from the last of a 64x64 image with 64
+    /// KiB behind it went through.
+    #[test]
+    fn a_transfer_past_the_declared_image_is_refused() {
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let (f, _) = render_with_context(&dev, &mut m);
+        let (img, img_id, size) = try_res_create(&f, &mut m, 67, 0, 64, 64, 1 << 16).unwrap();
+        assert_eq!(size, 1 << 16);
+        let xfer = |m: &mut Mem, handle: u32, (x, y, z): (u32, u32, u32), (w, h, d): (u32, u32, u32)| {
+            m.buf[..48].fill(0);
+            for (at, v) in [(0, handle), (4, x), (8, y), (12, z), (16, w), (20, h), (24, d)] {
+                wu32(&mut m.buf, at, v);
+            }
+            ioctl(&f, ioc(1, 0x47, 48), 0, m)
+        };
+        assert_eq!(xfer(&mut m, img, (0, 62, 0), (64, 2, 1)), Ok(0));
+        assert_eq!(xfer(&mut m, img, (0, 63, 0), (64, 2, 1)), Err(EINVAL));
+        assert_eq!(xfer(&mut m, img, (1, 0, 0), (64, 1, 1)), Err(EINVAL));
+        assert_eq!(xfer(&mut m, img, (0, 0, 1), (64, 1, 1)), Err(EINVAL));
+        assert_eq!(xfer(&mut m, img, (0, u32::MAX, 0), (64, 2, 1)), Err(EINVAL));
+        // A box the guest pages couldn't take is refused before any are made.
+        let (lazy, lazy_id, _) = try_res_create(&f, &mut m, 67, 0, 64, 64, 1 << 16).unwrap();
+        assert_eq!(xfer(&mut m, lazy, (0, 64, 0), (64, 1, 1)), Err(EINVAL));
+        assert_eq!(fake.backing_of(lazy_id), None);
+        assert_eq!(fake.backing_of(img_id), Some(1 << 16));
+    }
+
+    /// The YUV formats are as big as the renderer lays them out (GetTransferSize): a
+    /// 1080p NV12 video frame is 1.5 bytes a pixel, not 4, and a narrow YV12 one has its
+    /// rows padded to 32 pixels.
+    #[test]
+    fn resource_create_sizes_yuv_as_the_renderer_does() {
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let (f, _) = render_with_context(&dev, &mut m);
+        let page = crate::mm::program_page_size() as u32;
+        let (_, _, nv12) = try_res_create(&f, &mut m, 166, 0, 1920, 1080, 3_110_400).unwrap();
+        assert_eq!(nv12, 3_110_400u32.next_multiple_of(page));
+        // 32 * 2 of luma and 16 * 1 of each chroma plane.
+        assert_eq!(image_size(163, 8, 2), Some(96));
+        // 32 * 2048 of luma and 16 * 1024 of each chroma plane, where rows of 8 pixels
+        // would be 24 KiB and four bytes a pixel 64 KiB: on other pages at 4 and 16 KiB.
+        assert_eq!(image_size(163, 8, 2048), Some(98_304));
+        let (_, _, yv12) = try_res_create(&f, &mut m, 163, 0, 8, 2048, 0).unwrap();
+        assert_eq!(yv12, 98_304u32.next_multiple_of(page));
+        let (_, _, p010) = try_res_create(&f, &mut m, 314, 0, 16, 256, 0).unwrap();
+        assert_eq!(p010, 12288u32.next_multiple_of(page));
+    }
+
+    /// RESOURCE_CREATE's reply leaves the stride as the guest gave it, as Linux does, and
+    /// gives the size the object has: a 1080p NV12 frame with its 1,920-byte luma rows was
+    /// told rows of 7,680 bytes, which times its height is more than it has, and a packed
+    /// buffer made as minigbm makes one, with no stride, was told one.
+    #[test]
+    fn resource_create_leaves_the_stride_and_gives_the_size() {
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let (f, _) = render_with_context(&dev, &mut m);
+        let page = crate::mm::program_page_size() as u32;
+        let create = |m: &mut Mem, format: u32, width: u32, height: u32, size: u32, stride: u32| {
+            m.buf[..56].fill(0);
+            for (at, v) in [(4, format), (12, width), (16, height), (48, size), (52, stride)] {
+                wu32(&mut m.buf, at, v);
+            }
+            ioctl(&f, ioc(3, 0x44, 56), 0, m).unwrap();
+            (ru32(&m.buf, 48), ru32(&m.buf, 52))
+        };
+        assert_eq!(create(&mut m, 166, 1920, 1080, 3_110_400, 1920), (3_110_400u32.next_multiple_of(page), 1920));
+        assert_eq!(create(&mut m, 67, 64, 64, 0, 0), ((64 * 64 * 4u32).next_multiple_of(page), 0));
+    }
+
+    /// RESOURCE_CREATE refuses a size its 32-bit reply can't give, as 4 GiB would read as 0.
+    #[test]
+    fn resource_create_refuses_four_gib() {
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let (f, _) = render_with_context(&dev, &mut m);
+        // In the last page below 4 GiB, which rounds up to it. Not a pipe, so not backed.
+        assert_eq!(try_res_create(&f, &mut m, 64, 0, 16, 1, 0xffff_f001), Err(EINVAL));
+        let (_, _, size) = try_res_create(&f, &mut m, 64, 0, 16, 1, 0x8000_0000).unwrap();
+        assert_eq!(size, 0x8000_0000);
+        // R8 641 x 6,700,417 x u32::MAX is 2^64 - 1 bytes, which page rounding would wrap to 0.
+        m.buf[..56].fill(0);
+        wu32(&mut m.buf, 4, 64);
+        wu32(&mut m.buf, 12, 641);
+        wu32(&mut m.buf, 16, 6_700_417);
+        wu32(&mut m.buf, 20, u32::MAX);
+        wu32(&mut m.buf, 24, 1);
+        assert_eq!(ioctl(&f, ioc(3, 0x44, 56), 0, &mut m), Err(EINVAL));
+    }
+
+    /// PRIME_HANDLE_TO_FD then the fd's DmaBuf.
+    fn export(f: &Open, m: &mut Mem, handle: u32) -> DmaBuf {
+        m.buf[..12].fill(0);
+        wu32(&mut m.buf, 0, handle);
+        ioctl(f, ioc(3, 0x2d, 12), 0, m).unwrap();
+        let fd = ru32(&m.buf, 8);
+        m.dma_of(fd as i64).unwrap()
+    }
+
+    /// PRIME_FD_TO_HANDLE of a dma-buf, in a memory of its own: the handle.
+    fn import(f: &Open, dma: &DmaBuf) -> u32 {
+        let mut m = Mem { buf: vec![0u8; 64], syncs: Vec::new(), dmas: vec![dma.clone()] };
+        wu32(&mut m.buf, 8, 101);
+        ioctl(f, ioc(3, 0x2e, 12), 0, &mut m).unwrap();
+        ru32(&m.buf, 0)
+    }
+
+    fn gem_close(f: &Open, handle: u32) {
+        let mut m = Mem { buf: vec![0u8; 64], syncs: Vec::new(), dmas: Vec::new() };
+        wu32(&mut m.buf, 0, handle);
+        ioctl(f, ioc(3, 0x09, 8), 0, &mut m).unwrap();
+    }
+
+    /// Two threads of one process, released together as often as it takes. A failed
+    /// check stops them both.
+    fn race(rounds: usize, mut before: impl FnMut(), a: impl Fn() + Sync, b: impl Fn() + Sync, mut after: impl FnMut(usize)) {
+        use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+        let go = std::sync::Barrier::new(3);
+        let done = std::sync::Barrier::new(3);
+        let stop = AtomicBool::new(false);
+        let failed = Mutex::new(None);
+        std::thread::scope(|s| {
+            for f in [&a as &(dyn Fn() + Sync), &b] {
+                let (go, done, stop, failed) = (&go, &done, &stop, &failed);
+                s.spawn(move || {
+                    loop {
+                        go.wait();
+                        if stop.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        if let Err(e) = catch_unwind(AssertUnwindSafe(f)) {
+                            failed.lock().unwrap().get_or_insert(e);
+                        }
+                        done.wait();
+                    }
+                });
+            }
+            for i in 0..rounds {
+                before();
+                go.wait();
+                done.wait();
+                if let Err(e) = catch_unwind(AssertUnwindSafe(|| after(i))) {
+                    failed.lock().unwrap().get_or_insert(e);
+                }
+                if failed.lock().unwrap().is_some() {
+                    break;
+                }
+            }
+            stop.store(true, Ordering::Relaxed);
+            go.wait();
+        });
+        if let Some(e) = failed.into_inner().unwrap() {
+            resume_unwind(e);
+        }
+    }
+
+    /// A close of a file's last handle to a buffer and an import of the same buffer on
+    /// another thread leave the renderer with the buffer attached to the file's context,
+    /// which has a handle to it: whichever goes first, the close's detach never lands
+    /// after the import's handle.
+    #[test]
+    fn a_close_racing_an_import_leaves_the_buffer_attached() {
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let (f, ctx) = render_with_context(&dev, &mut m);
+        let (first, id) = res_create(&f, &mut m, 67, 0, 64, 64, 0);
+        let dma = export(&f, &mut m, first);
+        let closing = AtomicU64::new(first as u64);
+        let imported = AtomicU64::new(0);
+        race(
+            20_000,
+            || {},
+            || gem_close(&f, closing.load(Ordering::Relaxed) as u32),
+            || imported.store(import(&f, &dma) as u64, Ordering::Relaxed),
+            |i| {
+                assert_eq!(f.gems.lock().unwrap().map.len(), 1);
+                assert!(fake.on_pipe_of(ctx).contains(&id), "round {i}: the file has a handle, the renderer no attachment");
+                closing.store(imported.load(Ordering::Relaxed), Ordering::Relaxed);
+            },
+        );
+    }
+
+    /// Threads of one process that race CONTEXT_INIT on one file make one context: one
+    /// succeeds, the rest get EEXIST, and once the file closes the renderer has none left.
+    /// Two that both saw no context made two, and the file destroyed only the one it kept.
+    #[test]
+    fn racing_context_inits_make_one_context() {
+        const THREADS: usize = 8;
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        for round in 0..500 {
+            let f = dev.open(render_rdev());
+            let go = std::sync::Barrier::new(THREADS);
+            let results: Vec<Result<i64, i64>> = std::thread::scope(|s| {
+                let threads: Vec<_> = (0..THREADS)
+                    .map(|_| {
+                        let (f, go) = (&f, &go);
+                        s.spawn(move || {
+                            let mut m = Mem { buf: vec![0u8; 1 << 12], syncs: Vec::new(), dmas: Vec::new() };
+                            wu64(&mut m.buf, 0x300, 1);
+                            wu64(&mut m.buf, 0x308, gpu::CAPSET_GFXSTREAM_GLES as u64);
+                            wu32(&mut m.buf, 0, 1);
+                            wu64(&mut m.buf, 8, 0x300);
+                            go.wait();
+                            ioctl(f, ioc(3, 0x4b, 16), 0, &mut m)
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "round {round}: {results:?}");
+            assert_eq!(results.iter().filter(|r| **r == Err(EEXIST)).count(), THREADS - 1, "round {round}: {results:?}");
+            drop(f);
+            assert_eq!(fake.contexts(), 0, "round {round}: a context outlived its file");
+            let g = dev.inner.lock().unwrap();
+            assert!(g.made.is_empty() && g.ctxs.is_empty(), "round {round}: made {:?}, {} watched", g.made, g.ctxs.len());
+        }
+    }
+
+    /// A resource an execbuffer names is still in the renderer when the submit runs, even
+    /// if another thread closes the file's last handle to it once it has been looked up,
+    /// as Linux holds the objects on the command. The close still detaches it, as Linux's
+    /// does, and the resource goes once the submit has returned.
+    #[test]
+    fn an_execbuffer_keeps_what_it_names_through_the_submit() {
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let (f, ctx) = render_with_context(&dev, &mut m);
+        let (handle, id) = res_create(&f, &mut m, 67, 0, 64, 64, 0);
+        let (in_submit, wait) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        // Holds the submit until `release` is gone, which every path below lets go of
+        // before it joins anything.
+        fake.on_submit(Arc::new(move || {
+            let _ = in_submit.send(());
+            let _ = released.lock().unwrap().recv();
+        }));
+        let f = &f;
+        let (submitted, closed, alive, exec) = std::thread::scope(|s| {
+            let exec = s.spawn(move || {
+                let mut m = Mem { buf: vec![0u8; 1 << 12], syncs: Vec::new(), dmas: Vec::new() };
+                wu32(&mut m.buf, 0x500, handle);
+                wu64(&mut m.buf, 16, 0x500);
+                wu32(&mut m.buf, 24, 1);
+                ioctl(f, ioc(3, 0x42, 48), 0, &mut m)
+            });
+            let submitted = wait.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+            // The submit has started: the handle was looked up. Close it on another thread.
+            let (closing, closed, alive) = if submitted {
+                let (closed_tx, done) = std::sync::mpsc::channel();
+                let closing = s.spawn(move || {
+                    gem_close(f, handle);
+                    let _ = closed_tx.send(());
+                });
+                let closed = done.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+                (Some(closing), closed, fake.has_resource(id))
+            } else {
+                (None, false, false)
+            };
+            drop(release);
+            if let Some(closing) = closing {
+                closing.join().unwrap();
+            }
+            (submitted, closed, alive, exec.join().unwrap())
+        });
+        assert!(submitted, "the execbuffer never submitted");
+        assert!(closed, "the close waited for the submit");
+        assert!(alive, "the resource was freed before the submit that names it");
+        assert_eq!(exec, Ok(0));
+        assert!(fake.calls().contains(&("detach", ctx, id)));
+        assert!(!fake.has_resource(id), "the submit's hold outlived it");
+    }
+
+    /// The stats line waits for no attach or detach in the renderer, and doesn't call a
+    /// context gone while its file is closing: the file's resources are detached before
+    /// its context is destroyed, and a sample in between saw one still attached to a
+    /// context it took for dead.
+    #[test]
+    fn stats_neither_waits_for_the_renderer_nor_calls_a_closing_context_gone() {
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let (app, _) = render_with_context(&dev, &mut m);
+        let (sf, _) = render_with_context(&dev, &mut m);
+        // Two buffers the app made and SurfaceFlinger holds too, so they outlive the app.
+        let mut held = Vec::new();
+        for _ in 0..2 {
+            let (h, _) = res_create(&app, &mut m, 67, 0, 64, 64, 0);
+            held.push(import(&sf, &export(&app, &mut m, h)));
+        }
+        m.dmas.clear();
+        // The app's file closes, and its first detach is in the renderer.
+        let (in_detach, wait) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let once = AtomicBool::new(false);
+        // Holds the first detach until `release` is gone, which every path below lets go
+        // of before it joins the close.
+        fake.on_detach(Arc::new(move || {
+            if !once.swap(true, Ordering::SeqCst) {
+                let _ = in_detach.send(());
+                let _ = released.lock().unwrap().recv();
+            }
+        }));
+        let closing = std::thread::spawn(move || drop(app));
+        // The first detach, or the close over without one.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let detaching = loop {
+            match wait.recv_timeout(std::time::Duration::from_millis(10)) {
+                Ok(()) => break true,
+                Err(_) if closing.is_finished() || std::time::Instant::now() >= deadline => break wait.try_recv().is_ok(),
+                Err(_) => {}
+            }
+        };
+        let line = detaching.then(|| {
+            let (line, got) = std::sync::mpsc::channel();
+            let d = dev.clone();
+            std::thread::spawn(move || {
+                let _ = line.send(d.stats());
+            });
+            got.recv_timeout(std::time::Duration::from_secs(5))
+        });
+        drop(release);
+        closing.join().unwrap();
+        assert!(detaching, "the closing file detached nothing");
+        let line = line.unwrap().expect("the stats waited for a detach in the renderer");
+        assert!(line.contains("0 resources (0 MB) still attached to 0 contexts that are gone, 0 on a gone context's pipe; 1 busy"), "{line}");
+        // Once it has closed, nothing is attached to it.
+        let line = dev.stats();
+        assert!(line.contains("0 resources (0 MB) still attached to 0 contexts that are gone"), "{line}");
+        drop(sf);
+    }
+
+    /// Guest memory that notes whether the device was held by a write to it: the write's
+    /// address-space lock can be held across a renderer call (see `mode_getcrtc`).
+    struct Watched<'a> {
+        mem: Mem,
+        dev: &'a Device,
+        held: bool,
+    }
+
+    impl Io for Watched<'_> {
+        fn read_mem(&mut self, addr: u64, n: usize) -> Result<Vec<u8>, i64> {
+            self.mem.read_mem(addr, n)
+        }
+        fn write_mem(&mut self, addr: u64, data: &[u8]) -> Result<(), i64> {
+            self.held |= self.dev.inner.try_lock().is_err();
+            self.mem.write_mem(addr, data)
+        }
+        fn add_sync(&mut self, sync: SyncFile, cloexec: bool) -> Result<i64, i64> {
+            self.mem.add_sync(sync, cloexec)
+        }
+        fn add_dma(&mut self, dma: DmaBuf, cloexec: bool) -> Result<i64, i64> {
+            self.mem.add_dma(dma, cloexec)
+        }
+        fn sync_of(&mut self, fd: i64) -> Result<SyncFile, i64> {
+            self.mem.sync_of(fd)
+        }
+        fn dma_of(&mut self, fd: i64) -> Result<DmaBuf, i64> {
+            self.mem.dma_of(fd)
+        }
+        fn comm(&self) -> String {
+            self.mem.comm()
+        }
+        fn wait_until(&mut self, pred: &mut dyn FnMut() -> bool) -> Result<(), i64> {
+            self.mem.wait_until(pred)
+        }
+    }
+
+    /// GETCRTC writes its reply with the device let go, which `stats` takes: a write that
+    /// waits for the renderer would otherwise hold up the stats line behind it.
+    #[test]
+    fn getcrtc_lets_go_of_the_device_before_it_writes_its_reply() {
+        let dev = Device::new(gpu::fake::Fake::new(), PhysMem::new(Arc::new(NoHv)));
+        let card = dev.open(card_rdev());
+        let mut m = Watched { mem: Mem { buf: vec![0u8; 4096], syncs: Vec::new(), dmas: Vec::new() }, dev: &dev, held: false };
+        ioctl(&card, ioc(3, 0xa1, 104), 0, &mut m).unwrap();
+        assert_eq!(ru32(&m.mem.buf, 12), ID_CRTC);
+        assert!(!m.held, "GETCRTC held the device while it wrote its reply");
+    }
+
+    /// The stats line doesn't wait for the device either: held, it gives the counts kept
+    /// outside it and says the device is busy.
+    #[test]
+    fn stats_say_the_device_is_busy_rather_than_wait_for_it() {
+        let dev = Device::new(gpu::fake::Fake::new(), PhysMem::new(Arc::new(NoHv)));
+        let held = dev.inner.lock().unwrap();
+        let (line, got) = std::sync::mpsc::channel();
+        let d = dev.clone();
+        std::thread::spawn(move || {
+            let _ = line.send(d.stats());
+        });
+        let line = got.recv_timeout(std::time::Duration::from_secs(5));
+        drop(held);
+        let line = line.expect("the stats waited for the device");
+        assert!(line.starts_with("gpu objects: ") && line.ends_with(" dma-bufs; device busy"), "{line}");
+    }
+
+    /// A close of a buffer's last handle detaches it from the file's context when that
+    /// context came while the close waited for `attaching`, and an execbuffer attached the
+    /// buffer to it first: a close that read the context before waiting read none and
+    /// detached nothing, and the buffer, outliving the file through its dma-buf, kept the
+    /// context's pipe once the context was gone.
+    #[test]
+    fn a_close_detaches_from_a_context_made_while_it_waited() {
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let f = dev.open(render_rdev());
+        // Made and exported before CONTEXT_INIT, so attached to no context.
+        let (handle, id) = res_create(&f, &mut m, 67, 0, 64, 64, 0);
+        let dma = export(&f, &mut m, handle);
+        let file = &f;
+        let (at_close, closing_reached) = std::sync::mpsc::channel();
+        *file.on_close.lock().unwrap() = Some(Arc::new(move || {
+            let _ = at_close.send(());
+        }));
+        let ctx = std::thread::scope(|s| {
+            let attaching = file.attaching.lock().unwrap();
+            let closing = s.spawn(move || gem_close(file, handle));
+            // The close has got as far as taking `attaching`, which this holds, and only
+            // then is the context made: a close that read it before is sure to read none.
+            if closing_reached.recv_timeout(std::time::Duration::from_secs(10)).is_err() {
+                drop(attaching);
+                let _ = closing.join();
+                panic!("the close never got to `attaching`");
+            }
+            m.buf[..16].fill(0);
+            wu64(&mut m.buf, 0x300, 1);
+            wu64(&mut m.buf, 0x308, gpu::CAPSET_GFXSTREAM_GLES as u64);
+            wu32(&mut m.buf, 0, 1);
+            wu64(&mut m.buf, 8, 0x300);
+            ioctl(file, ioc(3, 0x4b, 16), 0, &mut m).unwrap();
+            let ctx = file.st.lock().unwrap().ctx;
+            // What an execbuffer naming the buffer does under `attaching` (virt_exec),
+            // done here, as a real one couldn't be made to go before the waiting close.
+            file.gem(handle).unwrap().res.attach(ctx);
+            drop(attaching);
+            closing.join().unwrap();
+            ctx
+        });
+        assert_eq!(fake.calls(), vec![("attach", ctx, id), ("detach", ctx, id)]);
+        drop(f);
+        assert!(fake.on_pipe_of(ctx).is_empty(), "the buffer outlived its file attached to its gone context");
+        drop(dma);
     }
 
     #[test]

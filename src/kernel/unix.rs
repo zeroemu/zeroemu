@@ -640,7 +640,23 @@ impl Socket {
             if nonblock {
                 return Err(EAGAIN);
             }
-            watch_or_wait(t, &mut seen, &key_mask(target.key()), until)?;
+            // A seqpacket's shutdown bumps its peer's key, the target's; a datagram's bumps
+            // only its own, so a datagram sender watches that too, to be woken by it below.
+            let watch = if self.ty == SOCK_DGRAM { key_mask(target.key()) | key_mask(self.key()) } else { key_mask(target.key()) };
+            watch_or_wait(t, &mut seen, &watch, until)?;
+            // Nothing is queued once this end has shut down writing, which another thread
+            // may do while this waits: a sender on a connected pair waits for room in
+            // sock_alloc_send_pskb, which looks at SEND_SHUTDOWN each time round and is
+            // EPIPE, and unix_shutdown wakes it there (sk_state_change on the sender).
+            // Looked at after the watch and each wait, without the target's lock, as the
+            // target may be this socket; send has looked before the first pass, and a
+            // shutdown after the look is a send that came first. A datagram sender waiting
+            // at a receiver not connected back to it sleeps in unix_wait_for_peer on Linux,
+            // which neither wakes for its own shutdown nor looks at it again; zeroemu has
+            // one wait for both and ends it alike.
+            if self.st.lock().unwrap().shut_wr {
+                return Err(EPIPE);
+            }
         }
     }
 

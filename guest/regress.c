@@ -1327,6 +1327,33 @@ static i64 dgram_waiting_shut_rd(int ty) {
 }
 static i64 dgram_waiting_shut_rd_dgram(void) { return dgram_waiting_shut_rd(2); }
 static i64 dgram_waiting_shut_rd_seqpacket(void) { return dgram_waiting_shut_rd(5); }
+// A datagram (`ty` 2) or seqpacket (5) send waiting for room ends with EPIPE when another
+// thread shuts the sending end down writing, raises no SIGPIPE, and queues nothing: the
+// sender of a socketpair, of either type, waits for room in sock_alloc_send_pskb (the
+// receiver is connected back to it, so unix_dgram_sendmsg never waits in
+// unix_wait_for_peer), which unix_shutdown wakes with sk_state_change on the sender and
+// which looks at SEND_SHUTDOWN each time round; unix_dgram_sendmsg, which
+// unix_seqpacket_sendmsg goes through, raises no SIGPIPE. The send waited on, and queued
+// its packet after the shutdown once the receiver read. Once drained, the datagram
+// receiver has nothing more, and the seqpacket one is at the end its peer's shutdown made.
+static i64 dgram_waiting_shut_wr(int ty) {
+    interruptible();
+    int s[2];
+    if (sys(NR_socketpair, 1, ty, 0, s) != 0 || !fill_dgram(s[0], 0)) return 1;
+    handled = 0;
+    i64 sender = start_dgram(s[0], 0);
+    if (!settled(sender, 0)) return 2;
+    i64 t0 = now_ms();
+    sys(NR_shutdown, s[0], 1 /* SHUT_WR */);
+    if (!gone_in(0, 1, 2000) || dsend_n != -32 || now_ms() - t0 > WOKEN_MS) return 3;
+    if (handled != 0) return 4;
+    static char got[1024];
+    i64 n;
+    while ((n = sys(NR_recvfrom, s[1], got, sizeof got, 0x40 /* MSG_DONTWAIT */, 0, 0)) == (i64)sizeof got) {}
+    return n == (ty == 2 ? -11 : 0) ? 0 : 5;
+}
+static i64 dgram_waiting_shut_wr_dgram(void) { return dgram_waiting_shut_wr(2); }
+static i64 dgram_waiting_shut_wr_seqpacket(void) { return dgram_waiting_shut_wr(5); }
 // A stream send after its peer closed is EPIPE with a SIGPIPE, through write and send, and
 // without one under MSG_NOSIGNAL (unix_stream_sendmsg's pipe_err); a seqpacket's is EPIPE
 // alone (unix_dgram_sendmsg raises none).
@@ -1449,6 +1476,8 @@ __attribute__((noinline)) static void unix_close_checks(void) {
     check(within(dgram_shut_rd_seqpacket, 3000), "and so is a seqpacket send");
     check(within(dgram_waiting_shut_rd_dgram, 5000), "a datagram send waiting for room ends with EPIPE when the receiver shuts down reading");
     check(within(dgram_waiting_shut_rd_seqpacket, 5000), "and so does a seqpacket send");
+    check(within(dgram_waiting_shut_wr_dgram, 5000), "a datagram send waiting for room ends with EPIPE when its own end shuts down writing, raises no SIGPIPE and queues nothing");
+    check(within(dgram_waiting_shut_wr_seqpacket, 5000), "and so does a seqpacket send");
     check(within(sigpipe_by_type, 3000), "a stream send after its peer closed raises SIGPIPE, but not with MSG_NOSIGNAL, and a seqpacket send's EPIPE raises none");
     check(within(accept_no_fd, 3000), "accept with no descriptor free is EMFILE, before it looks at an empty backlog");
     // Last: a hang there holds the abstract names' lock for good.

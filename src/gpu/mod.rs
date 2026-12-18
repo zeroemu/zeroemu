@@ -583,31 +583,45 @@ fn exercise(gpu: &dyn GpuBackend) -> Result<String, String> {
 /// The handshake of the guest GL library's process pipe, through the backend as the
 /// kernel drives it: connect to "pipe:GLProcessPipe", confirm, read the 8-byte id. The
 /// backend must hand back -1 (see gfxstream's `ProcessPipe`), here from guest pages in
-/// runs that both the name and the id cross the end of.
+/// runs that both the name and the id cross the end of. Then again on a second context,
+/// with a 16-byte read, which the renderer hands the id to as well, in its first 8 bytes.
 fn probe_process_pipe(gpu: &dyn GpuBackend) -> Result<String, String> {
-    const CTX: u32 = 2;
-    const RES: u32 = 3;
+    let eight = process_pipe(gpu, 2, 3, 8)?;
+    let sixteen = process_pipe(gpu, 4, 5, 16)?;
+    Ok(format!("process pipe: id {eight}; read of 16: {sixteen}"))
+}
+
+/// One process pipe's handshake on context `ctx` through resource `res`, its id read
+/// `read` bytes wide: the first 8 bytes of the read, and the rest if any.
+fn process_pipe(gpu: &dyn GpuBackend, ctx: u32, res: u32, read: u32) -> Result<String, String> {
     const LEN: usize = 4096;
-    gpu.context_create(CTX, "zeroemu-selftest", CAPSET_GFXSTREAM_GLES).map_err(|e| format!("process pipe: context_create errno {e}"))?;
+    gpu.context_create(ctx, "zeroemu-selftest", CAPSET_GFXSTREAM_GLES).map_err(|e| format!("process pipe: context_create errno {e}"))?;
     let mut pages = vec![0u8; LEN].into_boxed_slice();
     let base = pages.as_mut_ptr();
     let put = |at: usize, data: &[u8]| unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), base.add(at), data.len()) };
     let iov: Iov = unsafe { vec![(base, 5), (base.add(5), 7), (base.add(12), LEN - 12)] };
-    let args = Resource3d { handle: RES, target: 0, format: 64, bind: 1 << 17, width: LEN as u32, height: 1, depth: 1, array_size: 1, ..Resource3d::default() };
-    let xfer = |x: u32, w: u32| Transfer { ctx_id: CTX, bx: Box3 { x, y: 0, z: 0, w, h: 1, d: 1 }, ..Transfer::default() };
+    let args = Resource3d { handle: res, target: 0, format: 64, bind: 1 << 17, width: LEN as u32, height: 1, depth: 1, array_size: 1, ..Resource3d::default() };
+    let xfer = |x: u32, w: u32| Transfer { ctx_id: ctx, bx: Box3 { x, y: 0, z: 0, w, h: 1, d: 1 }, ..Transfer::default() };
     let r = (|| {
-        gpu.resource_create(&args, iov, CTX).map_err(|e| format!("resource_create errno {e}"))?;
+        gpu.resource_create(&args, iov, ctx).map_err(|e| format!("resource_create errno {e}"))?;
         put(0, b"pipe:GLProcessPipe\0");
-        gpu.transfer_write(RES, &xfer(0, 19)).map_err(|e| format!("connect errno {e}"))?;
+        gpu.transfer_write(res, &xfer(0, 19)).map_err(|e| format!("connect errno {e}"))?;
         put(19, &100i32.to_le_bytes());
-        gpu.transfer_write(RES, &xfer(19, 4)).map_err(|e| format!("confirm errno {e}"))?;
-        put(0, &[0; 8]);
-        gpu.transfer_read(RES, &xfer(0, 8)).map_err(|e| format!("id read errno {e}"))?;
-        let id = u64::from_le_bytes(unsafe { std::slice::from_raw_parts(base, 8) }.try_into().unwrap());
-        if id == u64::MAX { Ok(format!("process pipe: id {id:#x}")) } else { Err(format!("the guest was handed id {id:#x}, not -1")) }
+        gpu.transfer_write(res, &xfer(19, 4)).map_err(|e| format!("confirm errno {e}"))?;
+        put(0, &vec![0; read as usize]);
+        gpu.transfer_read(res, &xfer(0, read)).map_err(|e| format!("id read errno {e}"))?;
+        let got = unsafe { std::slice::from_raw_parts(base, read as usize) };
+        let id = u64::from_le_bytes(got[..8].try_into().unwrap());
+        if id != u64::MAX {
+            return Err(format!("the guest was handed id {id:#x}, not -1"));
+        }
+        if read > 8 && got[8..].iter().all(|&b| b == 0xff) {
+            return Err(format!("the read's bytes past the id were rewritten too: {:02x?}", &got[8..]));
+        }
+        Ok(if read > 8 { format!("{id:#x} then {:02x?}", &got[8..]) } else { format!("{id:#x}") })
     })();
-    gpu.resource_unref(RES, false, true);
-    gpu.context_destroy(CTX);
+    gpu.resource_unref(res, false, true);
+    gpu.context_destroy(ctx);
     drop(pages);
     r.map_err(|e| format!("process pipe: {e}"))
 }

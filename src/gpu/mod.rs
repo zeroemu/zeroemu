@@ -583,33 +583,85 @@ fn exercise(gpu: &dyn GpuBackend) -> Result<String, String> {
 /// The handshake of the guest GL library's process pipe, through the backend as the
 /// kernel drives it: connect to "pipe:GLProcessPipe", confirm, read the 8-byte id. The
 /// backend must hand back -1 (see gfxstream's `ProcessPipe`), here from guest pages in
-/// runs that both the name and the id cross the end of.
+/// runs that lie apart and that both the name and the id cross the end of. Then again on a
+/// second context, 3 bytes in, with a 16-byte read, which the renderer hands the id to as
+/// well, in its first 8 bytes.
 fn probe_process_pipe(gpu: &dyn GpuBackend) -> Result<String, String> {
-    const CTX: u32 = 2;
-    const RES: u32 = 3;
+    let eight = process_pipe(gpu, 2, 3, 0, 8)?;
+    let sixteen = process_pipe(gpu, 4, 5, 3, 16)?;
+    Ok(format!("process pipe: id {eight}; read of 16 at 3: {sixteen}"))
+}
+
+/// One process pipe's handshake on context `ctx` through resource `res`, at byte `at` of
+/// its pages, its id read `read` bytes wide: the first 8 bytes of the read, and the rest if
+/// any.
+fn process_pipe(gpu: &dyn GpuBackend, ctx: u32, res: u32, at: usize, read: u32) -> Result<String, String> {
     const LEN: usize = 4096;
-    gpu.context_create(CTX, "zeroemu-selftest", CAPSET_GFXSTREAM_GLES).map_err(|e| format!("process pipe: context_create errno {e}"))?;
-    let mut pages = vec![0u8; LEN].into_boxed_slice();
+    const NAME: &[u8] = b"pipe:GLProcessPipe\0";
+    // Runs of 5, 7 and the rest, apart in the buffer with sentinel bytes before, between
+    // and after them, as a run of guest pages ends where the host's address does not go on.
+    const GAP: usize = 16;
+    const SENTINEL: u8 = 0xa5;
+    let runs = [(GAP, 5), (2 * GAP + 5, 7), (3 * GAP + 12, LEN - 12)];
+    gpu.context_create(ctx, "zeroemu-selftest", CAPSET_GFXSTREAM_GLES).map_err(|e| format!("process pipe: context_create errno {e}"))?;
+    let mut pages = vec![SENTINEL; LEN + 4 * GAP].into_boxed_slice();
     let base = pages.as_mut_ptr();
-    let put = |at: usize, data: &[u8]| unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), base.add(at), data.len()) };
-    let iov: Iov = unsafe { vec![(base, 5), (base.add(5), 7), (base.add(12), LEN - 12)] };
-    let args = Resource3d { handle: RES, target: 0, format: 64, bind: 1 << 17, width: LEN as u32, height: 1, depth: 1, array_size: 1, ..Resource3d::default() };
-    let xfer = |x: u32, w: u32| Transfer { ctx_id: CTX, bx: Box3 { x, y: 0, z: 0, w, h: 1, d: 1 }, ..Transfer::default() };
+    let place = |i: usize| {
+        let (mut start, mut found) = (0, None);
+        for &(off, n) in &runs {
+            if found.is_none() && i < start + n {
+                found = Some(off + i - start);
+            }
+            start += n;
+        }
+        found.expect("a byte of the pages")
+    };
+    let put = |at: usize, data: &[u8]| (0..data.len()).for_each(|i| unsafe { *base.add(place(at + i)) = data[i] });
+    let get = |at: usize, n: usize| (at..at + n).map(|i| unsafe { *base.add(place(i)) }).collect::<Vec<u8>>();
+    put(0, &[0; LEN]);
+    let iov: Iov = runs.iter().map(|&(off, n)| (unsafe { base.add(off) }, n)).collect();
+    let args = Resource3d { handle: res, target: 0, format: 64, bind: 1 << 17, width: LEN as u32, height: 1, depth: 1, array_size: 1, ..Resource3d::default() };
+    let xfer = |x: usize, w: usize| Transfer { ctx_id: ctx, bx: Box3 { x: x as u32, y: 0, z: 0, w: w as u32, h: 1, d: 1 }, ..Transfer::default() };
     let r = (|| {
-        gpu.resource_create(&args, iov, CTX).map_err(|e| format!("resource_create errno {e}"))?;
-        put(0, b"pipe:GLProcessPipe\0");
-        gpu.transfer_write(RES, &xfer(0, 19)).map_err(|e| format!("connect errno {e}"))?;
-        put(19, &100i32.to_le_bytes());
-        gpu.transfer_write(RES, &xfer(19, 4)).map_err(|e| format!("confirm errno {e}"))?;
-        put(0, &[0; 8]);
-        gpu.transfer_read(RES, &xfer(0, 8)).map_err(|e| format!("id read errno {e}"))?;
-        let id = u64::from_le_bytes(unsafe { std::slice::from_raw_parts(base, 8) }.try_into().unwrap());
-        if id == u64::MAX { Ok(format!("process pipe: id {id:#x}")) } else { Err(format!("the guest was handed id {id:#x}, not -1")) }
+        gpu.resource_create(&args, iov, ctx).map_err(|e| format!("resource_create errno {e}"))?;
+        put(at, NAME);
+        gpu.transfer_write(res, &xfer(at, NAME.len())).map_err(|e| format!("connect errno {e}"))?;
+        put(at + NAME.len(), &100i32.to_le_bytes());
+        gpu.transfer_write(res, &xfer(at + NAME.len(), 4)).map_err(|e| format!("confirm errno {e}"))?;
+        put(at, &vec![0; read as usize]);
+        gpu.transfer_read(res, &xfer(at, read as usize)).map_err(|e| format!("id read errno {e}"))?;
+        let got = get(at, read as usize);
+        let id = u64::from_le_bytes(got[..8].try_into().unwrap());
+        if id != u64::MAX {
+            return Err(format!("the guest was handed id {id:#x}, not -1"));
+        }
+        // The renderer reads a pipe into its copy of the pages at x and hands the guest
+        // that copy's [x, x + w) (ReadFromPipeToLinear, TransferWithIov). The process pipe
+        // fills only the id's 8 bytes of it, whatever the width asked for
+        // (VirtioGpuProcessPipe::TransferFromHost in upstream's emu-main-dev, and seen on
+        // the SDK's 37.1.11 library), so the rest is what the copy last held there: the
+        // connect's name, from its byte 8 on, as the confirmation went after it. So the
+        // name there also shows that the renderer took the connect at x and as wide as the
+        // box says. Not whether it took it from the backend's copy or from the pages, which
+        // hold the same bytes: any other bytes in either would make it abort on a service it
+        // doesn't know (gfxstream's tests cover what the copy is handed as).
+        if read > 8 && got[8..] != NAME[8..read as usize] {
+            return Err(format!("the read's bytes past the id are {:02x?}, not the connect's {:02x?}", &got[8..], &NAME[8..read as usize]));
+        }
+        Ok(if read > 8 { format!("{id:#x} then {:02x?}", &got[8..]) } else { format!("{id:#x}") })
     })();
-    gpu.resource_unref(RES, false, true);
-    gpu.context_destroy(CTX);
+    gpu.resource_unref(res, false, true);
+    gpu.context_destroy(ctx);
+    let mut at = 0;
+    let mut gaps = Ok(());
+    for &(off, n) in runs.iter().chain([&(LEN + 4 * GAP, 0)]) {
+        if pages[at..off].iter().any(|&b| b != SENTINEL) {
+            gaps = Err(format!("bytes {at}..{off} between the runs were written: {:02x?}", &pages[at..off]));
+        }
+        at = off + n;
+    }
     drop(pages);
-    r.map_err(|e| format!("process pipe: {e}"))
+    r.and_then(|s| gaps.map(|()| s)).map_err(|e| format!("process pipe: {e}"))
 }
 
 fn probe_blob(gpu: &dyn GpuBackend) -> String {

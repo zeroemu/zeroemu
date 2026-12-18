@@ -221,7 +221,9 @@ Graphics:
   guest holds of the GPU: resources and their size, handles, dma-bufs, contexts and
   framebuffers, and any resource still attached to a context the renderer has
   destroyed; one an attach or detach is holding in the renderer just then is left out
-  and counted as busy. With `ZEROEMU_MEMSTAT=1` the thread dump has the same counts.
+  and counted as busy, and if the device is held just then, the line ends with
+  "device busy" after the dma-bufs. With `ZEROEMU_MEMSTAT=1` the thread dump has the
+  same counts.
 - `ZEROEMU_DRM_TRACE=1` logs GPU ioctls, transfers and fences.
 - `ZEROEMU_GPU_LOG=<S|E|W|I|D>` sets how much of the renderer's own log shows, from
   nothing (`S`) to everything (`D`). By default its errors show during a boot.

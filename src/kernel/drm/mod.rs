@@ -565,6 +565,7 @@ impl Device {
             st: Mutex::new(OpenSt { ctx: 0, capset: 0, poll_mask: 0, atomic_cap: false }),
             gems: Mutex::new(Gems { next: 1, off: crate::mm::program_page_size(), map: HashMap::new(), count: HashMap::new() }),
             attaching: Mutex::new(()),
+            creating: Mutex::new(()),
             events: Arc::new(Evq { q: Mutex::new(VecDeque::new()) }),
             name: if block::minor(rdev) == 0 { "/dev/dri/card0" } else { "/dev/dri/renderD128" },
         }
@@ -753,6 +754,15 @@ pub struct Open {
     /// `attached`, then the renderer's own locks. The device's lock is never taken under
     /// it, and the renderer's fence callbacks, which take that, take none of these.
     attaching: Mutex<()>,
+    /// Held while CONTEXT_INIT checks the file has no context, creates one and publishes
+    /// it, as Linux holds `vfpriv->context_lock` (virtio_gpu_context_init_ioctl,
+    /// virtgpu_ioctl.c): two threads that both saw none made two, and the file kept and
+    /// destroyed only one. A lock of its own, not `attaching`, as it is held across
+    /// taking the device's lock, which `attaching` never is, and so that an import or
+    /// close doesn't wait for a context the renderer is creating. Order: this, then `st`
+    /// or the device's lock, one at a time, then the renderer's own locks; nothing takes
+    /// it holding another lock.
+    creating: Mutex<()>,
     events: Arc<Evq>,
     name: &'static str,
 }
@@ -1143,6 +1153,7 @@ fn virt_get_caps(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
 }
 
 fn virt_context_init(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
+    let _creating = o.creating.lock().unwrap();
     if o.st.lock().unwrap().ctx != 0 {
         return Err(EEXIST);
     }
@@ -1192,13 +1203,15 @@ fn virt_context_init(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
         o.dev.inner.lock().unwrap().made.remove(&ctx);
         return Err(e);
     }
+    // The fence watch first: another ioctl uses the context once it sees it in `st`, and
+    // a fence it makes there that signals before the watch is in sends no event.
+    o.dev.inner.lock().unwrap().ctxs.insert(ctx, Watch { ev: Arc::downgrade(&o.events), mask });
     {
         let mut st = o.st.lock().unwrap();
         st.ctx = ctx;
         st.capset = capset;
         st.poll_mask = mask;
     }
-    o.dev.inner.lock().unwrap().ctxs.insert(ctx, Watch { ev: Arc::downgrade(&o.events), mask });
     let _ = rings;
     Ok(0)
 }
@@ -2591,6 +2604,43 @@ mod tests {
                 closing.store(imported.load(Ordering::Relaxed), Ordering::Relaxed);
             },
         );
+    }
+
+    /// Threads of one process that race CONTEXT_INIT on one file make one context: one
+    /// succeeds, the rest get EEXIST, and once the file closes the renderer has none left.
+    /// Two that both saw no context made two, and the file destroyed only the one it kept.
+    #[test]
+    fn racing_context_inits_make_one_context() {
+        const THREADS: usize = 8;
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        for round in 0..500 {
+            let f = dev.open(render_rdev());
+            let go = std::sync::Barrier::new(THREADS);
+            let results: Vec<Result<i64, i64>> = std::thread::scope(|s| {
+                let threads: Vec<_> = (0..THREADS)
+                    .map(|_| {
+                        let (f, go) = (&f, &go);
+                        s.spawn(move || {
+                            let mut m = Mem { buf: vec![0u8; 1 << 12], syncs: Vec::new(), dmas: Vec::new() };
+                            wu64(&mut m.buf, 0x300, 1);
+                            wu64(&mut m.buf, 0x308, gpu::CAPSET_GFXSTREAM_GLES as u64);
+                            wu32(&mut m.buf, 0, 1);
+                            wu64(&mut m.buf, 8, 0x300);
+                            go.wait();
+                            ioctl(f, ioc(3, 0x4b, 16), 0, &mut m)
+                        })
+                    })
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            });
+            assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "round {round}: {results:?}");
+            assert_eq!(results.iter().filter(|r| **r == Err(EEXIST)).count(), THREADS - 1, "round {round}: {results:?}");
+            drop(f);
+            assert_eq!(fake.contexts(), 0, "round {round}: a context outlived its file");
+            let g = dev.inner.lock().unwrap();
+            assert!(g.made.is_empty() && g.ctxs.is_empty(), "round {round}: made {:?}, {} watched", g.made, g.ctxs.len());
+        }
     }
 
     /// The stats line waits for no attach or detach in the renderer, and doesn't call a

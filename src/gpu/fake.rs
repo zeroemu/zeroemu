@@ -105,6 +105,12 @@ impl Fake {
         *self.on_detach.lock().unwrap() = Some(f);
     }
 
+    /// How many contexts the renderer has.
+    #[cfg(test)]
+    pub fn contexts(&self) -> usize {
+        self.st.lock().unwrap().ctx.len()
+    }
+
     /// The resources alive that still hold this context's pipe.
     #[cfg(test)]
     pub fn on_pipe_of(&self, ctx: u32) -> Vec<u32> {

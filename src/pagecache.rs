@@ -689,6 +689,16 @@ impl PageCache {
         }
     }
 
+    /// `balance` for kswapd's tick. Only a fill calls `balance` otherwise, so when apps
+    /// close and unmap what they had, nothing would trim those pages until something
+    /// reads a file again. Over the limit or not is one atomic load, so a tick with
+    /// nothing to do takes no lock.
+    pub fn trim(&self) {
+        if self.phys.cached_idle_frames() > self.idle_limit.load(Ordering::Relaxed) {
+            self.balance();
+        }
+    }
+
     /// Memory is short: lets `pages` pages go if it can, however recently they were
     /// used, and returns how many went.
     pub fn reclaim(&self, pages: u64) -> u64 {
@@ -1039,6 +1049,25 @@ mod tests {
         assert_eq!(fake.reads.load(Ordering::Relaxed), read);
         phys.free(again);
         phys.free(mapped);
+    }
+
+    #[test]
+    fn pages_let_go_of_are_trimmed_without_a_fill() {
+        let (phys, cache, _fake, file) = fixture(PAGE * WINDOW_PAGES * 8);
+        cache.limit_idle(WINDOW_PAGES * 2);
+        // An app maps all of it, then closes: every page goes idle at once, after
+        // the last fill, so no fill's balance sees it.
+        let held: Vec<u64> = (0..WINDOW_PAGES * 8).map(|i| file.page(i).unwrap().unwrap()).collect();
+        assert_eq!(phys.cached_idle_frames(), 0);
+        held.into_iter().for_each(|f| phys.free(f));
+        assert_eq!(phys.cached_idle_frames(), WINDOW_PAGES * 8);
+        // Each page was looked up, so the first time round only takes the flag.
+        for _ in 0..4 {
+            cache.trim();
+        }
+        assert_eq!(phys.cached_idle_frames(), WINDOW_PAGES * 2, "down to the limit and no further");
+        cache.trim();
+        assert_eq!(phys.cached_idle_frames(), WINDOW_PAGES * 2);
     }
 
     #[test]

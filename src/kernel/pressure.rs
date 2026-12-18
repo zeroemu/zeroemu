@@ -47,12 +47,18 @@ pub fn start(k: &Arc<Kernel>) {
 fn check(k: &Kernel) {
     let ram = phys::ram() / PAGE;
     let (min, low, high) = watermarks(ram);
+    let cache = k.vfs.as_deref().and_then(|v| v.page_cache());
+    // Pages unmapped when apps close are over the cache's idle limit with nothing
+    // faulting in to trim them: a step of the clock each tick takes them back down.
+    if let Some(c) = cache {
+        c.trim();
+    }
     let free = || ram.saturating_sub(k.phys.frames_in_use());
     let before = free();
     if before >= high {
         return;
     }
-    let reclaimed = k.vfs.as_deref().and_then(|v| v.page_cache()).map_or(0, |c| c.reclaim(high - before));
+    let reclaimed = cache.map_or(0, |c| c.reclaim(high - before));
     k.pressure.scanned.fetch_add(reclaimed + 1, Ordering::Relaxed);
     let now = free();
     if now < low {

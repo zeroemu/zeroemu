@@ -88,6 +88,10 @@ pub(super) const ERESTARTSYS: i64 = 512;
 /// nearly always go through the composer HAL instead.
 const BOOT_PROPS: &str = "ro.hw_timeout_multiplier=5\nro.surface_flinger.supports_background_blur=0\nservice.sf.prime_shader_cache=0\nservice.adb.listen_addrs=vsock:5555\n";
 const NO_BLUETOOTH: &str = "  <unavailable-feature name=\"android.hardware.bluetooth\" />\n  <unavailable-feature name=\"android.hardware.bluetooth_le\" />\n";
+/// No UWB either: the image declares it, but its HAL starts only on a port the emulator
+/// gives it. With the feature declared, system_server's UwbService asks servicemanager
+/// for the HAL every second for as long as it runs.
+const NO_UWB: &str = "  <unavailable-feature name=\"android.hardware.uwb\" />\n";
 /// Without this feature EthernetService never starts.
 const ETHERNET: &str = "  <feature name=\"android.hardware.ethernet\" />\n";
 
@@ -1296,7 +1300,7 @@ impl Kernel {
             // Android's Bluetooth stack aborts and restarts for as long as it runs.
             let oem = crate::tmpfs::Tmpfs::new(phys.clone(), 0o755);
             let network = extras.as_ref().is_some_and(|e| e.network);
-            oem.write_file("etc/sysconfig/zeroemu.xml", 0o644, &format!("<config>\n{NO_BLUETOOTH}{}</config>\n", if network { ETHERNET } else { "" }));
+            oem.write_file("etc/sysconfig/zeroemu.xml", 0o644, &format!("<config>\n{NO_BLUETOOTH}{NO_UWB}{}</config>\n", if network { ETHERNET } else { "" }));
             v.mount("/oem", oem);
             // The screen's density: unset, SurfaceFlinger falls back to 213 (tvdpi).
             let mut props = gpu.as_ref().map(|g| format!("ro.sf.lcd_density={}\n", g.display().dpi)).unwrap_or_default();

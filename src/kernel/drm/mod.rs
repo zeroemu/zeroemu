@@ -2469,8 +2469,12 @@ mod tests {
         let (_, _, nv12) = try_res_create(&f, &mut m, 166, 0, 1920, 1080, 3_110_400).unwrap();
         assert_eq!(nv12, 3_110_400u32.next_multiple_of(page));
         // 32 * 2 of luma and 16 * 1 of each chroma plane.
-        let (_, _, yv12) = try_res_create(&f, &mut m, 163, 0, 8, 2, 0).unwrap();
-        assert!(yv12 >= 96, "{yv12}");
+        assert_eq!(image_size(163, 8, 2), Some(96));
+        // 32 * 2048 of luma and 16 * 1024 of each chroma plane, where rows of 8 pixels
+        // would be 24 KiB and four bytes a pixel 64 KiB: on other pages at 4 and 16 KiB.
+        assert_eq!(image_size(163, 8, 2048), Some(98_304));
+        let (_, _, yv12) = try_res_create(&f, &mut m, 163, 0, 8, 2048, 0).unwrap();
+        assert_eq!(yv12, 98_304u32.next_multiple_of(page));
         let (_, _, p010) = try_res_create(&f, &mut m, 314, 0, 16, 256, 0).unwrap();
         assert_eq!(p010, 12288u32.next_multiple_of(page));
     }

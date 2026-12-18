@@ -576,7 +576,40 @@ fn exercise(gpu: &dyn GpuBackend) -> Result<String, String> {
     // unless the ring is empty and the timeline completes inline.
     gpu.create_fence(Fence { flags: 0, fence_id: 1, ctx_id: 0, ring_idx: 0 }).map_err(|e| format!("create_fence errno {e}"))?;
     lines.push(probe_blob(gpu));
+    lines.push(probe_process_pipe(gpu)?);
     Ok(lines.join("\n"))
+}
+
+/// The handshake of the guest GL library's process pipe, through the backend as the
+/// kernel drives it: connect to "pipe:GLProcessPipe", confirm, read the 8-byte id. The
+/// backend must hand back -1 (see gfxstream's `ProcessPipe`), here from guest pages in
+/// runs that both the name and the id cross the end of.
+fn probe_process_pipe(gpu: &dyn GpuBackend) -> Result<String, String> {
+    const CTX: u32 = 2;
+    const RES: u32 = 3;
+    const LEN: usize = 4096;
+    gpu.context_create(CTX, "zeroemu-selftest", CAPSET_GFXSTREAM_GLES).map_err(|e| format!("process pipe: context_create errno {e}"))?;
+    let mut pages = vec![0u8; LEN].into_boxed_slice();
+    let base = pages.as_mut_ptr();
+    let put = |at: usize, data: &[u8]| unsafe { std::ptr::copy_nonoverlapping(data.as_ptr(), base.add(at), data.len()) };
+    let iov: Iov = unsafe { vec![(base, 5), (base.add(5), 7), (base.add(12), LEN - 12)] };
+    let args = Resource3d { handle: RES, target: 0, format: 64, bind: 1 << 17, width: LEN as u32, height: 1, depth: 1, array_size: 1, ..Resource3d::default() };
+    let xfer = |x: u32, w: u32| Transfer { ctx_id: CTX, bx: Box3 { x, y: 0, z: 0, w, h: 1, d: 1 }, ..Transfer::default() };
+    let r = (|| {
+        gpu.resource_create(&args, iov, CTX).map_err(|e| format!("resource_create errno {e}"))?;
+        put(0, b"pipe:GLProcessPipe\0");
+        gpu.transfer_write(RES, &xfer(0, 19)).map_err(|e| format!("connect errno {e}"))?;
+        put(19, &100i32.to_le_bytes());
+        gpu.transfer_write(RES, &xfer(19, 4)).map_err(|e| format!("confirm errno {e}"))?;
+        put(0, &[0; 8]);
+        gpu.transfer_read(RES, &xfer(0, 8)).map_err(|e| format!("id read errno {e}"))?;
+        let id = u64::from_le_bytes(unsafe { std::slice::from_raw_parts(base, 8) }.try_into().unwrap());
+        if id == u64::MAX { Ok(format!("process pipe: id {id:#x}")) } else { Err(format!("the guest was handed id {id:#x}, not -1")) }
+    })();
+    gpu.resource_unref(RES, false, true);
+    gpu.context_destroy(CTX);
+    drop(pages);
+    r.map_err(|e| format!("process pipe: {e}"))
 }
 
 fn probe_blob(gpu: &dyn GpuBackend) -> String {

@@ -45,6 +45,8 @@ typedef unsigned int u32;
 #define NR_pwrite64 68
 #define NR_memfd_create 279
 #define NR_splice 76
+#define NR_mknodat 33
+#define NR_unlinkat 35
 
 #define BINDER_WRITE_READ 0xc0306201
 #define BINDER_SET_CONTEXT_MGR 0x40046207
@@ -395,6 +397,25 @@ __attribute__((noinline)) static void splice_socket_to_pipe(void) {
     i64 unread = sys(NR_splice, zm, &off, fp[1], 0, 0, 0);
     check(full == 0 && unread == 0, "a splice of nothing into a full pipe, or one with no reader, is 0");
     sys(NR_close, fp[1]); sys(NR_close, zm);
+}
+
+// fstat of a device fd describes the node it was opened from: its device, inode and
+// number, the node's /dev/random being 1:8 though zeroemu reads it as /dev/urandom;
+// and once its last name is gone, the same, with no links (vfs_fstat).
+__attribute__((noinline)) static void device_fstat(void) {
+    static u64 st[16], node[16];
+    int r = (int)sys(NR_openat, -100, "/dev/random", 0, 0);
+    check(r >= 0 && sys(NR_fstat, r, st) == 0 && sys(NR_newfstatat, -100, "/dev/random", node, 0) == 0 && st[0] == node[0] && st[1] == node[1] &&
+              st[0] != 0 && st[4] == 0x108,
+          "fstat of /dev/random: its node's device, inode and number");
+    sys(NR_close, r);
+    check(sys(NR_mknodat, -100, "/tmp/rnd", 020600, 0x108) == 0 && sys(NR_newfstatat, -100, "/tmp/rnd", node, 0) == 0, "mknod of a char device in /tmp");
+    int fd = (int)sys(NR_openat, -100, "/tmp/rnd", 0, 0);
+    sys(NR_unlinkat, -100, "/tmp/rnd", 0);
+    check(fd >= 0 && sys(NR_fstat, fd, st) == 0 && st[0] == node[0] && st[1] == node[1] && st[4] == 0x108 && ((u32 *)st)[5] == 0 &&
+              (((u32 *)st)[4] & 0170000) == 0020000,
+          "fstat of a device whose node is gone: the same device, inode and number, with no links");
+    sys(NR_close, fd);
 }
 
 int cmain(void) {
@@ -801,6 +822,7 @@ int cmain(void) {
     sys(NR_munmap, hinted, PAGE);
 
     splice_socket_to_pipe();
+    device_fstat();
     puts_(failures ? "SOME CHECKS FAILED\n" : "all checks passed\n");
     return failures;
 }

@@ -172,8 +172,9 @@ pub struct File {
     flags: AtomicU32,
     /// O_RDONLY, O_WRONLY or O_RDWR, if open(2) made this.
     opened_for: OnceLock<u32>,
-    /// The /dev node a device file was opened from, which fstat describes.
-    device: OnceLock<Node>,
+    /// The /dev node a device file was opened from, which fstat describes, and its
+    /// stat then: what is left to say once its last name is gone.
+    device: OnceLock<(Node, Stat)>,
 }
 
 impl File {
@@ -1394,7 +1395,7 @@ impl Kernel {
         if !created && flags & O_PATH == 0 && !refused_anyway {
             self.may_open(t, &node, &stat, access, flags & O_TRUNC != 0)?;
         }
-        let device = (matches!(stat.mode & S_IFMT, S_IFCHR | S_IFBLK) && flags & O_PATH == 0).then(|| node.clone());
+        let device = (matches!(stat.mode & S_IFMT, S_IFCHR | S_IFBLK) && flags & O_PATH == 0).then(|| (node.clone(), stat.clone()));
         let kind = match stat.mode & S_IFMT {
             // A path-only descriptor: nothing behind it is opened.
             _ if flags & O_PATH != 0 => Kind::Node(NodeFile::open(vfs, node, stat, false)),
@@ -1468,8 +1469,8 @@ impl Kernel {
         };
         let file = File::new(kind, status);
         let _ = file.opened_for.set(access);
-        if let Some(node) = device {
-            let _ = file.device.set(node);
+        if let Some(device) = device {
+            let _ = file.device.set(device);
         }
         t.files().alloc(file, cloexec, 0)
     }
@@ -2416,16 +2417,19 @@ impl Kernel {
                 None => Stat { mode: m.opened.mode, nlink: 1, size: m.file.size(), ..Default::default() },
             },
         };
-        // A device file opened by path is that /dev inode, as on Linux: its st_dev
-        // and st_ino are the node's. Chromium tells an ashmem fd from others by
-        // comparing st_dev with stat("/dev/ashmem")'s (IsAshmemFd), and a 0 there
-        // failed its CHECKs on every shared memory region it was handed. Only where
-        // the node is still the same device; the size stays what the file says.
-        if let Some(node) = f.device.get()
-            && let Ok(at) = self.vfs().and_then(|v| v.stat(node))
-            && at.mode & S_IFMT == st.mode & S_IFMT
-            && at.rdev == st.rdev
-        {
+        // A device file opened by path is that /dev inode, as on Linux (vfs_fstat
+        // stats the inode the open file pins): its st_dev, st_ino, st_rdev, mode and
+        // owner are the node's. Chromium tells an ashmem fd from others by comparing
+        // st_dev with stat("/dev/ashmem")'s (IsAshmemFd), and a 0 there failed its
+        // CHECKs on every shared memory region it was handed. The node as it is now
+        // while it is still the inode that was opened; once its last name is gone, as
+        // it was then, with no links. The size stays what the file says (ashmem's).
+        if let Some((node, opened)) = f.device.get() {
+            let same = |at: &Stat| at.dev == opened.dev && at.ino == opened.ino && at.mode & S_IFMT == opened.mode & S_IFMT && at.rdev == opened.rdev;
+            let at = match self.vfs().and_then(|v| v.stat(node)) {
+                Ok(at) if same(&at) => at,
+                _ => Stat { nlink: 0, ..opened.clone() },
+            };
             return Ok(Stat { size: st.size, ..at });
         }
         Ok(st)

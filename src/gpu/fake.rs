@@ -35,6 +35,13 @@ struct State {
     pub flushed: Vec<u32>,
     /// (context, resource) of each attach, in order.
     attaches: Vec<(u32, u32)>,
+    /// Attaches, detaches and context destroys, in order.
+    calls: Vec<(&'static str, u32, u32)>,
+    /// The bytes of guest pages each resource made with pages was given.
+    backing: HashMap<u32, u64>,
+    /// The context each resource was attached to last, whose pipe the renderer keeps for
+    /// it until it is detached from any context or freed.
+    pipe_of: HashMap<u32, u32>,
 }
 
 pub struct Fake {
@@ -50,7 +57,7 @@ impl Fake {
 
     pub fn with_display(display: Display) -> Arc<Fake> {
         Arc::new(Fake {
-            st: Mutex::new(State { res: HashMap::new(), ctx: HashMap::new(), handler: None, flushed: Vec::new(), attaches: Vec::new() }),
+            st: Mutex::new(State { res: HashMap::new(), ctx: HashMap::new(), handler: None, flushed: Vec::new(), attaches: Vec::new(), calls: Vec::new(), backing: HashMap::new(), pipe_of: HashMap::new() }),
             display,
         })
     }
@@ -63,6 +70,26 @@ impl Fake {
     #[cfg(test)]
     pub fn attaches(&self) -> Vec<(u32, u32)> {
         self.st.lock().unwrap().attaches.clone()
+    }
+
+    /// ("attach" | "detach", context, resource) and ("destroy", context, 0), in order.
+    #[cfg(test)]
+    pub fn calls(&self) -> Vec<(&'static str, u32, u32)> {
+        self.st.lock().unwrap().calls.clone()
+    }
+
+    /// The resources alive that still hold this context's pipe.
+    #[cfg(test)]
+    pub fn on_pipe_of(&self, ctx: u32) -> Vec<u32> {
+        let st = self.st.lock().unwrap();
+        st.pipe_of.iter().filter(|&(r, c)| *c == ctx && st.res.contains_key(r)).map(|(r, _)| *r).collect()
+    }
+
+    /// The size the renderer was told the resource has, as it sizes its own copy of the
+    /// guest pages by them.
+    #[cfg(test)]
+    pub fn backing_of(&self, handle: u32) -> Option<u64> {
+        self.st.lock().unwrap().backing.get(&handle).copied()
     }
 }
 
@@ -108,7 +135,9 @@ impl GpuBackend for Fake {
     }
 
     fn context_destroy(&self, ctx_id: u32) {
-        self.st.lock().unwrap().ctx.remove(&ctx_id);
+        let mut st = self.st.lock().unwrap();
+        st.ctx.remove(&ctx_id);
+        st.calls.push(("destroy", ctx_id, 0));
     }
 
     fn submit(&self, ctx_id: u32, _cmds: &[u8], _in_fences: &[u64]) -> Result<(), i64> {
@@ -126,10 +155,17 @@ impl GpuBackend for Fake {
         Ok(())
     }
 
-    fn resource_create(&self, args: &Resource3d, _iov: Iov, _ctx_id: u32) -> Result<(), i64> {
+    fn resource_create(&self, args: &Resource3d, iov: Iov, ctx_id: u32) -> Result<(), i64> {
         let size = (args.width as u64) * (args.height.max(1) as u64) * 4 * (args.depth.max(1) as u64) * (args.array_size.max(1) as u64);
         let info = ResourceInfo { virgl_format: args.format, width: args.width, height: args.height, depth: args.depth.max(1), flags: args.flags, stride: args.width.saturating_mul(4), drm_fourcc: 0 };
-        self.st.lock().unwrap().res.insert(args.handle, Res { info, host: None, size });
+        let mut st = self.st.lock().unwrap();
+        st.res.insert(args.handle, Res { info, host: None, size });
+        if !iov.is_empty() {
+            st.backing.insert(args.handle, iov.iter().map(|&(_, n)| n as u64).sum());
+        }
+        if ctx_id != 0 {
+            st.pipe_of.insert(args.handle, ctx_id);
+        }
         Ok(())
     }
 
@@ -147,7 +183,9 @@ impl GpuBackend for Fake {
     }
 
     fn resource_unref(&self, handle: u32, _unmap: bool, _detach: bool) {
-        self.st.lock().unwrap().res.remove(&handle);
+        let mut st = self.st.lock().unwrap();
+        st.res.remove(&handle);
+        st.pipe_of.remove(&handle);
     }
 
     fn attach_iov(&self, handle: u32, _iov: Iov) -> Result<(), i64> {
@@ -157,10 +195,17 @@ impl GpuBackend for Fake {
     fn detach_iov(&self, _handle: u32) {}
 
     fn ctx_attach_resource(&self, ctx_id: u32, handle: u32) {
-        self.st.lock().unwrap().attaches.push((ctx_id, handle));
+        let mut st = self.st.lock().unwrap();
+        st.attaches.push((ctx_id, handle));
+        st.calls.push(("attach", ctx_id, handle));
+        st.pipe_of.insert(handle, ctx_id);
     }
 
-    fn ctx_detach_resource(&self, _ctx_id: u32, _handle: u32) {}
+    fn ctx_detach_resource(&self, ctx_id: u32, handle: u32) {
+        let mut st = self.st.lock().unwrap();
+        st.calls.push(("detach", ctx_id, handle));
+        st.pipe_of.remove(&handle);
+    }
 
     fn transfer_write(&self, handle: u32, _t: &Transfer) -> Result<(), i64> {
         if self.st.lock().unwrap().res.contains_key(&handle) { Ok(()) } else { Err(22) }

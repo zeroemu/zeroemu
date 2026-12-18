@@ -249,7 +249,7 @@ impl Worker {
 }
 
 /// What zeroemu knows of a pipe resource.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Pipe {
     /// Its first write, the guest's connect, has been made.
     connected: bool,
@@ -257,7 +257,41 @@ struct Pipe {
     ctx: u32,
     /// It has been attached to more than one context.
     shared: bool,
+    /// The first run of its guest pages, where the guest's transfers start: its connect,
+    /// and a process pipe's id (see `ProcessPipe`).
+    head: (*mut u8, usize),
+    process: ProcessPipe,
 }
+
+/// Where a pipe is in handing its process its id. The guest's GL library opens one
+/// "pipe:GLProcessPipe" in each process and reads an 8-byte id from it, which every GL
+/// thread of the process then gives its render thread (rcSetPuid). The renderer files a
+/// thread's EGL contexts, surfaces, images and color buffer references under that id, and
+/// frees them when a virtio-gpu context is destroyed, under the context's id
+/// (VirtioGpuContext::Destroy). This build hands out ids from a counter of its own
+/// (VirtioGpuProcessPipe::TransferFromHost), so what a process made was never freed, and a
+/// context destroyed whose id was another process's would free that process's instead.
+/// Newer renderers hand out -1, which rcSetPuid ignores, so that each render thread keeps
+/// its context's id (RenderThread::main sets it first) and the context's destruction
+/// frees what its thread made. zeroemu gives the guest -1 in their place.
+#[derive(Clone, Copy, PartialEq)]
+enum ProcessPipe {
+    /// Not connected yet, or not a process pipe.
+    No,
+    /// Connected as one: its next 8-byte read is the id.
+    Connected,
+    /// The id has been read.
+    Done,
+}
+
+impl Default for Pipe {
+    fn default() -> Pipe {
+        Pipe { connected: false, ctx: 0, shared: false, head: (std::ptr::null_mut(), 0), process: ProcessPipe::No }
+    }
+}
+
+/// The id a process pipe hands out that rcSetPuid ignores (render_control.cpp, kInvalidPUID).
+const NO_PROCESS_ID: [u8; 8] = [0xff; 8];
 
 struct FenceSlot {
     handler: Option<Arc<dyn Fn(Fence) + Send + Sync>>,
@@ -399,11 +433,10 @@ extern "C" fn on_debug(_user: *mut c_void, dbg: *const CDebug) {
     eprintln!("gfxstream: {msg}");
 }
 
-/// Errors the renderer reports at every boot that works, which say nothing wrong:
-/// the guest's driver asking for capability sets this renderer doesn't have, and
-/// resources let go after the context that held them. They print only when
-/// ZEROEMU_GPU_LOG asks for the renderer's log.
-const EVERY_BOOT: &[&str] = &["Incorrect capability set specified", "failed to detach resource"];
+/// Errors the renderer reports at every boot that works, which say nothing wrong: the
+/// guest's driver asking for capability sets this renderer doesn't have. They print only
+/// when ZEROEMU_GPU_LOG asks for the renderer's log.
+const EVERY_BOOT: &[&str] = &["Incorrect capability set specified"];
 
 fn explicit_log() -> bool {
     static SET: OnceLock<bool> = OnceLock::new();
@@ -448,7 +481,7 @@ fn flush_stats(took: Duration, frame: Option<&[u8]>) {
     if elapsed >= Duration::from_secs(5) {
         let calls = WORKER_CALLS.load(Ordering::Relaxed) - w.calls;
         eprintln!(
-            "zeroemu: display {:.1} fps, {} black, {} avg {:.1} ms, worst {:.1} ms, window {}; virtio-gpu thread {:.0} calls/s; {}",
+            "zeroemu: display {:.1} fps, {} black, {} avg {:.1} ms, worst {:.1} ms, window {}; virtio-gpu thread {:.0} calls/s; {}; {}",
             w.frames as f64 / elapsed.as_secs_f64(),
             w.black,
             if frame.is_some() { "readback" } else { "post" },
@@ -456,7 +489,8 @@ fn flush_stats(took: Duration, frame: Option<&[u8]>) {
             w.worst.as_secs_f64() * 1000.0,
             if window::on_screen() { "on screen" } else { "covered" },
             calls as f64 / elapsed.as_secs_f64(),
-            crate::kernel::wakeup_stats(elapsed)
+            crate::kernel::wakeup_stats(elapsed),
+            crate::kernel::gpu_stats().unwrap_or_default()
         );
         *g = None;
     }
@@ -711,7 +745,8 @@ impl GpuBackend for Gfxstream {
         const PIPE_BUFFER: u32 = 0;
         const VIRGL_BIND_CUSTOM: u32 = 1 << 17;
         if args.target == PIPE_BUFFER && args.bind == VIRGL_BIND_CUSTOM {
-            self.pipes.lock().unwrap_or_else(|p| p.into_inner()).insert(args.handle, Pipe { ctx: ctx_id, ..Pipe::default() });
+            let head = iov.first().copied().unwrap_or((std::ptr::null_mut(), 0));
+            self.pipes.lock().unwrap_or_else(|p| p.into_inner()).insert(args.handle, Pipe { ctx: ctx_id, head, ..Pipe::default() });
         }
         Ok(())
     }
@@ -784,9 +819,9 @@ impl GpuBackend for Gfxstream {
 
     fn ctx_detach_resource(&self, ctx_id: u32, handle: u32) {
         self.for_resource(handle, || unsafe { (self.api.ctx_detach)(ctx_id as i32, handle as i32) });
-        if let Some(p) = self.pipes.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&handle)
-            && p.ctx == ctx_id
-        {
+        // The renderer drops the resource's pipe on any detach, whichever context
+        // attached it last (VirtioGpuResource::DetachFromContext).
+        if let Some(p) = self.pipes.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&handle) {
             p.ctx = 0;
         }
     }
@@ -948,9 +983,10 @@ impl Gfxstream {
         // Null iov: the renderer uses the iovec attached to the resource.
         let b = c_box(&t.bx);
         let call = || unsafe { f(handle, t.ctx_id, t.level, t.stride, t.layer_stride, &b, t.offset, std::ptr::null(), 0) };
-        let pipe = if serial() { None } else { self.pipes.lock().unwrap_or_else(|p| p.into_inner()).get(&handle).copied() };
-        match pipe {
-            None => ck(self.worker.run(call)),
+        let pipe = self.pipes.lock().unwrap_or_else(|p| p.into_inner()).get(&handle).copied();
+        let r = match pipe {
+            None => return ck(self.worker.run(call)),
+            Some(_) if serial() => ck(self.worker.run(call)),
             // Connected, and on the pipe of the one context it has been attached to: on the
             // calling thread, one transfer at a time on that pipe.
             Some(p) if p.connected && !p.shared && p.ctx != 0 && p.ctx == t.ctx_id => {
@@ -962,16 +998,32 @@ impl Gfxstream {
             // The first write is the guest's connect, which makes the renderer create the
             // pipe's render channel. And a pipe attached to more than one context, or used
             // from another, may share its pipe with any of them. With nothing else running.
-            Some(p) => {
-                let r = ck(self.exclusive(call));
-                if !p.connected && write && r.is_ok()
-                    && let Some(p) = self.pipes.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&handle)
-                {
-                    p.connected = true;
-                }
-                r
+            Some(_) => ck(self.exclusive(call)),
+        };
+        let Some(p) = pipe else { return r };
+        if r.is_err() || (p.connected && p.process != ProcessPipe::Connected) {
+            return r;
+        }
+        // The guest's bytes of this transfer, in its pages: the connect and the id are
+        // both at the start of the pipe's buffer.
+        let (x, w) = (t.bx.x as usize, t.bx.w as usize);
+        let bytes = (!p.head.0.is_null() && x.checked_add(w).is_some_and(|end| end <= p.head.1))
+            .then(|| unsafe { std::slice::from_raw_parts_mut(p.head.0.add(x), w) });
+        let mut pipes = self.pipes.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(p) = pipes.get_mut(&handle) else { return r };
+        if !p.connected && write {
+            p.connected = true;
+            // The connect is the service's name, NUL-terminated.
+            if bytes.is_some_and(|b| b.strip_suffix(b"\0").unwrap_or(b) == b"pipe:GLProcessPipe") {
+                p.process = ProcessPipe::Connected;
+            }
+        } else if p.process == ProcessPipe::Connected && !write && w == NO_PROCESS_ID.len() {
+            p.process = ProcessPipe::Done;
+            if let Some(b) = bytes {
+                b.copy_from_slice(&NO_PROCESS_ID);
             }
         }
+        r
     }
 
     /// A call that needs no GL context and changes none of the renderer's maps: on the

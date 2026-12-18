@@ -1502,14 +1502,29 @@ fn virt_exec(o: &Open, cmd: u64, arg: u64, io: &mut dyn Io) -> Result<i64, i64> 
             }
         }
     }
+    // Held until the renderer has the command, as Linux holds a reference to each object
+    // on the command until it completes (virtio_gpu_array_from_handles in
+    // virtio_gpu_init_submit_buflist, virtgpu_submit.c, let go in
+    // virtio_gpu_dequeue_ctrl_func, virtgpu_vq.c): a close of the last handle on another
+    // thread meanwhile can't free a resource the command names. The renderer looks those
+    // up while it handles the submit (VirtioGpuFrontend::SubmitCmd), before it returns.
+    // Only the lifetime is held, not the attachment: in Linux a close after the lookup
+    // queues its detach on the control queue the submit goes to next, so the renderer
+    // may see the detach first, and `attaching` is let go of before the submit as well.
+    let mut named = Vec::with_capacity(nbo);
     if nbo > 0 {
         let raw = io.read_mem(bos, nbo * 4)?;
         let _attaching = o.attaching.lock().unwrap();
         for i in 0..nbo {
-            o.gem(ru32(&raw, i * 4))?.res.attach(ctx);
+            let gem = o.gem(ru32(&raw, i * 4))?;
+            gem.res.attach(ctx);
+            named.push(gem);
         }
     }
-    o.dev.gpu.submit(ctx, &cmd, &in_fences)?;
+    let submitted = o.dev.gpu.submit(ctx, &cmd, &in_fences);
+    // Not before: the last hold on a resource frees it in the renderer.
+    drop(named);
+    submitted?;
     if flags & EXEC_FENCE_OUT != 0 {
         let fd = make_fence(&o.dev, ctx, ring, io, true)?;
         wu32(&mut b, 28, fd as u32);
@@ -2641,6 +2656,52 @@ mod tests {
             let g = dev.inner.lock().unwrap();
             assert!(g.made.is_empty() && g.ctxs.is_empty(), "round {round}: made {:?}, {} watched", g.made, g.ctxs.len());
         }
+    }
+
+    /// A resource an execbuffer names is still in the renderer when the submit runs, even
+    /// if another thread closes the file's last handle to it once it has been looked up,
+    /// as Linux holds the objects on the command. The close still detaches it, as Linux's
+    /// does, and the resource goes once the submit has returned.
+    #[test]
+    fn an_execbuffer_keeps_what_it_names_through_the_submit() {
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let (f, ctx) = render_with_context(&dev, &mut m);
+        let (handle, id) = res_create(&f, &mut m, 67, 0, 64, 64, 0);
+        let (in_submit, wait) = std::sync::mpsc::channel();
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        fake.on_submit(Arc::new(move || {
+            in_submit.send(()).unwrap();
+            let _ = released.lock().unwrap().recv();
+        }));
+        let f = &f;
+        std::thread::scope(|s| {
+            let exec = s.spawn(move || {
+                let mut m = Mem { buf: vec![0u8; 1 << 12], syncs: Vec::new(), dmas: Vec::new() };
+                wu32(&mut m.buf, 0x500, handle);
+                wu64(&mut m.buf, 16, 0x500);
+                wu32(&mut m.buf, 24, 1);
+                ioctl(f, ioc(3, 0x42, 48), 0, &mut m)
+            });
+            wait.recv_timeout(std::time::Duration::from_secs(5)).expect("the execbuffer never submitted");
+            // The submit has started: the handle was looked up. Close it on another thread.
+            let (closed_tx, done) = std::sync::mpsc::channel();
+            let closing = s.spawn(move || {
+                gem_close(f, handle);
+                closed_tx.send(()).unwrap();
+            });
+            let closed = done.recv_timeout(std::time::Duration::from_secs(5));
+            let alive = fake.has_resource(id);
+            release.send(()).unwrap();
+            closing.join().unwrap();
+            assert!(closed.is_ok(), "the close waited for the submit");
+            assert!(alive, "the resource was freed before the submit that names it");
+            assert_eq!(exec.join().unwrap(), Ok(0));
+        });
+        assert!(fake.calls().contains(&("detach", ctx, id)));
+        assert!(!fake.has_resource(id), "the submit's hold outlived it");
     }
 
     /// The stats line waits for no attach or detach in the renderer, and doesn't call a

@@ -58,6 +58,9 @@ pub struct Fake {
     /// Called as a detach starts, for tests that catch the kernel in the middle of one.
     #[cfg(test)]
     on_detach: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    /// Called as a submit starts, for tests that catch the kernel in the middle of one.
+    #[cfg(test)]
+    on_submit: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     /// The screen it says Android has, for the DRM mode, though nothing is drawn.
     display: Display,
 }
@@ -80,6 +83,8 @@ impl Fake {
             }),
             #[cfg(test)]
             on_detach: Mutex::new(None),
+            #[cfg(test)]
+            on_submit: Mutex::new(None),
             display,
         })
     }
@@ -103,6 +108,17 @@ impl Fake {
     #[cfg(test)]
     pub fn on_detach(&self, f: Arc<dyn Fn() + Send + Sync>) {
         *self.on_detach.lock().unwrap() = Some(f);
+    }
+
+    #[cfg(test)]
+    pub fn on_submit(&self, f: Arc<dyn Fn() + Send + Sync>) {
+        *self.on_submit.lock().unwrap() = Some(f);
+    }
+
+    /// Whether the renderer still has the resource: made and not yet unreferenced.
+    #[cfg(test)]
+    pub fn has_resource(&self, handle: u32) -> bool {
+        self.st.lock().unwrap().res.contains_key(&handle)
     }
 
     /// How many contexts the renderer has.
@@ -175,6 +191,10 @@ impl GpuBackend for Fake {
     }
 
     fn submit(&self, ctx_id: u32, _cmds: &[u8], _in_fences: &[u64]) -> Result<(), i64> {
+        #[cfg(test)]
+        if let Some(f) = self.on_submit.lock().unwrap().clone() {
+            f();
+        }
         if !self.st.lock().unwrap().ctx.contains_key(&ctx_id) {
             return Err(22);
         }

@@ -572,6 +572,8 @@ impl Device {
             creating: Mutex::new(()),
             events: Arc::new(Evq { q: Mutex::new(VecDeque::new()) }),
             name: if block::minor(rdev) == 0 { "/dev/dri/card0" } else { "/dev/dri/renderD128" },
+            #[cfg(test)]
+            on_close: Mutex::new(None),
         }
     }
 
@@ -770,6 +772,10 @@ pub struct Open {
     creating: Mutex<()>,
     events: Arc<Evq>,
     name: &'static str,
+    /// Called as GEM_CLOSE is about to take `attaching`, for tests that publish a context
+    /// only once a close has got there.
+    #[cfg(test)]
+    on_close: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Drop for Open {
@@ -1080,6 +1086,10 @@ fn set_client_cap(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
 
 fn gem_close(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let b = io.read_mem(arg, 4)?;
+    #[cfg(test)]
+    if let Some(f) = o.on_close.lock().unwrap().clone() {
+        f();
+    }
     let _attaching = o.attaching.lock().unwrap();
     // Read under `attaching`: one read before could be 0 for a buffer made before
     // CONTEXT_INIT that an execbuffer then attached to the new context, and detach nothing.
@@ -2869,11 +2879,20 @@ mod tests {
         let (handle, id) = res_create(&f, &mut m, 67, 0, 64, 64, 0);
         let dma = export(&f, &mut m, handle);
         let file = &f;
+        let (at_close, closing_reached) = std::sync::mpsc::channel();
+        *file.on_close.lock().unwrap() = Some(Arc::new(move || {
+            let _ = at_close.send(());
+        }));
         let ctx = std::thread::scope(|s| {
             let attaching = file.attaching.lock().unwrap();
             let closing = s.spawn(move || gem_close(file, handle));
-            // The close has started and waits for `attaching`.
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            // The close has got as far as taking `attaching`, which this holds, and only
+            // then is the context made: a close that read it before is sure to read none.
+            if closing_reached.recv_timeout(std::time::Duration::from_secs(10)).is_err() {
+                drop(attaching);
+                let _ = closing.join();
+                panic!("the close never got to `attaching`");
+            }
             m.buf[..16].fill(0);
             wu64(&mut m.buf, 0x300, 1);
             wu64(&mut m.buf, 0x308, gpu::CAPSET_GFXSTREAM_GLES as u64);

@@ -327,6 +327,11 @@ impl Resource {
     /// launcher or a task snapshot still holds) keeps the dead context's pipe, and with
     /// it that context's render thread, which the renderer waits for before it frees
     /// what the context made (FrameBuffer::cleanupGuestProcess).
+    /// So a pipe resource that two files share through PRIME stops carrying transfers for
+    /// either when one of them closes its handle, until an import or execbuffer attaches it
+    /// again, as a TRANSFER doesn't. Linux does the same with this renderer: its transfer
+    /// ioctls attach nothing (virtgpu_ioctl.c), and the SDK's 37.1.11 library clears the
+    /// pipe in DetachFromContext as upstream does. No guest code is known to share one.
     fn detach(&self, ctx: u32) {
         if ctx == 0 {
             return;

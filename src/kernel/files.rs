@@ -395,6 +395,15 @@ struct PipeState {
     readers: usize,
     writers: usize,
     cap: usize,
+    /// Room splices into the pipe hold for what they are reading (Room).
+    reserved: usize,
+}
+
+impl PipeState {
+    /// What a write may add now: room a splice holds counts as taken.
+    fn room(&self) -> usize {
+        self.cap.saturating_sub(self.buf.len() + self.reserved)
+    }
 }
 
 pub struct PipeEnd {
@@ -456,18 +465,23 @@ impl Pipe {
         self.st.lock().unwrap()
     }
 
-    /// How much the pipe has room for, once it has room for anything: what a splice
-    /// into it may move (wait_for_space in fs/splice.c). EPIPE with no readers.
-    fn wait_room(&self, t: &Thread, nonblock: bool) -> Result<usize, i64> {
+    /// The room the pipe has, up to `max`, once it has room for anything: what a
+    /// splice into it may move (wait_for_space in fs/splice.c). Linux holds the pipe's
+    /// lock from there until what it read from the input is in the pipe
+    /// (splice_file_to_pipe); the room is held for the caller instead, so that the
+    /// input's read can wait without the lock while no write takes the room meanwhile,
+    /// and what was taken from the input always fits. EPIPE with no readers.
+    fn reserve(&self, t: &Thread, max: usize, nonblock: bool) -> Result<Room<'_>, i64> {
         let mut st = self.st.lock().unwrap();
         let mut yielded = false;
         loop {
             if st.readers == 0 {
                 return Err(EPIPE);
             }
-            let room = st.cap.saturating_sub(st.buf.len());
+            let room = st.room().min(max);
             if room > 0 {
-                return Ok(room);
+                st.reserved += room;
+                return Ok(Room { pipe: self, n: room });
             }
             if nonblock {
                 return Err(EAGAIN);
@@ -493,7 +507,7 @@ impl Pipe {
             if st.readers == 0 {
                 return Err(EPIPE);
             }
-            let room = st.cap.saturating_sub(st.buf.len());
+            let room = st.room();
             if room > 0 {
                 let n = room.min(data.len() - done);
                 st.buf.extend(&data[done..done + n]);
@@ -517,6 +531,126 @@ impl Pipe {
             }
             st = t.sleep(&self.cv, st, super::IDLE);
             yielded = false;
+        }
+    }
+
+    /// Puts back at the front, in order and without waiting, what a splice took from
+    /// the pipe and its output didn't take: Linux consumes only the pipe buffers the
+    /// output accepted (splice_to_socket, iter_file_splice_write).
+    fn unread(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let mut st = self.st.lock().unwrap();
+        st.buf.reserve(data.len());
+        for &b in data.iter().rev() {
+            st.buf.push_front(b);
+        }
+        self.cv.notify_all();
+        drop(st);
+        EVENTS.bump_key(self as *const Self as usize);
+    }
+
+    /// A splice from this pipe into another (splice_pipe_to_pipe): both locks held,
+    /// taken in address order as Linux takes them, so the bytes go straight across.
+    /// It waits as ipipe_prep and opipe_prep do: for input while the input is empty and
+    /// has writers, then for room while the output is full and has readers. EPIPE
+    /// (for the caller to signal) when the output has no readers, before the input's end.
+    fn splice_to(&self, out: &Pipe, t: &Thread, max: usize, nonblock: bool) -> Result<usize, i64> {
+        debug_assert!(!std::ptr::eq(self, out), "the caller refuses a pipe into itself");
+        let mut yielded = false;
+        loop {
+            let (mut i, mut o) = if (self as *const Pipe) < (out as *const Pipe) {
+                let i = self.st.lock().unwrap();
+                (i, out.st.lock().unwrap())
+            } else {
+                let o = out.st.lock().unwrap();
+                (self.st.lock().unwrap(), o)
+            };
+            let wait_on = if i.buf.is_empty() && i.writers > 0 {
+                Some(self)
+            } else if o.room() == 0 && o.readers > 0 {
+                Some(out)
+            } else {
+                None
+            };
+            let Some(p) = wait_on else {
+                if o.readers == 0 {
+                    return Err(EPIPE);
+                }
+                let n = max.min(i.buf.len()).min(o.room());
+                if n == 0 {
+                    return Ok(0); // empty, and nothing more will come
+                }
+                o.buf.extend(i.buf.drain(..n));
+                self.cv.notify_all();
+                out.cv.notify_all();
+                drop((i, o));
+                EVENTS.bump_key(self as *const Self as usize);
+                EVENTS.bump_key(out as *const Self as usize);
+                return Ok(n);
+            };
+            if nonblock {
+                return Err(EAGAIN);
+            }
+            if t.interrupted() {
+                return Err(ERESTARTSYS);
+            }
+            if !yielded {
+                drop((i, o));
+                super::vcpus::blocking();
+                yielded = true;
+                continue;
+            }
+            // Asleep on the one it waits for, with the other's lock let go.
+            let g = if std::ptr::eq(p, self) {
+                drop(o);
+                i
+            } else {
+                drop(i);
+                o
+            };
+            drop(t.sleep(&p.cv, g, super::IDLE));
+            yielded = false;
+        }
+    }
+}
+
+/// Room held in a pipe for a splice into it (Pipe::reserve).
+struct Room<'a> {
+    pipe: &'a Pipe,
+    n: usize,
+}
+
+impl Room<'_> {
+    /// Puts what the splice read into the room held for it: no wait, and never short
+    /// for lack of room. EPIPE if the readers went meanwhile, as add_to_pipe says.
+    fn fill(mut self, data: &[u8]) -> Result<usize, i64> {
+        let mut st = self.pipe.st.lock().unwrap();
+        if st.readers == 0 {
+            drop(st);
+            return Err(EPIPE);
+        }
+        let n = data.len().min(self.n);
+        st.buf.extend(&data[..n]);
+        st.reserved -= self.n;
+        self.n = 0;
+        self.pipe.cv.notify_all();
+        drop(st);
+        EVENTS.bump_key(self.pipe as *const Pipe as usize);
+        Ok(n)
+    }
+}
+
+/// What wasn't used is anyone's again, and a writer waiting for it is woken.
+impl Drop for Room<'_> {
+    fn drop(&mut self) {
+        if self.n > 0 {
+            let mut st = self.pipe.st.lock().unwrap();
+            st.reserved -= self.n;
+            self.pipe.cv.notify_all();
+            drop(st);
+            EVENTS.bump_key(self.pipe as *const Pipe as usize);
         }
     }
 }
@@ -601,7 +735,7 @@ pub(super) fn poll_ready(f: &File, t: &Thread, depth: u32) -> u16 {
         Kind::Pipe(end) => {
             let st = end.pipe.st.lock().unwrap();
             if end.write {
-                if st.readers == 0 { POLLERR } else if st.buf.len() < st.cap { POLLOUT } else { 0 }
+                if st.readers == 0 { POLLERR } else if st.room() > 0 { POLLOUT } else { 0 }
             } else {
                 let mut r = if st.buf.is_empty() { 0 } else { POLLIN };
                 if st.writers == 0 {
@@ -932,7 +1066,7 @@ impl Kernel {
                             if size > st.cap && size > self.sysctl.pipe_max_size() && !self.creds(t).capable(super::creds::CAP_SYS_RESOURCE) {
                                 return Err(EPERM);
                             }
-                            if size < st.buf.len() {
+                            if size < st.buf.len() + st.reserved {
                                 return Err(EBUSY);
                             }
                             st.cap = size;
@@ -1061,7 +1195,7 @@ impl Kernel {
             }
             umask => Ok(t.proc.umask.swap(a[0] as u32 & 0o777, Ordering::Relaxed) as i64),
             pipe2 => {
-                let shared = Arc::new(Pipe { st: Mutex::new(PipeState { buf: VecDeque::new(), readers: 1, writers: 1, cap: pipe_cap() }), cv: Condvar::new() });
+                let shared = Arc::new(Pipe { st: Mutex::new(PipeState { buf: VecDeque::new(), readers: 1, writers: 1, cap: pipe_cap(), reserved: 0 }), cv: Condvar::new() });
                 let flags = a[1] as u32 & O_NONBLOCK;
                 let cloexec = a[1] & O_CLOEXEC != 0;
                 let r = File::new(Kind::Pipe(PipeEnd { pipe: shared.clone(), write: false }), flags);
@@ -1096,13 +1230,17 @@ impl Kernel {
                 if out.flags.load(Ordering::Relaxed) & O_APPEND != 0 {
                     return Err(EINVAL);
                 }
+                let input = t.files().get(in_fd)?;
                 let at = if off == 0 { None } else { Some(t.proc.mm().read_u64(off)?) };
-                self.copy_between(t, in_fd, at, out_fd, None, count, off)
+                self.copy_between(t, &input, at, &out, None, count, off, false, None)
             }
             // Android copies into install sessions with this. No page moves, which
-            // nothing can tell apart from a copy but for the time it takes.
+            // nothing can tell apart from a copy but for the time it takes. In do_splice's
+            // order: offsets on pipes, then access, then each case's own checks, all
+            // before anything waits or moves.
             splice => {
                 const SPLICE_F_ALL: u64 = 0xf; // MOVE, NONBLOCK, MORE, GIFT
+                const SPLICE_F_NONBLOCK: u64 = 2;
                 let (fd_in, off_in, fd_out, off_out, count, flags) = (int(a[0]), a[1], int(a[2]), a[3], a[4], a[5]);
                 // Nothing to move is 0 before anything else is looked at, as on Linux.
                 if count == 0 {
@@ -1111,49 +1249,78 @@ impl Kernel {
                 if flags & !SPLICE_F_ALL != 0 {
                     return Err(EINVAL);
                 }
-                let is_pipe = |f: &File| matches!(f.kind, Kind::Pipe(_));
+                // The open files, for the whole call: another thread may close or dup2
+                // over either number while this waits, and Linux keeps the files it found.
                 let input = t.files().get(fd_in)?;
                 let output = t.files().get(fd_out)?;
-                // One end must be a pipe, and pipes have no offsets.
-                if !is_pipe(&input) && !is_pipe(&output) {
-                    return Err(EINVAL);
-                }
-                if (off_in != 0 && is_pipe(&input)) || (off_out != 0 && is_pipe(&output)) {
+                let (ipipe, opipe) = (pipe_of(&input), pipe_of(&output));
+                // Pipes have no offsets.
+                if (off_in != 0 && ipipe.is_some()) || (off_out != 0 && opipe.is_some()) {
                     return Err(ESPIPE);
-                }
-                if output.flags.load(Ordering::Relaxed) & O_APPEND != 0 && off_out != 0 {
-                    return Err(EINVAL);
                 }
                 let at = if off_in == 0 { None } else { Some(t.proc.mm().read_u64(off_in)?) };
                 let to = if off_out == 0 { None } else { Some(t.proc.mm().read_u64(off_out)?) };
-                // Into a pipe, Linux moves only what the pipe has room for, once it has
-                // room for anything (fs/splice.c). What is read here is gone from the
-                // input, and the rest of a longer read would wait in the pipe write for
-                // a reader that may be this thread: Android's streamed install (adb
-                // install) splices a socket into a pipe and then the pipe into a file,
-                // 512 KiB asked for at a time, on one thread.
-                const SPLICE_F_NONBLOCK: u64 = 2;
-                let count = match &output.kind {
-                    // The output pipe's own O_NONBLOCK counts as the flag, and so does the
-                    // input's when that is a pipe too (do_splice).
-                    Kind::Pipe(end) => match end.pipe.wait_room(
-                        t,
-                        output.nonblock() || (is_pipe(&input) && input.nonblock()) || flags & SPLICE_F_NONBLOCK != 0,
-                    ) {
-                        Ok(room) => count.min(room as u64),
-                        Err(EPIPE) => {
-                            self.send_thread_signal(t, super::signal::SIGPIPE, super::signal::SigInfo::user(super::signal::SIGPIPE, t.proc.pid));
-                            return Err(EPIPE);
-                        }
-                        Err(e) => return Err(e),
-                    },
-                    _ => count,
-                };
-                let n = self.copy_between(t, fd_in, at, fd_out, to, count, off_in)?;
-                if let Some(o) = to {
-                    t.proc.mm().write_u64(off_out, o + n as u64)?;
+                if !may_read(&input) || !may_write(&output) {
+                    return Err(EBADF);
                 }
-                Ok(n)
+                let nonblock = flags & SPLICE_F_NONBLOCK != 0;
+                let sigpipe = |e| {
+                    if e == EPIPE {
+                        self.send_thread_signal(t, super::signal::SIGPIPE, super::signal::SigInfo::user(super::signal::SIGPIPE, t.proc.pid));
+                    }
+                    e
+                };
+                match (ipipe, opipe) {
+                    (Some(ip), Some(op)) => {
+                        // "Splicing to self would be fun, but...": the same pipe, through
+                        // any two of its descriptors, is EINVAL.
+                        if std::ptr::eq(ip, op) {
+                            return Err(EINVAL);
+                        }
+                        // Either end's O_NONBLOCK counts as the flag.
+                        let nonblock = nonblock || input.nonblock() || output.nonblock();
+                        ip.splice_to(op, t, count.min(IO_MAX) as usize, nonblock).map(|n| n as i64).map_err(sigpipe)
+                    }
+                    (Some(_), None) => {
+                        // Into a file or socket: an offset only where it can take one,
+                        // never appending, and a range that fits (rw_verify_area).
+                        if to.is_some() && !positional(&output) {
+                            return Err(EINVAL);
+                        }
+                        if output.flags.load(Ordering::Relaxed) & O_APPEND != 0 {
+                            return Err(EINVAL);
+                        }
+                        verify_area(to.or_else(|| file_pos(&output)).unwrap_or(0), count)?;
+                        // The input pipe waits by the flag or its own O_NONBLOCK (read_file);
+                        // the output by its own alone (splice_to_socket's MSG_DONTWAIT).
+                        let n = self.copy_between(t, &input, None, &output, to, count, 0, nonblock, None)?;
+                        if let Some(o) = to {
+                            t.proc.mm().write_u64(off_out, o + n as u64)?;
+                        }
+                        Ok(n)
+                    }
+                    (None, Some(op)) => {
+                        // From a file or socket: an offset only where it can take one, and
+                        // a range that fits (rw_verify_area).
+                        if at.is_some() && !positional(&input) {
+                            return Err(EINVAL);
+                        }
+                        verify_area(at.or_else(|| file_pos(&input)).unwrap_or(0), count)?;
+                        // The output pipe's O_NONBLOCK counts as the flag. The input goes
+                        // by its own, and a unix stream by the flag too (read_file).
+                        let nonblock = nonblock || output.nonblock();
+                        // Into a pipe, Linux moves only what the pipe has room for, once it
+                        // has room for anything, and holds it while it reads the input:
+                        // what is read here is gone from the input, and must not then wait
+                        // in the pipe for a reader that may be this thread. Android's
+                        // streamed install (adb install) splices a socket into a pipe and
+                        // then the pipe into a file, 512 KiB asked for at a time, on one thread.
+                        let room = op.reserve(t, count.min(IO_MAX) as usize, nonblock).map_err(sigpipe)?;
+                        let n = room.n as u64;
+                        self.copy_between(t, &input, at, &output, None, n, off_in, nonblock, Some(room))
+                    }
+                    (None, None) => Err(EINVAL),
+                }
             }
             copy_file_range => {
                 if a[5] != 0 {
@@ -1162,7 +1329,9 @@ impl Kernel {
                 let (in_off, out_off) = (a[1], a[3]);
                 let at = if in_off == 0 { None } else { Some(t.proc.mm().read_u64(in_off)?) };
                 let to = if out_off == 0 { None } else { Some(t.proc.mm().read_u64(out_off)?) };
-                let n = self.copy_between(t, int(a[0]), at, int(a[2]), to, a[4], in_off)?;
+                let input = t.files().get(int(a[0]))?;
+                let output = t.files().get(int(a[2]))?;
+                let n = self.copy_between(t, &input, at, &output, to, a[4], in_off, false, None)?;
                 if let Some(o) = to {
                     t.proc.mm().write_u64(out_off, o + n as u64)?;
                 }
@@ -2098,6 +2267,13 @@ impl Kernel {
 
     fn read_vec(&self, t: &Thread, fd: i64, count: u64, at: Option<u64>) -> Result<Vec<u8>, i64> {
         let f = t.files().get(fd)?;
+        self.read_file(t, &f, count, at, false)
+    }
+
+    /// read_vec on an open file. `splice_nonblock`: a splice's SPLICE_F_NONBLOCK, which
+    /// the kinds whose splice_read goes by it wait by as well as by their own O_NONBLOCK:
+    /// a pipe (splice_from_pipe_next) and a unix stream (unix_stream_splice_read).
+    fn read_file(&self, t: &Thread, f: &File, count: u64, at: Option<u64>, splice_nonblock: bool) -> Result<Vec<u8>, i64> {
         let count = count.min(IO_MAX) as usize;
         let data = match &f.kind {
             Kind::Stdin => {
@@ -2114,7 +2290,7 @@ impl Kernel {
                 phys::random_bytes(&mut v);
                 v
             }
-            Kind::Pipe(end) if !end.write => end.pipe.read(t, count, f.nonblock())?,
+            Kind::Pipe(end) if !end.write => end.pipe.read(t, count, f.nonblock() || splice_nonblock)?,
             Kind::Pty(p) => p.read(t, count, f.nonblock())?,
             Kind::Event(e) => {
                 if count < 8 {
@@ -2142,7 +2318,7 @@ impl Kernel {
                 }
                 data
             }
-            Kind::Socket(sock) => unix::read(sock, t, count, f.nonblock())?,
+            Kind::Socket(sock) => unix::read(sock, t, count, f.nonblock() || (splice_nonblock && sock.is_stream()))?,
             Kind::Netlink(nl) => netlink::read(nl, t, count, f.nonblock())?,
             Kind::Inet(s) => inet::read(s, t, count, f.nonblock())?,
             Kind::Inotify(i) => i.read(t, count, f.nonblock())?,
@@ -2244,6 +2420,11 @@ impl Kernel {
 
     fn write_vec(&self, t: &Arc<Thread>, fd: i64, data: Vec<u8>, at: Option<u64>) -> Result<i64, i64> {
         let f = t.files().get(fd)?;
+        self.write_file(t, &f, data, at)
+    }
+
+    /// write_vec on an open file.
+    fn write_file(&self, t: &Arc<Thread>, f: &File, data: Vec<u8>, at: Option<u64>) -> Result<i64, i64> {
         let n = match &f.kind {
             Kind::Stdout => std::io::stdout().write_all(&data).and_then(|_| std::io::stdout().flush()).map(|_| data.len()).map_err(|_| EIO)?,
             Kind::Stderr => std::io::stderr().write_all(&data).map(|_| data.len()).map_err(|_| EIO)?,
@@ -2551,23 +2732,64 @@ impl Kernel {
         r
     }
 
-    /// sendfile and copy_file_range: one read, one write. Short counts are
-    /// legal and every caller loops. An explicit input offset is advanced
-    /// in the caller's memory (`off_ptr`) by what was actually written.
+    /// sendfile, copy_file_range and splice: one read, one write, on the open files
+    /// the call found. Short counts are legal and every caller loops. An explicit input
+    /// offset is advanced in the caller's memory (`off_ptr`) by what was actually
+    /// written. `splice_nonblock` is for read_file; `room`, held in an output pipe, is
+    /// where what is read goes.
     #[allow(clippy::too_many_arguments)]
-    fn copy_between(&self, t: &Arc<Thread>, in_fd: i64, at: Option<u64>, out_fd: i64, to: Option<u64>, count: u64, off_ptr: u64) -> Result<i64, i64> {
-        // Reading moves in_fd's position; note where it was, for a short write.
-        let start = if at.is_none() { self.file_syscall(Sysno::lseek, t, [in_fd as u64, 0, 1, 0, 0, 0]).ok() } else { None };
-        let data = self.read_vec(t, in_fd, count, at)?;
+    fn copy_between(
+        &self, t: &Arc<Thread>, input: &File, at: Option<u64>, output: &File, to: Option<u64>, count: u64, off_ptr: u64, splice_nonblock: bool,
+        room: Option<Room<'_>>,
+    ) -> Result<i64, i64> {
+        // Before anything is read: the input open for reading and the output for
+        // writing (EBADF in do_splice, sendfile and copy_file_range alike).
+        if !may_read(input) || !may_write(output) {
+            return Err(EBADF);
+        }
+        // Reading moves the input's position; note where it was, for a short write.
+        let start = if at.is_none() { file_pos(input) } else { None };
+        let data = self.read_file(t, input, count, at, splice_nonblock)?;
         if data.is_empty() {
             return Ok(0);
         }
         let want = data.len() as i64;
-        let n = self.write_vec(t, out_fd, data, to)?;
+        let n = match room {
+            Some(room) => match room.fill(&data) {
+                Ok(n) => n as i64,
+                Err(e) => {
+                    if e == EPIPE {
+                        self.send_thread_signal(t, super::signal::SIGPIPE, super::signal::SigInfo::user(super::signal::SIGPIPE, t.proc.pid));
+                    }
+                    return Err(e);
+                }
+            },
+            None => {
+                // From a pipe, what the output doesn't take goes back where it was.
+                let back = match &input.kind {
+                    Kind::Pipe(end) => Some((&end.pipe, data.clone())),
+                    _ => None,
+                };
+                match self.write_file(t, output, data, to) {
+                    Ok(n) => {
+                        if let Some((pipe, data)) = &back {
+                            pipe.unread(&data[n as usize..]);
+                        }
+                        n
+                    }
+                    Err(e) => {
+                        if let Some((pipe, data)) = &back {
+                            pipe.unread(data);
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        };
         if let Some(o) = at {
             t.proc.mm().write_u64(off_ptr, o + n as u64)?;
         } else if let (Some(s), true) = (start, n < want) {
-            self.file_syscall(Sysno::lseek, t, [in_fd as u64, (s + n) as u64, 0, 0, 0, 0])?;
+            set_file_pos(input, s + n as u64);
         }
         Ok(n)
     }
@@ -2813,6 +3035,61 @@ fn access_mode(f: &File) -> u32 {
         Kind::Mem(m) if m.writable => O_RDWR, // made, not opened: a memfd
         Kind::Socket(_) | Kind::Netlink(_) | Kind::Inet(_) | Kind::Vsock(_) | Kind::Event(_) | Kind::Timer(_) | Kind::Signal(_) | Kind::Epoll(_) | Kind::Pty(_) | Kind::Binder(_) => O_RDWR,
         _ => 0,
+    }
+}
+
+/// FMODE_READ and FMODE_WRITE: what the access mode gives (OPEN_FMODE), so a
+/// pipe's write end can't be read nor its read end written.
+fn may_read(f: &File) -> bool {
+    matches!(access_mode(f), 0 | O_RDWR) // O_RDONLY is 0
+}
+fn may_write(f: &File) -> bool {
+    matches!(access_mode(f), O_WRONLY | O_RDWR)
+}
+
+/// The pipe behind either of its ends (get_pipe_info).
+fn pipe_of(f: &File) -> Option<&Pipe> {
+    match &f.kind {
+        Kind::Pipe(end) => Some(&*end.pipe),
+        _ => None,
+    }
+}
+
+/// Whether a read or write can be given an offset (FMODE_PREAD, FMODE_PWRITE):
+/// files, block devices and the character devices that don't make themselves
+/// streams, but not pipes, sockets, terminals or event files.
+fn positional(f: &File) -> bool {
+    matches!(
+        f.kind,
+        Kind::Mem(_) | Kind::Node(_) | Kind::Block(_) | Kind::Special(_) | Kind::Null | Kind::Zero | Kind::Random | Kind::Kmsg | Kind::TraceMarker
+    )
+}
+
+/// rw_verify_area's range check (fs/read_write.c): a count too big for a signed
+/// size, a negative offset, or one whose end passes the largest is EINVAL.
+fn verify_area(pos: u64, count: u64) -> Result<(), i64> {
+    if (count as i64) < 0 || (pos as i64) < 0 || (pos as i64).checked_add(count as i64).is_none() {
+        return Err(EINVAL);
+    }
+    Ok(())
+}
+
+/// The position a read or write without an offset starts at, for the kinds that keep one.
+fn file_pos(f: &File) -> Option<u64> {
+    match &f.kind {
+        Kind::Mem(m) => Some(*m.pos.lock().unwrap()),
+        Kind::Block(b) => Some(*b.pos.lock().unwrap()),
+        Kind::Node(nf) => Some(nf.lock().unwrap().pos),
+        _ => None,
+    }
+}
+
+fn set_file_pos(f: &File, pos: u64) {
+    match &f.kind {
+        Kind::Mem(m) => *m.pos.lock().unwrap() = pos,
+        Kind::Block(b) => *b.pos.lock().unwrap() = pos,
+        Kind::Node(nf) => nf.lock().unwrap().pos = pos,
+        _ => {}
     }
 }
 

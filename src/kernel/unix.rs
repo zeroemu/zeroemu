@@ -406,6 +406,10 @@ impl Socket {
         Arc::new(Socket { ty, cred, rx: Mutex::new(Queue::default()), st: Mutex::new(State::default()), service: None, svc_buf: Mutex::new(Vec::new()) })
     }
 
+    pub(super) fn is_stream(&self) -> bool {
+        self.ty == SOCK_STREAM
+    }
+
     /// Sends a packet to the client of a kernel-service connection.
     pub fn push(&self, data: Vec<u8>) -> bool {
         let Some(client) = self.peer() else { return false };

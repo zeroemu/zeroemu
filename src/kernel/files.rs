@@ -397,9 +397,11 @@ struct PipeState {
     readers: usize,
     writers: usize,
     cap: usize,
-    /// Room splices into the pipe hold for what they are reading (Room), and the room
-    /// of what splices out of it took and their outputs don't have yet (Taken).
+    /// Room splices into the pipe hold for what they are reading (Room).
     reserved: usize,
+    /// A splice out of the pipe is giving its output the bytes at the front (Held),
+    /// which stay in the buffer until the output has them.
+    held: bool,
 }
 
 impl PipeState {
@@ -430,36 +432,30 @@ impl Drop for PipeEnd {
 
 impl Pipe {
     fn read(&self, t: &Thread, max: usize, nonblock: bool) -> Result<Vec<u8>, i64> {
-        self.read_or_take(t, max, nonblock, false)
-    }
-
-    /// What a splice out of the pipe moves to its output, waiting as read does: out of
-    /// the pipe, but with its room still taken until the output has it (Taken), as
-    /// Linux consumes a pipe buffer only once the output has accepted it
-    /// (splice_from_pipe_feed, splice_to_socket).
-    fn take(&self, t: &Thread, max: usize, nonblock: bool) -> Result<Taken<'_>, i64> {
-        let data = self.read_or_take(t, max, nonblock, true)?;
-        Ok(Taken { pipe: self, data })
-    }
-
-    fn read_or_take(&self, t: &Thread, max: usize, nonblock: bool, hold: bool) -> Result<Vec<u8>, i64> {
+        // A null read succeeds before pipe_read takes the pipe's mutex.
+        if max == 0 {
+            return Ok(Vec::new());
+        }
         let mut st = self.st.lock().unwrap();
         let mut yielded = false;
         loop {
+            // pipe_read takes pipe->mutex before it looks at the buffer, at the writers or
+            // at O_NONBLOCK, so even a nonblocking read waits for a splice that holds the
+            // read side, and then finds what that splice's output didn't take, never an
+            // end of file before those bytes.
+            if st.held {
+                st = self.wait_held(t, st, &mut yielded)?;
+                continue;
+            }
             if !st.buf.is_empty() {
                 let n = max.min(st.buf.len());
                 let out: Vec<u8> = st.buf.drain(..n).collect();
-                if hold {
-                    // No room appears yet, so no writer or poller hears of any.
-                    st.reserved += n;
-                    return Ok(out);
-                }
                 self.cv.notify_all();
                 drop(st);
                 EVENTS.bump_key(self as *const Self as usize);
                 return Ok(out);
             }
-            if st.writers == 0 || max == 0 {
+            if st.writers == 0 {
                 return Ok(Vec::new());
             }
             if nonblock {
@@ -484,6 +480,74 @@ impl Pipe {
         drop(st);
         super::vcpus::blocking();
         self.st.lock().unwrap()
+    }
+
+    /// One wait for a splice out of the pipe to let go of its read side (Held), as for
+    /// pipe->mutex, which pipe_read and the splices take with mutex_lock: no signal
+    /// ends that wait, so none ends this one, and a nonblocking caller waits too. Only
+    /// dying does. The holder lets go once its output has written or failed, and a
+    /// signal to the holder ends its output's wait. The caller looks again after each.
+    fn wait_held<'a>(
+        &'a self, t: &Thread, st: std::sync::MutexGuard<'a, PipeState>, yielded: &mut bool,
+    ) -> Result<std::sync::MutexGuard<'a, PipeState>, i64> {
+        if t.dying.load(Ordering::Acquire) {
+            return Err(ERESTARTSYS);
+        }
+        if !*yielded {
+            *yielded = true;
+            return Ok(self.yield_vcpu(st));
+        }
+        Ok(t.wait_for_turn(&self.cv, st, super::IDLE))
+    }
+
+    /// What a splice out of the pipe gives its output, once there is something: a copy
+    /// of up to `max` bytes from the front, which stay in the pipe, its read side held
+    /// (Held), until the output has written. Linux's splice_to_socket and
+    /// iter_file_splice_write hold pipe->mutex across the output's write and then move
+    /// the pipe's tail past what the output accepted, so no other reader gets in
+    /// meanwhile, and what the output doesn't take never leaves the pipe: no reader sees
+    /// an end of file before those bytes, or later bytes before them. Writers aren't held
+    /// up, though pipe_write takes the mutex too: they only add behind bytes that keep
+    /// their room by still being in the buffer. It waits for input as
+    /// splice_from_pipe_next does, without the hold. None when there is nothing to give:
+    /// nothing asked for, or empty with no writers.
+    fn hold(&self, t: &Thread, max: usize, nonblock: bool) -> Result<Option<(Held<'_>, Vec<u8>)>, i64> {
+        if max == 0 {
+            return Ok(None);
+        }
+        let mut st = self.st.lock().unwrap();
+        let mut yielded = false;
+        loop {
+            // Another splice out of it has the read side: waited for as pipe_lock waits.
+            if st.held {
+                st = self.wait_held(t, st, &mut yielded)?;
+                continue;
+            }
+            // splice_to_socket and splice_from_pipe_next look for a signal first, so that
+            // a pipe that always has bytes can't keep the thread from it.
+            if t.interrupted() {
+                return Err(ERESTARTSYS);
+            }
+            if !st.buf.is_empty() {
+                let n = max.min(st.buf.len());
+                let data = st.buf.range(..n).copied().collect();
+                st.held = true;
+                return Ok(Some((Held { pipe: self, n, settled: false }, data)));
+            }
+            if st.writers == 0 {
+                return Ok(None);
+            }
+            if nonblock {
+                return Err(EAGAIN);
+            }
+            if !yielded {
+                st = self.yield_vcpu(st);
+                yielded = true;
+                continue;
+            }
+            st = t.sleep(&self.cv, st, super::IDLE);
+            yielded = false;
+        }
     }
 
     /// The room the pipe has, up to `max`, once it has room for anything: what a
@@ -560,6 +624,10 @@ impl Pipe {
     /// It waits as ipipe_prep and opipe_prep do: for input while the input is empty and
     /// has writers, then for room while the output is full and has readers. EPIPE
     /// (for the caller to signal) when the output has no readers, before the input's end.
+    /// An input whose read side a splice out of it holds is waited for first, as
+    /// pipe_double_lock waits for its mutex: the bytes that splice's output doesn't take
+    /// are still the input's, so it is never empty for want of them. The output may be
+    /// held by a splice out of it: this only adds behind, as a write does.
     fn splice_to(&self, out: &Pipe, t: &Thread, max: usize, nonblock: bool) -> Result<usize, i64> {
         debug_assert!(!std::ptr::eq(self, out), "the caller refuses a pipe into itself");
         let mut yielded = false;
@@ -571,6 +639,11 @@ impl Pipe {
                 let o = out.st.lock().unwrap();
                 (self.st.lock().unwrap(), o)
             };
+            if i.held {
+                drop(o);
+                drop(self.wait_held(t, i, &mut yielded)?);
+                continue;
+            }
             let wait_on = if i.buf.is_empty() && i.writers > 0 {
                 Some(self)
             } else if o.room() == 0 && o.readers > 0 {
@@ -658,35 +731,42 @@ impl Drop for Room<'_> {
     }
 }
 
-/// Bytes a splice took out of a pipe for its output (Pipe::take), whose room the pipe
-/// still counts as used.
-struct Taken<'a> {
+/// A pipe's read side, held by a splice out of it while its output writes the `n`
+/// bytes at the pipe's front (Pipe::hold).
+struct Held<'a> {
     pipe: &'a Pipe,
-    data: Vec<u8>,
+    n: usize,
+    settled: bool,
 }
 
-impl Taken<'_> {
-    /// The output took the first `used` bytes: their room is free now, and writers and
-    /// pollers hear of it now. The rest goes back to the front of the pipe, in order,
-    /// into the room it never gave up, so the pipe holds no more than it can.
+impl Held<'_> {
+    /// The output took the first `used` bytes: they leave the pipe, as Linux moves the
+    /// tail past them, and the read side is free again. Those waiting for it (readers,
+    /// splices out of the pipe or from it into another) and, when bytes left, writers
+    /// waiting for room all sleep on the condvar. Pollers hear only of bytes leaving: the
+    /// hold itself changes nothing they look at, as pipe_poll takes no mutex.
     fn settle(&mut self, used: usize) {
-        if self.data.is_empty() {
+        if std::mem::replace(&mut self.settled, true) {
             return;
         }
         let mut st = self.pipe.st.lock().unwrap();
-        for &b in self.data[used.min(self.data.len())..].iter().rev() {
-            st.buf.push_front(b);
-        }
-        st.reserved -= self.data.len();
-        self.data.clear();
+        debug_assert!(st.held && st.buf.len() >= self.n);
+        // Nothing else took from the front meanwhile: writers only add behind.
+        let used = used.min(self.n);
+        st.buf.drain(..used);
+        st.held = false;
         self.pipe.cv.notify_all();
         drop(st);
-        EVENTS.bump_key(self.pipe as *const Pipe as usize);
+        if used > 0 {
+            EVENTS.bump_key(self.pipe as *const Pipe as usize);
+        }
     }
 }
 
-/// Unsettled, the output took none of it: all of it goes back.
-impl Drop for Taken<'_> {
+/// Unsettled, the output took none of it: the thread was interrupted, or the output
+/// failed, before or during its write. The bytes stay where they are, and the hold
+/// ends on every such path.
+impl Drop for Held<'_> {
     fn drop(&mut self) {
         self.settle(0);
     }
@@ -1237,7 +1317,8 @@ impl Kernel {
             }
             umask => Ok(t.proc.umask.swap(a[0] as u32 & 0o777, Ordering::Relaxed) as i64),
             pipe2 => {
-                let shared = Arc::new(Pipe { st: Mutex::new(PipeState { buf: VecDeque::new(), readers: 1, writers: 1, cap: pipe_cap(), reserved: 0 }), cv: Condvar::new() });
+                let st = PipeState { buf: VecDeque::new(), readers: 1, writers: 1, cap: pipe_cap(), reserved: 0, held: false };
+                let shared = Arc::new(Pipe { st: Mutex::new(st), cv: Condvar::new() });
                 let flags = a[1] as u32 & O_NONBLOCK;
                 let cloexec = a[1] & O_CLOEXEC != 0;
                 let r = File::new(Kind::Pipe(PipeEnd { pipe: shared.clone(), write: false }), flags);
@@ -2801,13 +2882,16 @@ impl Kernel {
         }
         // Reading moves the input's position; note where it was, for a short write.
         let start = if at.is_none() { file_pos(input) } else { None };
-        // From a pipe, the bytes keep their room in it until the output has them, and
-        // what the output doesn't take goes back where it was (Taken).
-        let (data, taken) = match &input.kind {
-            Kind::Pipe(end) if !end.write => {
-                let taken = end.pipe.take(t, count.min(IO_MAX) as usize, input.nonblock() || splice_nonblock)?;
-                (taken.data.clone(), Some(taken))
-            }
+        // From a pipe, the output writes a copy while the bytes stay in the pipe, its
+        // read side held, and only what the output took then leaves it (Held). Every
+        // other reader of the pipe waits meanwhile, as on Linux, so a thread that
+        // splices a pipe into a full socket whose only reader is itself waiting to read
+        // that pipe waits until a signal ends the splice's write, as it would there.
+        let (data, mut held) = match &input.kind {
+            Kind::Pipe(end) if !end.write => match end.pipe.hold(t, count.min(IO_MAX) as usize, input.nonblock() || splice_nonblock)? {
+                Some((held, data)) => (data, Some(held)),
+                None => (Vec::new(), None),
+            },
             _ => (self.read_file(t, input, count, at, splice_nonblock)?, None),
         };
         if data.is_empty() {
@@ -2817,9 +2901,10 @@ impl Kernel {
         let n = match room {
             Some(room) => room.fill(&data) as i64,
             None => {
+                // An error, an interrupted write included, drops the hold with nothing taken.
                 let n = self.write_file(t, output, data, to)?;
-                if let Some(mut taken) = taken {
-                    taken.settle(n as usize);
+                if let Some(h) = held.as_mut() {
+                    h.settle(n as usize);
                 }
                 n
             }
@@ -3111,9 +3196,15 @@ fn positional(f: &File) -> bool {
 /// mapper/control or the selinuxfs and /proc/<pid>/attr files. The others have
 /// one: sockets (sock_splice_read, which falls back to copy_splice_read), ttys,
 /// /dev/zero and /dev/random, tmpfs, block devices and /dev/fuse; files on other
-/// filesystems vary and are let through.
+/// filesystems vary and are let through. No directory has one: tmpfs's
+/// (simple_offset_dir_operations), ext4's, erofs's, fuse's, kernfs's and procfs's
+/// directory operations are reading the directory and nothing more.
 fn splice_reads(f: &File) -> bool {
-    !matches!(f.kind, Kind::Null) && splice_writes(f)
+    match &f.kind {
+        Kind::Null => false,
+        Kind::Node(nf) if nf.lock().unwrap().stat.mode & S_IFMT == S_IFDIR => false,
+        _ => splice_writes(f),
+    }
 }
 
 /// Whether splice can give it what is in a pipe: its file operations have a

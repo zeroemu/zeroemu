@@ -625,6 +625,16 @@ impl Socket {
         let mut seen = None;
         loop {
             let room = {
+                // A peer that has shut down reading takes no more: EPIPE, or what was
+                // already queued. unix_stream_sendmsg checks before it queues each part,
+                // under the peer's lock that unix_shutdown takes, and a sender already
+                // waiting for room is woken by the shutdown and finds it then
+                // (sock_alloc_send_pskb). The callers raise SIGPIPE for either, where
+                // Linux raises it only for the first, as for a peer that closed.
+                let ts = target.st.lock().unwrap();
+                if ts.shut_rd {
+                    return stop(done, EPIPE);
+                }
                 let mut q = target.rx.lock().unwrap();
                 let room = QUEUE_LIMIT.saturating_sub(q.bytes).min(data.len() - done);
                 if room > 0 {

@@ -640,9 +640,11 @@ fn process_pipe(gpu: &dyn GpuBackend, ctx: u32, res: u32, at: usize, read: u32) 
         // fills only the id's 8 bytes of it, whatever the width asked for
         // (VirtioGpuProcessPipe::TransferFromHost in upstream's emu-main-dev, and seen on
         // the SDK's 37.1.11 library), so the rest is what the copy last held there: the
-        // connect's name, from its byte 8 on, as the confirmation went after it. The
-        // backend hands the renderer the connect from a copy of its own, so the name there
-        // also shows the renderer found that copy where the box says.
+        // connect's name, from its byte 8 on, as the confirmation went after it. So the
+        // name there also shows that the renderer took the connect at x and as wide as the
+        // box says. Not whether it took it from the backend's copy or from the pages, which
+        // hold the same bytes: any other bytes in either would make it abort on a service it
+        // doesn't know (gfxstream's tests cover what the copy is handed as).
         if read > 8 && got[8..] != NAME[8..read as usize] {
             return Err(format!("the read's bytes past the id are {:02x?}, not the connect's {:02x?}", &got[8..], &NAME[8..read as usize]));
         }

@@ -254,16 +254,26 @@ struct Pipe {
     /// The context it was attached to last, whose pipe the renderer sends its transfers
     /// through: VirtioGpuContext::AttachResource points the resource at the context's pipe,
     /// and the transfer's own context id is not passed on (stream_renderer_transfer_*_iov,
-    /// VirtioGpuFrontend::transferReadIov). 0 once detached, when it has no pipe.
+    /// VirtioGpuFrontend::transferReadIov). 0 once detached, when it has no pipe. Read only
+    /// while the resource is not `alone`, when it is attached to one context at most, and
+    /// a detach is from that one, which every renderer takes the pipe from
+    /// (VirtioGpuResource::DetachFromContext).
     ctx: u32,
     /// The contexts it is attached to, as the renderer keeps them (VirtioGpuContext::
-    /// AttachResource, DetachResource). With more than one, which pipe it transfers through
-    /// is not certain: a renderer that replaces a context's pipe at its connect points every
-    /// resource still attached to that context at the new one (VirtioGpuFrontend::resetPipe
-    /// in upstream's main), whichever context attached it last, where one that keeps a
-    /// stable wrapper (emu-main-dev) does not. zeroemu then takes no part in a handshake
-    /// through it.
+    /// AttachResource, DetachResource).
     ctxs: Vec<u32>,
+    /// It has been attached to more than one context at once, so which pipe it transfers
+    /// through is not certain: a renderer that replaces a context's pipe at its connect
+    /// points every resource still attached to that context at the new one
+    /// (VirtioGpuFrontend::resetPipe in upstream's main), whichever context attached it
+    /// last; upstream's emu-main-dev does not, and keeps its route when a context other
+    /// than the last is detached (VirtioGpuResource::DetachFromContext), where the SDK's
+    /// build drops it. Rather than follow it through each, zeroemu leaves it, and every
+    /// context it is attached to while so (`Stream::alone`), alone until it is freed: no
+    /// part in a handshake through it, and none of its transfers on the calling thread.
+    /// The guest's GL library never shares a pipe resource (VirtioGpuPipeStream makes its
+    /// own).
+    alone: bool,
     /// Made as the guest's GL library makes its streams (VirtioGpuPipeStream): R8, one
     /// row high (see `Pipes::handshake`).
     stock: bool,
@@ -283,6 +293,12 @@ struct Stream {
     /// Its first write, the guest's connect, has been made.
     connected: bool,
     process: ProcessPipe,
+    /// A pipe resource `alone` has been attached to it, which may have connected its pipe,
+    /// or may be pointed at the pipe its own connect makes, so zeroemu takes no part in its
+    /// handshake and runs each of its pipe transfers with nothing else running, until it
+    /// is destroyed. The price is the context's as before zeroemu replaced the id (what its
+    /// process makes in the renderer is not freed when it goes) and slower transfers.
+    alone: bool,
 }
 
 /// Where a pipe is in handing its process its id. The guest's GL library opens one
@@ -365,36 +381,44 @@ fn scatter(iov: &[(*mut u8, usize)], at: usize, data: &[u8]) -> bool {
 impl Pipe {
     fn new(ctx: u32, args: &Resource3d, iov: &Iov) -> Pipe {
         let ctxs = if ctx != 0 { vec![ctx] } else { Vec::new() };
-        Pipe { ctx, ctxs, stock: args.format == R8_UNORM && args.height == 1, iov: iov.as_slice().into() }
-    }
-
-    /// It is attached to more than one context, so its pipe is not certain (see `ctxs`).
-    fn shared(&self) -> bool {
-        self.ctxs.len() > 1
+        Pipe { ctx, ctxs, alone: false, stock: args.format == R8_UNORM && args.height == 1, iov: iov.as_slice().into() }
     }
 }
 
 impl Pipes {
     /// Whether a transfer by `ctx` through `p` may run on the calling thread, one at a
     /// time on its context's pipe: on the pipe of the one context it is attached to, the
-    /// caller's, which is connected.
+    /// caller's, which is connected, neither of them left alone.
     fn own(&self, p: &Pipe, ctx: u32) -> bool {
-        !p.shared() && p.ctx != 0 && p.ctx == ctx && self.streams.get(&p.ctx).is_some_and(|s| s.connected)
+        !p.alone && p.ctx != 0 && p.ctx == ctx && self.streams.get(&p.ctx).is_some_and(|s| s.connected && !s.alone)
     }
 
     /// Records an attach of a pipe resource as the renderer makes it: onto the pipe of the
-    /// context it was attached to last.
-    fn attached(&mut self, handle: u32, ctx: u32) {
-        if let Some(p) = self.res.get_mut(&handle) {
-            if !p.ctxs.contains(&ctx) {
-                p.ctxs.push(ctx);
-            }
-            p.ctx = ctx;
+    /// context it was attached to last. One that leaves it attached to more than one
+    /// context leaves it and them alone (see `Pipe::alone`), as does one of a resource
+    /// already so. The resource's contexts, if that leaves a context alone that was not.
+    fn attached(&mut self, handle: u32, ctx: u32) -> Option<Vec<u32>> {
+        let p = self.res.get_mut(&handle)?;
+        if !p.ctxs.contains(&ctx) {
+            p.ctxs.push(ctx);
         }
+        p.ctx = ctx;
+        p.alone |= p.ctxs.len() > 1;
+        if !p.alone {
+            return None;
+        }
+        let mut new = false;
+        for c in &p.ctxs {
+            if let Some(s) = self.streams.get_mut(c) {
+                new |= !s.alone;
+                s.alone = true;
+            }
+        }
+        new.then(|| p.ctxs.clone())
     }
 
-    /// Records a detach from `ctx`: the renderer drops the resource's pipe on any detach,
-    /// whichever context attached it last (VirtioGpuResource::DetachFromContext).
+    /// Records a detach from `ctx`. Of a resource not `alone`, it is the one context it is
+    /// attached to, and the renderer drops its pipe (VirtioGpuResource::DetachFromContext).
     fn detached(&mut self, handle: u32, ctx: u32) {
         if let Some(p) = self.res.get_mut(&handle) {
             p.ctxs.retain(|&c| c != ctx);
@@ -413,8 +437,8 @@ impl Pipes {
     /// `handshake`, of the pipe resource `p`.
     fn handshake_on(&self, p: &Pipe, t: &Transfer, write: bool) -> Option<Handshake> {
         // None for a resource detached, which has no pipe, or on the pipe of a context
-        // already destroyed.
-        let s = self.streams.get(&p.ctx)?;
+        // already destroyed, or either left alone (see `Pipe::alone`).
+        let s = self.streams.get(&p.ctx).filter(|s| !p.alone && !s.alone)?;
         // The renderer addresses its copy of a pipe by x alone (ReadFromPipeToLinear,
         // WriteToPipeFromLinear), but picks the guest's bytes it copies by the format's
         // layout and x and y (TransferWithIov, virgl_format_to_linear_base). They are
@@ -425,21 +449,6 @@ impl Pipes {
         // renderer didn't.
         let plain = p.stock && t.bx.y == 0 && t.bx.z == 0 && t.bx.h == 1 && t.bx.d == 1 && t.level == 0;
         let (ctx, x, w) = (p.ctx, t.bx.x as usize, t.bx.w as usize);
-        if p.shared() {
-            // Left alone, as the pipe it reaches may not be `ctx`'s (see `Pipe::ctxs`): an
-            // id replaced there could be another stream's reply, and a connect recorded
-            // there another context's. Only said, if it looks like a process stream's. And a
-            // write may have connected the pipe of any context it is attached to, so each of
-            // those not yet connected is taken as connected to no process pipe: a later
-            // write there is then no connect, and no read there has its first 8 bytes
-            // replaced. If one was a process pipe, its process's objects are not freed, as
-            // before zeroemu replaced the id.
-            let mut name = [0u8; PROCESS_PIPE.len() + 1];
-            let connect = !s.connected && write && plain && w <= name.len() && gather(&p.iov, x, &mut name[..w]) && named_process(&name[..w]);
-            let id = s.process == ProcessPipe::Connected && !write && w >= NO_PROCESS_ID.len();
-            let open: Vec<u32> = if write { p.ctxs.iter().copied().filter(|c| self.streams.get(c).is_some_and(|s| !s.connected)).collect() } else { Vec::new() };
-            return (connect || id || !open.is_empty()).then_some(Handshake::Shared { open, said: connect || id });
-        }
         if !s.connected && write {
             // The connect is the service's name, NUL-terminated. A pipe is taken as
             // connected by its first write, whatever the renderer made of the name: one it
@@ -489,14 +498,6 @@ impl Pipes {
                 }
                 if replaced { Ok(()) } else { Err(Miss::Id) }
             }
-            Handshake::Shared { open, said } => {
-                for c in open {
-                    if let Some(s) = self.streams.get_mut(&c) {
-                        s.connected = true;
-                    }
-                }
-                if said { Err(Miss::Shared) } else { Ok(()) }
-            }
         }
     }
 
@@ -543,13 +544,10 @@ impl Window {
 /// A transfer zeroemu takes part in, on the pipe of context `ctx`: its connect, which says
 /// whether it is a process pipe (None if its bytes are not where zeroemu reads them), with
 /// the copy of them the renderer is handed if zeroemu made one, or a process pipe's id
-/// (`iov` None if not where zeroemu writes it). Or one through a resource attached to more
-/// than one context, which zeroemu leaves alone: a write, which connects any of `open`
-/// whose pipe it reached, or one that looks like a process stream's (`said`).
+/// (`iov` None if not where zeroemu writes it).
 enum Handshake {
     Connect { ctx: u32, process: Option<bool>, window: Option<Window> },
     Id { ctx: u32, iov: Option<Arc<[(*mut u8, usize)]>>, at: usize },
-    Shared { open: Vec<u32>, said: bool },
 }
 
 /// A handshake zeroemu could not take part in.
@@ -559,9 +557,6 @@ enum Miss {
     Connect,
     /// An id the guest got as the renderer gave it.
     Id,
-    /// A process stream's connect or id through a resource attached to more than one
-    /// context, left alone.
-    Shared,
 }
 
 struct FenceSlot {
@@ -1085,7 +1080,10 @@ impl GpuBackend for Gfxstream {
         // sees the renderer's pipe and this one differ.
         self.for_resource(handle, || {
             unsafe { (self.api.ctx_attach)(ctx_id as i32, handle as i32) };
-            self.pipes.lock().unwrap_or_else(|p| p.into_inner()).attached(handle, ctx_id);
+            if let Some(ctxs) = self.pipes.lock().unwrap_or_else(|p| p.into_inner()).attached(handle, ctx_id) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| eprintln!("zeroemu: pipe resource {handle} is attached to contexts {ctxs:?} at once, so which one's pipe it transfers through is not certain: zeroemu leaves it and them out of the process-pipe handshake, and runs their pipe transfers one at a time, until they go; what those contexts make in the renderer is not freed when they go"));
+            }
         });
     }
 
@@ -1290,9 +1288,12 @@ impl Gfxstream {
             }
         }
         // The first write on a context's pipe is the guest's connect, which makes the
-        // renderer create its render channel. And a pipe attached to more than one
-        // context, or used from another, may share its pipe with any of them. With
-        // nothing else running.
+        // renderer create its render channel. And a resource or context left alone (see
+        // `Pipe::alone`), or a transfer from another context, may reach a pipe another
+        // transfer is on. With nothing else running, reads and writes alike: on the
+        // worker, where every other call runs that isn't on the calling thread, holding
+        // the maps' lock for writing, which every call on the calling thread holds for
+        // reading (above, and `on_caller`).
         ck(self.exclusive(run))
     }
 
@@ -1315,10 +1316,6 @@ impl Gfxstream {
             Err(Miss::Id) => {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| eprintln!("zeroemu: a process pipe's id could not be replaced with -1: what its process makes in the renderer is not freed when it goes"));
-            }
-            Err(Miss::Shared) => {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| eprintln!("zeroemu: a process stream's connect or id went through a pipe resource attached to more than one context, whose pipe is not certain, and was left as the renderer had it: if its id was not replaced, what its process makes in the renderer is not freed when it goes"));
             }
         }
         r
@@ -1962,7 +1959,7 @@ mod tests {
         let mem = Pages::new();
         let iov = mem.iov();
         let mut p = contexts(&[1]);
-        p.streams.insert(1, Stream { connected: true, process: ProcessPipe::Connected });
+        p.streams.insert(1, Stream { connected: true, process: ProcessPipe::Connected, ..Stream::default() });
         pipe(&mut p, 7, 1, 64, 1, &iov);
         assert_eq!(done(&mut p, 7, &row(60, 8), false), Some(Err(Miss::Id)));
         assert!(p.streams[&1].process == ProcessPipe::No);
@@ -1986,8 +1983,9 @@ mod tests {
         assert_eq!(two.get(0, 8), NO_PROCESS_ID);
     }
 
-    /// A resource connected as a process pipe and then attached to another context
-    /// transfers through that context's pipe: an ordinary GL stream there keeps its reads.
+    /// A resource connected as a process pipe, detached and then attached to another
+    /// context transfers through that context's pipe: an ordinary GL stream there keeps its
+    /// reads.
     #[test]
     fn a_process_pipe_attached_elsewhere_leaves_that_contexts_reads_alone() {
         let (one, two) = (Pages::new(), Pages::new());
@@ -1997,7 +1995,8 @@ mod tests {
         pipe(&mut p, 8, 2, 64, 1, &iov2);
         connect(&mut p, &one, 7, b"pipe:GLProcessPipe\0");
         connect(&mut p, &two, 8, b"pipe:opengles\0");
-        p.attached(7, 2);
+        p.detached(7, 1);
+        assert!(p.attached(7, 2).is_none() && !p.res[&7].alone);
         one.put(0, b"GL reply");
         assert!(p.handshake(7, &row(0, 8), false).is_none());
         assert_eq!(one.get(0, 8), b"GL reply");
@@ -2013,7 +2012,7 @@ mod tests {
         let mem = Pages::new();
         let iov = mem.iov();
         let mut p = contexts(&[1]);
-        p.streams.insert(1, Stream { connected: true, process: ProcessPipe::Connected });
+        p.streams.insert(1, Stream { connected: true, process: ProcessPipe::Connected, ..Stream::default() });
         pipe(&mut p, 7, 1, 32, 2, &iov);
         mem.put(0, b"row zero");
         mem.put(32, b"row one!");
@@ -2028,49 +2027,70 @@ mod tests {
         assert!(p.streams[&1].connected && p.streams[&1].process == ProcessPipe::No);
     }
 
-    /// A pipe resource attached to two contexts may transfer through either's pipe (see
-    /// `Pipe::ctxs`), so zeroemu takes no part in a handshake through it, either way: a
-    /// read through it, while one of them waits for its id, keeps the reply it got, and a
-    /// connect through it is no context's process pipe, and leaves neither context's next
-    /// write to be taken for a connect.
+    /// A pipe resource attached to two contexts may transfer through either's pipe, and
+    /// through which differs between renderers (see `Pipe::alone`), so it and both contexts
+    /// are left alone for good, whatever is detached after: after the first context's
+    /// detach, a GL stream's connect through it, which upstream's emu-main-dev makes on the
+    /// second's pipe (VirtioGpuResource::DetachFromContext keeps the route of a resource
+    /// still attached elsewhere), leaves a GL write through the second's own resource whose
+    /// bytes happen to be the process pipe's name no connect, and the reply read after it
+    /// keeps its first 8 bytes. None of their transfers is on the calling thread.
     #[test]
-    fn a_resource_attached_to_two_contexts_is_left_alone() {
+    fn a_shared_resource_and_its_contexts_stay_left_alone_after_a_detach() {
+        let (r, b) = (Pages::new(), Pages::new());
+        let (iov_r, iov_b) = (r.iov(), b.iov());
+        let mut p = contexts(&[1, 2]);
+        pipe(&mut p, 7, 1, 64, 1, &iov_r);
+        pipe(&mut p, 8, 2, 64, 1, &iov_b);
+        p.attached(7, 2);
+        p.detached(7, 1);
+        r.put(0, b"pipe:opengles\0");
+        assert!(done(&mut p, 7, &row(0, 14), true).is_none());
+        b.put(0, b"pipe:GLProcessPipe\0");
+        assert!(done(&mut p, 8, &row(0, 19), true).is_none(), "a GL write was taken for a connect");
+        b.put(0, b"GL reply");
+        assert!(done(&mut p, 8, &row(0, 8), false).is_none());
+        assert_eq!(b.get(0, 8), b"GL reply");
+        assert!(!p.own(&p.res[&8], 2) && !p.own(&p.res[&7], 2));
+    }
+
+    /// A context that was waiting for its process pipe's id when a resource it shares with
+    /// another was attached gets the id as the renderer gave it, through its own resource.
+    #[test]
+    fn a_context_shared_while_it_waits_for_its_id_gets_its_reply_as_given() {
         let (one, two) = (Pages::new(), Pages::new());
         let (iov1, iov2) = (one.iov(), two.iov());
         let mut p = contexts(&[1, 2]);
         pipe(&mut p, 7, 1, 64, 1, &iov1);
         pipe(&mut p, 8, 2, 64, 1, &iov2);
-        p.attached(8, 1);
-        assert!(p.res[&8].shared() && p.res[&8].ctx == 1);
-        // Context 1's process pipe, connected through its own resource, waits for its id.
         connect(&mut p, &one, 7, b"pipe:GLProcessPipe\0");
-        two.put(0, b"GL reply");
-        assert_eq!(done(&mut p, 8, &row(0, 8), false), Some(Err(Miss::Shared)));
-        assert_eq!(two.get(0, 8), b"GL reply");
-        assert!(p.streams[&1].process == ProcessPipe::Connected);
-        // And still gets -1 through its own.
+        p.attached(8, 1);
         one.put(0, &7u64.to_le_bytes());
-        assert_eq!(done(&mut p, 7, &row(0, 8), false), Some(Ok(())));
-        assert_eq!(one.get(0, 8), NO_PROCESS_ID);
-        // A connect through it, a process pipe's (said) or a GL stream's, makes neither
-        // context's a process pipe. Either's pipe may be the one it opened, so a GL write
-        // later through context 1's own resource whose bytes happen to be the process pipe's
-        // name is no connect, and the reply read after it keeps its first 8 bytes.
-        for (name, said) in [(&b"pipe:GLProcessPipe\0"[..], true), (b"pipe:opengles\0", false)] {
-            let mut p = contexts(&[1, 2]);
-            pipe(&mut p, 7, 1, 64, 1, &iov1);
-            pipe(&mut p, 8, 2, 64, 1, &iov2);
-            p.attached(8, 1);
-            two.put(0, name);
-            assert_eq!(done(&mut p, 8, &row(0, name.len() as u32), true), Some(if said { Err(Miss::Shared) } else { Ok(()) }));
-            assert!(p.streams.values().all(|s| s.connected && s.process == ProcessPipe::No));
-            assert!(p.handshake(8, &row(0, 8), false).is_none());
-            one.put(0, b"pipe:GLProcessPipe\0");
-            assert!(done(&mut p, 7, &row(0, 19), true).is_none());
-            one.put(0, b"GL reply");
-            assert!(done(&mut p, 7, &row(0, 8), false).is_none());
-            assert_eq!(one.get(0, 8), b"GL reply");
-        }
+        assert!(done(&mut p, 7, &row(0, 8), false).is_none());
+        assert_eq!(one.get(0, 8), 7u64.to_le_bytes());
+        assert!(!p.own(&p.res[&7], 1));
+    }
+
+    /// A context that shares no resource keeps its handshake and its transfers on the
+    /// calling thread beside ones that do.
+    #[test]
+    fn a_context_beside_shared_ones_keeps_its_handshake() {
+        let (r, mine) = (Pages::new(), Pages::new());
+        let (iov_r, iov_mine) = (r.iov(), mine.iov());
+        let mut p = contexts(&[1, 2, 4]);
+        pipe(&mut p, 7, 1, 64, 1, &iov_r);
+        pipe(&mut p, 10, 4, 64, 1, &iov_mine);
+        p.attached(7, 2);
+        r.put(0, b"pipe:opengles\0");
+        assert!(done(&mut p, 7, &row(0, 14), true).is_none());
+        assert!(!p.own(&p.res[&10], 4));
+        connect(&mut p, &mine, 10, b"pipe:GLProcessPipe\0");
+        assert!(p.streams[&4].connected && p.streams[&4].process == ProcessPipe::Connected);
+        assert!(p.own(&p.res[&10], 4));
+        mine.put(0, &7u64.to_le_bytes());
+        assert_eq!(done(&mut p, 10, &row(0, 8), false), Some(Ok(())));
+        assert_eq!(mine.get(0, 8), NO_PROCESS_ID);
+        assert!(p.own(&p.res[&10], 4));
     }
 
     /// A Gfxstream with no renderer behind it, to drive its own code with: any call into the
@@ -2188,5 +2208,44 @@ mod tests {
                 assert!(p.streams[&1].connected && (p.streams[&1].process == ProcessPipe::Connected) == process);
             }
         }
+    }
+
+    /// Whether each call `on_worker` took was on the renderer's worker thread.
+    static ON_WORKER: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+
+    /// A pipe transfer in the renderer that only notes where it ran.
+    unsafe extern "C" fn on_worker(_: u32, _: u32, _: u32, _: u32, _: u32, _: *const CBox, _: u64, _: *const Iovec, _: i32) -> i32 {
+        ON_WORKER.lock().unwrap_or_else(|p| p.into_inner()).push(std::thread::current().name() == Some("virtio-gpu"));
+        0
+    }
+
+    /// A write through a resource attached to three contexts may connect any one of their
+    /// pipes, and a connect can replace the context's pipe and repoint every resource
+    /// attached to it (VirtioGpuFrontend::resetPipe in upstream's main), the shared one
+    /// included: so the other two contexts' first writes through their own resources still
+    /// run on the worker with nothing beside them, not each on its own thread at once.
+    #[test]
+    fn contexts_sharing_a_resource_make_their_connects_one_at_a_time() {
+        let g = no_renderer();
+        let (r, b, c) = (Pages::new(), Pages::new(), Pages::new());
+        let (iov_r, iov_b, iov_c) = (r.iov(), b.iov(), c.iov());
+        let mut p = contexts(&[1, 2, 3]);
+        pipe(&mut p, 7, 2, 64, 1, &iov_r);
+        pipe(&mut p, 8, 2, 64, 1, &iov_b);
+        pipe(&mut p, 9, 3, 64, 1, &iov_c);
+        p.attached(7, 3);
+        p.attached(7, 1);
+        *g.pipes.lock().unwrap() = p;
+        ON_WORKER.lock().unwrap().clear();
+        r.put(0, b"pipe:opengles\0");
+        assert_eq!(g.xfer(on_worker, 7, &Transfer { ctx_id: 1, ..row(0, 14) }, true), Ok(()));
+        for (handle, ctx, mem) in [(8, 2, &b), (9, 3, &c)] {
+            let p = g.pipes.lock().unwrap();
+            assert!(!p.own(&p.res[&handle], ctx), "context {ctx}'s first write may run on the calling thread");
+            drop(p);
+            mem.put(0, b"pipe:opengles\0");
+            assert_eq!(g.xfer(on_worker, handle, &Transfer { ctx_id: ctx, ..row(0, 14) }, true), Ok(()));
+        }
+        assert_eq!(*ON_WORKER.lock().unwrap(), [true; 3], "a transfer ran on the calling thread");
     }
 }

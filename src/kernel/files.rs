@@ -1101,6 +1101,10 @@ impl Kernel {
             splice => {
                 const SPLICE_F_ALL: u64 = 0xf; // MOVE, NONBLOCK, MORE, GIFT
                 let (fd_in, off_in, fd_out, off_out, count, flags) = (int(a[0]), a[1], int(a[2]), a[3], a[4], a[5]);
+                // Nothing to move is 0 before anything else is looked at, as on Linux.
+                if count == 0 {
+                    return Ok(0);
+                }
                 if flags & !SPLICE_F_ALL != 0 {
                     return Err(EINVAL);
                 }
@@ -1127,7 +1131,12 @@ impl Kernel {
                 // 512 KiB asked for at a time, on one thread.
                 const SPLICE_F_NONBLOCK: u64 = 2;
                 let count = match &output.kind {
-                    Kind::Pipe(end) => match end.pipe.wait_room(t, output.nonblock() || flags & SPLICE_F_NONBLOCK != 0) {
+                    // The output pipe's own O_NONBLOCK counts as the flag, and so does the
+                    // input's when that is a pipe too (do_splice).
+                    Kind::Pipe(end) => match end.pipe.wait_room(
+                        t,
+                        output.nonblock() || (is_pipe(&input) && input.nonblock()) || flags & SPLICE_F_NONBLOCK != 0,
+                    ) {
                         Ok(room) => count.min(room as u64),
                         Err(EPIPE) => {
                             self.send_thread_signal(t, super::signal::SIGPIPE, super::signal::SigInfo::user(super::signal::SIGPIPE, t.proc.pid));

@@ -379,6 +379,21 @@ __attribute__((noinline)) static void splice_socket_to_pipe(void) {
         sys(NR_exit_group, reap(w, 3000) == 0 ? 0 : 10);
     }
     check(reap(pid, 10000) == 0, "splice from a socket fills a pipe no further than it holds, so one thread can pass 1 MiB through");
+
+    // Nothing asked for is 0 at once, whatever state the pipe is in: full, or with
+    // no reader (which would otherwise be EAGAIN, or EPIPE and a SIGPIPE).
+    int fp[2];
+    sys(NR_pipe2, fp, 04000 /* O_NONBLOCK */);
+    static char fill[4096];
+    while (sys(NR_write, fp[1], fill, sizeof fill) > 0) {}
+    int zm = (int)sys(NR_memfd_create, "zero", 0);
+    sys(NR_write, zm, "x", 1);
+    i64 off = 0;
+    i64 full = sys(NR_splice, zm, &off, fp[1], 0, 0, 0);
+    sys(NR_close, fp[0]);
+    i64 unread = sys(NR_splice, zm, &off, fp[1], 0, 0, 0);
+    check(full == 0 && unread == 0, "a splice of nothing into a full pipe, or one with no reader, is 0");
+    sys(NR_close, fp[1]); sys(NR_close, zm);
 }
 
 int cmain(void) {

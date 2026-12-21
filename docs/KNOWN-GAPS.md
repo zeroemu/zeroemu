@@ -183,6 +183,9 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
 
 ## Graphics
 
+- An app that speaks the renderer's pipe protocol wrong gets an error, where the renderer
+  would abort, but not through a pipe it has attached to two contexts at once, which
+  zeroemu doesn't follow. Android's GL library never does that.
 - Guest GLES reaches the renderer over virtio-gpu's pipe, not its shared-memory ring:
   gfxstream's guest library picks the pipe for the emulator's own EGL. Each GL call that
   waits for an answer is a round trip through zeroemu (a few hundred a second while an

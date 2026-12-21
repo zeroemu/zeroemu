@@ -69,14 +69,16 @@ const ATOMIC_ALLOW_MODESET: u32 = 0x0400;
 const EXEC_FENCE_IN: u32 = 0x01;
 const EXEC_FENCE_OUT: u32 = 0x02;
 const EXEC_RING: u32 = 0x04;
-const O_CLOEXEC_FLAG: u32 = 0x80000;
+pub const O_CLOEXEC_FLAG: u32 = 0x80000;
+pub const O_ACCMODE_FLAGS: u32 = 3;
 
 /// What an ioctl may do to the caller's memory and file table.
 pub trait Io {
     fn read_mem(&mut self, addr: u64, n: usize) -> Result<Vec<u8>, i64>;
     fn write_mem(&mut self, addr: u64, data: &[u8]) -> Result<(), i64>;
     fn add_sync(&mut self, sync: SyncFile, cloexec: bool) -> Result<i64, i64>;
-    fn add_dma(&mut self, dma: DmaBuf, cloexec: bool) -> Result<i64, i64>;
+    /// `access` is the descriptor's O_ACCMODE bits, which its mappings are held to.
+    fn add_dma(&mut self, dma: DmaBuf, access: u32, cloexec: bool) -> Result<i64, i64>;
     fn sync_of(&mut self, fd: i64) -> Result<SyncFile, i64>;
     fn dma_of(&mut self, fd: i64) -> Result<DmaBuf, i64>;
     fn comm(&self) -> String;
@@ -415,35 +417,69 @@ struct Gem {
     mmap_off: u64,
 }
 
+/// A dma-buf, whose clones are all the one buffer: counted once, however many an import
+/// or a map holds of it.
 #[derive(Clone)]
-pub struct DmaBuf {
-    gem: Arc<Gem>,
-    /// Counts the export once, however many clones an import or a map holds of it.
-    _export: Arc<Export>,
+pub struct DmaBuf(Arc<Export>);
+
+struct Export {
+    mem: Exported,
+    /// DMA_BUF_SET_NAME's.
+    name: Mutex<String>,
 }
 
-struct Export;
+/// Whose memory a dma-buf is.
+enum Exported {
+    Gem(Arc<Gem>),
+    Heap(super::heap::Pages),
+}
 
 impl DmaBuf {
-    fn new(gem: Arc<Gem>) -> DmaBuf {
+    fn of_gem(gem: Arc<Gem>) -> DmaBuf {
+        DmaBuf::new(Exported::Gem(gem))
+    }
+
+    pub fn of_heap(pages: super::heap::Pages) -> DmaBuf {
+        DmaBuf::new(Exported::Heap(pages))
+    }
+
+    fn new(mem: Exported) -> DmaBuf {
         DMABUFS.fetch_add(1, Ordering::Relaxed);
-        DmaBuf { gem, _export: Arc::new(Export) }
+        DmaBuf(Arc::new(Export { mem, name: Mutex::new(String::new()) }))
+    }
+
+    pub fn mmap(&self, offset: u64, len: u64, shared: bool) -> Result<Backing, i64> {
+        match &self.0.mem {
+            Exported::Gem(gem) => gem.res.backing(offset, len),
+            Exported::Heap(pages) => pages.mmap(offset, len, shared),
+        }
+    }
+
+    pub fn size(&self) -> u64 {
+        match &self.0.mem {
+            Exported::Gem(gem) => gem.res.size,
+            Exported::Heap(pages) => pages.size(),
+        }
+    }
+
+    /// Its inode number: the same for two exports of one GPU buffer, which Linux makes
+    /// one dma-buf of, and no other's.
+    pub fn ino(&self) -> u64 {
+        match &self.0.mem {
+            Exported::Gem(gem) => gem.res.id as u64,
+            Exported::Heap(pages) => 1 << 32 | pages.ino(),
+        }
+    }
+
+    /// What its descriptors and mappings are called (dmabuffs_dname).
+    pub fn file_name(&self) -> String {
+        format!("/dmabuf:{}", self.0.name.lock().unwrap())
     }
 }
 
 impl Drop for Export {
     fn drop(&mut self) {
         DMABUFS.fetch_sub(1, Ordering::Relaxed);
-    }
-}
-
-impl DmaBuf {
-    pub fn mmap(&self, offset: u64, len: u64) -> Result<Backing, i64> {
-        self.gem.res.backing(offset, len)
-    }
-
-    pub fn size(&self) -> u64 {
-        self.gem.res.size
     }
 }
 
@@ -1113,7 +1149,8 @@ fn gem_close(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
 fn prime_handle_to_fd(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let mut b = io.read_mem(arg, 12)?;
     let gem = o.gem(ru32(&b, 0))?;
-    let fd = io.add_dma(DmaBuf::new(gem), ru32(&b, 4) & O_CLOEXEC_FLAG != 0)?;
+    let flags = ru32(&b, 4);
+    let fd = io.add_dma(DmaBuf::of_gem(gem), flags & O_ACCMODE_FLAGS, flags & O_CLOEXEC_FLAG != 0)?;
     wu32(&mut b, 8, fd as u32);
     store(io, arg, &b)?;
     Ok(0)
@@ -1122,10 +1159,12 @@ fn prime_handle_to_fd(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
 fn prime_fd_to_handle(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let mut b = io.read_mem(arg, 12)?;
     let dma = io.dma_of(ru32(&b, 8) as i32 as i64)?;
+    // Another exporter's memory: virtio-gpu takes none (virtgpu_gem_prime_import_sg_table).
+    let Exported::Gem(gem) = &dma.0.mem else { return Err(ENODEV) };
     let attaching = o.attaching.lock().unwrap();
     let ctx = o.st.lock().unwrap().ctx;
-    dma.gem.res.attach(ctx);
-    let (handle, _) = o.gems.lock().unwrap().insert(dma.gem.res.clone());
+    gem.res.attach(ctx);
+    let (handle, _) = o.gems.lock().unwrap().insert(gem.res.clone());
     drop(attaching);
     wu32(&mut b, 0, handle);
     store(io, arg, &b)?;
@@ -2176,18 +2215,42 @@ fn sync_info(s: &SyncFile, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     Ok(0)
 }
 
-pub fn dma_ioctl(cmd: u64, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
-    // DMA_BUF_IOCTL_SYNC: accept and return. Guest and host memory are coherent.
-    if ioc_type(cmd) == b'b' as u32 && ioc_nr(cmd) == 0 {
-        if arg != 0 && ioc_size(cmd) > 0 {
-            let _ = io.read_mem(arg, ioc_size(cmd).min(16))?;
+/// A dma-buf descriptor's ioctls (dma_buf_ioctl in drivers/dma-buf/dma-buf.c).
+pub fn dma_ioctl(dma: &DmaBuf, cmd: u64, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
+    const DMA_BUF_IOCTL_SYNC: u64 = 0x4008_6200;
+    // The two differ in the size their numbers were made with, on a 32-bit and a 64-bit
+    // system; both are given a string.
+    const DMA_BUF_SET_NAME_A: u64 = 0x4004_6201;
+    const DMA_BUF_SET_NAME_B: u64 = 0x4008_6201;
+    const SYNC_RW: u64 = 3;
+    const SYNC_END: u64 = 4;
+    const NAME_LEN: u64 = 32;
+    match cmd {
+        // Nothing to do: guest and host memory are coherent.
+        DMA_BUF_IOCTL_SYNC => {
+            let flags = u64::from_le_bytes(io.read_mem(arg, 8)?.try_into().map_err(|_| EFAULT)?);
+            if flags & !(SYNC_RW | SYNC_END) != 0 || flags & SYNC_RW == 0 { Err(EINVAL) } else { Ok(0) }
         }
-        return Ok(0);
+        DMA_BUF_SET_NAME_A | DMA_BUF_SET_NAME_B => {
+            // A byte at a time: the string may end just before a page that isn't there.
+            let mut name = Vec::new();
+            loop {
+                match io.read_mem(arg.checked_add(name.len() as u64).ok_or(EFAULT)?, 1)?[0] {
+                    0 => break,
+                    c => name.push(c),
+                }
+                if name.len() as u64 == NAME_LEN {
+                    return Err(EINVAL);
+                }
+            }
+            *dma.0.name.lock().unwrap() = String::from_utf8_lossy(&name).into_owned();
+            Ok(0)
+        }
+        _ => Err(ENOTTY),
     }
-    Err(ENOTTY)
 }
 
-fn mkdir_p(fs: &dyn FileSystem, path: &str) -> u64 {
+pub(super) fn mkdir_p(fs: &dyn FileSystem, path: &str) -> u64 {
     let mut d = fs.root().unwrap_or(1);
     for part in path.split('/').filter(|p| !p.is_empty()) {
         d = match fs.lookup(d, part).ok().flatten() {
@@ -2198,7 +2261,7 @@ fn mkdir_p(fs: &dyn FileSystem, path: &str) -> u64 {
     d
 }
 
-fn put_file(fs: &dyn FileSystem, path: &str, content: &str) {
+pub(super) fn put_file(fs: &dyn FileSystem, path: &str, content: &str) {
     let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
     let d = mkdir_p(fs, dir);
     let ino = match fs.lookup(d, name).ok().flatten() {
@@ -2283,7 +2346,7 @@ mod tests {
             self.syncs.push(sync);
             Ok(self.syncs.len() as i64)
         }
-        fn add_dma(&mut self, dma: DmaBuf, _: bool) -> Result<i64, i64> {
+        fn add_dma(&mut self, dma: DmaBuf, _: u32, _: bool) -> Result<i64, i64> {
             self.dmas.push(dma);
             Ok(100 + self.dmas.len() as i64)
         }
@@ -2895,8 +2958,8 @@ mod tests {
         fn add_sync(&mut self, sync: SyncFile, cloexec: bool) -> Result<i64, i64> {
             self.mem.add_sync(sync, cloexec)
         }
-        fn add_dma(&mut self, dma: DmaBuf, cloexec: bool) -> Result<i64, i64> {
-            self.mem.add_dma(dma, cloexec)
+        fn add_dma(&mut self, dma: DmaBuf, access: u32, cloexec: bool) -> Result<i64, i64> {
+            self.mem.add_dma(dma, access, cloexec)
         }
         fn sync_of(&mut self, fd: i64) -> Result<SyncFile, i64> {
             self.mem.sync_of(fd)

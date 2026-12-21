@@ -209,6 +209,11 @@ int cmain(void) {
 
     memset(buf, 0, 12);
     w32(buf, 0, hhandle);
+    check(xioctl(rd, ioc(3, 'd', 0x2d, 12), buf) == 0 && sys(NR_mmap, 0, 16384, PROT_RW, MAP_SHARED, (int)r32(buf, 8), 0) == -13,
+          "PRIME handle to fd without DRM_RDWR: no writable mapping, EACCES");
+    memset(buf, 0, 12);
+    w32(buf, 0, hhandle);
+    w32(buf, 4, 2 /* DRM_RDWR */);
     check(xioctl(rd, ioc(3, 'd', 0x2d, 12), buf) == 0, "PRIME handle to fd");
     int dma = (int)r32(buf, 8);
     u8 *dp = (u8 *)sys(NR_mmap, 0, 16384, PROT_RW, MAP_SHARED, dma, 0);

@@ -24,6 +24,7 @@ mod uffd;
 mod epoll;
 mod files;
 mod futex;
+mod heap;
 mod fuse;
 mod dns;
 mod inet;
@@ -1332,6 +1333,7 @@ impl Kernel {
         if let Some(d) = &drm {
             d.publish(dev.as_ref(), sys.as_ref());
         }
+        heap::publish(dev.as_ref(), sys.as_ref());
         net::publish(sys.clone(), extras.as_ref().is_some_and(|e| e.network) || std::env::var("ZEROEMU_NET").as_deref() == Ok("1"));
         power::publish(sys.as_ref());
         let sysctl = sysctl::Sysctl::new();

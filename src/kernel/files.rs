@@ -138,7 +138,9 @@ pub enum Kind {
     Bpf(Arc<super::bpf::BpfObj>),
     /// virtio-gpu card0 or renderD128 (drm.rs).
     Drm(super::drm::Open),
-    /// A dma-buf exported from a GEM object.
+    /// A heap of /dev/dma_heap (heap.rs).
+    Heap(super::heap::Heap),
+    /// A dma-buf, exported from a GEM object or allocated from a heap.
     DmaBuf(super::drm::DmaBuf),
     /// A sync_file, the fd libsync waits on.
     Sync(super::drm::SyncFile),
@@ -856,7 +858,7 @@ pub(super) fn poll_ready(f: &File, t: &Thread, depth: u32) -> u16 {
                 None => POLLIN | POLLOUT,
             }
         }
-        Kind::Null | Kind::Zero | Kind::Random | Kind::Mem(_) | Kind::Block(_) | Kind::LoopControl | Kind::DmControl | Kind::Special(_) | Kind::DmaBuf(_) | Kind::Ashmem(_) => POLLIN | POLLOUT,
+        Kind::Null | Kind::Zero | Kind::Random | Kind::Mem(_) | Kind::Block(_) | Kind::LoopControl | Kind::DmControl | Kind::Special(_) | Kind::DmaBuf(_) | Kind::Ashmem(_) | Kind::Heap(_) => POLLIN | POLLOUT,
         Kind::Drm(d) => d.poll_bits(),
         Kind::Sync(s) => s.poll(),
         Kind::Kmsg | Kind::TraceMarker => POLLOUT,
@@ -1215,7 +1217,8 @@ impl Kernel {
                 let cmd = a[1] as u32 as u64;
                 match &f.kind {
                     Kind::Drm(d) => return super::drm::ioctl(d, cmd, a[2], &mut DrmIo { t }),
-                    Kind::DmaBuf(_) => return super::drm::dma_ioctl(cmd, a[2], &mut DrmIo { t }),
+                    Kind::DmaBuf(d) => return super::drm::dma_ioctl(d, cmd, a[2], &mut DrmIo { t }),
+                    Kind::Heap(h) => return h.ioctl(&self.phys, cmd, a[2], &mut DrmIo { t }),
                     Kind::Sync(s) => return super::drm::sync_ioctl(s, cmd, a[2], &mut DrmIo { t }),
                     Kind::Binder(b) => return self.binder_ioctl(t, &f, b, cmd, a[2]),
                     Kind::Ashmem(m) => return m.ioctl(cmd, a[2], &mut AshmemIo { t }),
@@ -1739,6 +1742,7 @@ impl Kernel {
                 r if r == block::makedev(block::MISC_MAJOR, block::LOOP_CONTROL_MINOR) => Kind::LoopControl,
                 r if r == block::makedev(block::MISC_MAJOR, block::DM_CONTROL_MINOR) => Kind::DmControl,
                 r if super::drm::is_node(r) => Kind::Drm(self.drm.as_ref().ok_or(ENXIO)?.open(r)),
+                r if super::heap::open(r).is_some() => Kind::Heap(super::heap::open(r).ok_or(ENODEV)?),
                 r if r == super::ashmem::rdev() => Kind::Ashmem(super::ashmem::Ashmem::new()),
                 r if r == super::net::tun_rdev() => Kind::Tun(super::net::Tun::new()),
                 r if r == super::fuse::rdev() => Kind::Fuse(super::fuse::Dev::new()),
@@ -2560,6 +2564,8 @@ impl Kernel {
                 }
                 data[off..off + n].to_vec()
             }
+            // Neither has one of its own (vfs_read), after the descriptor's mode is asked.
+            Kind::DmaBuf(_) | Kind::Heap(_) if may_read(f) => return Err(EINVAL),
             _ => return Err(EBADF),
         };
         Ok(data)
@@ -2730,6 +2736,7 @@ impl Kernel {
                 n
             }
             Kind::Special(s) if s.writable => s.file.write(t, &data)?,
+            Kind::DmaBuf(_) | Kind::Heap(_) if may_write(f) => return Err(EINVAL), // as reading them
             _ => return Err(EBADF),
         };
         Ok(n as i64)
@@ -2753,7 +2760,8 @@ impl Kernel {
             Kind::Evdev(_) => Stat { mode: 0o020660, nlink: 1, ..Default::default() },
             Kind::Tun(_) => Stat { mode: 0o020660, rdev: super::net::tun_rdev(), nlink: 1, ..Default::default() },
             Kind::Fuse(_) => Stat { mode: 0o020600, rdev: super::fuse::rdev(), nlink: 1, ..Default::default() },
-            Kind::DmaBuf(b) => Stat { mode: 0o600, nlink: 1, size: b.size(), ..Default::default() },
+            Kind::DmaBuf(b) => Stat { mode: 0o600, nlink: 1, size: b.size(), ino: b.ino(), ..Default::default() },
+            Kind::Heap(h) => Stat { mode: 0o020444, rdev: h.rdev(), nlink: 1, ..Default::default() },
             Kind::Binder(_) => Stat { mode: 0o020666, nlink: 1, rdev: 0xa36, ..Default::default() },
             Kind::Block(b) => Stat { mode: S_IFBLK | 0o600, nlink: 1, rdev: b.devt, ..Default::default() },
             Kind::LoopControl => chr(block::makedev(block::MISC_MAJOR, block::LOOP_CONTROL_MINOR)),
@@ -3278,6 +3286,7 @@ fn splice_writes(f: &File) -> bool {
             | Kind::Bpf(_)
             | Kind::Drm(_)
             | Kind::DmaBuf(_)
+            | Kind::Heap(_)
             | Kind::Sync(_)
             | Kind::LoopControl
             | Kind::DmControl
@@ -3379,7 +3388,8 @@ pub(super) fn file_name(f: &File) -> String {
         Kind::LoopControl => "/dev/loop-control".into(),
         Kind::DmControl => "/dev/device-mapper".into(),
         Kind::Drm(d) => d.path().into(),
-        Kind::DmaBuf(_) => "anon_inode:dmabuf".into(),
+        Kind::DmaBuf(d) => d.file_name(),
+        Kind::Heap(h) => h.path(),
         Kind::Sync(_) => "anon_inode:sync_file".into(),
         Kind::Stdin | Kind::Stdout | Kind::Stderr => "/dev/pts/0".into(),
     }
@@ -3399,8 +3409,10 @@ impl super::drm::Io for DrmIo<'_> {
     fn add_sync(&mut self, sync: super::drm::SyncFile, cloexec: bool) -> Result<i64, i64> {
         self.t.files().alloc(File::new(Kind::Sync(sync), 0), cloexec, 0)
     }
-    fn add_dma(&mut self, dma: super::drm::DmaBuf, cloexec: bool) -> Result<i64, i64> {
-        self.t.files().alloc(File::new(Kind::DmaBuf(dma), 0), cloexec, 0)
+    fn add_dma(&mut self, dma: super::drm::DmaBuf, access: u32, cloexec: bool) -> Result<i64, i64> {
+        let file = File::new(Kind::DmaBuf(dma), access);
+        let _ = file.opened_for.set(access);
+        self.t.files().alloc(file, cloexec, 0)
     }
     fn sync_of(&mut self, fd: i64) -> Result<super::drm::SyncFile, i64> {
         match &self.t.files().get(fd)?.kind {

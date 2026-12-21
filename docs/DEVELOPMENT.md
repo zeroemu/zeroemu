@@ -79,7 +79,7 @@ behind other windows without taking focus, which the boot tests use.
 `ZEROEMU_TEST_IMAGE=<system.img>` picks the image the unit tests read. Without it, they
 read the tested image from the SDK zeroemu finds, and skip when it isn't installed. An
 image named by `ZEROEMU_TEST_IMAGE` must be one zeroemu can open: the tests fail, rather
-than skip, on one it refuses (an ext4 image, for example).
+than skip, on one it refuses (one older than Android 10, for example).
 
 GitHub's macOS runners have no nested virtualization, so CI runs only the build, a
 check with Rust 1.89 (the `rust-version` in Cargo.toml), clippy, the unit tests, the

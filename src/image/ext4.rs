@@ -76,6 +76,10 @@ impl Ext4 {
                 incompat & !INCOMPAT_SUPPORTED
             )));
         }
+        // Blocks of up to 64 KiB, and groups with inodes in them.
+        if le32(&sb, 24) > 6 || le32(&sb, 40) == 0 {
+            return Err(invalid("ext4: bad superblock"));
+        }
         let bs = 1024u64 << le32(&sb, 24);
         let has_64bit = incompat & INCOMPAT_64BIT != 0;
         let rev = le32(&sb, 76);

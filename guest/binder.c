@@ -1,13 +1,15 @@
 // Freestanding arm64 test of zeroemu's binder driver (no libc), speaking the
 // raw protocol: a context manager and a client in separate processes, with
-// object and fd translation, a one-way call, refcount notifications, and a
-// death notification. Exits with the failure count.
+// object and fd translation, a one-way call, refcount notifications, freeze
+// notifications, and a death notification. Exits with the failure count.
 
 typedef unsigned long u64;
 typedef long i64;
 typedef unsigned int u32;
 
 #define NR_ioctl 29
+#define NR_mkdirat 34
+#define NR_mount 40
 #define NR_openat 56
 #define NR_close 57
 #define NR_pipe2 59
@@ -55,6 +57,12 @@ static void check(int cond, const char *name) {
 #define BC_ACQUIRE 0x40046305
 #define BC_ENTER_LOOPER 0x630c
 #define BC_REQUEST_DEATH_NOTIFICATION 0x400c630e
+#define BC_REQUEST_FREEZE_NOTIFICATION 0x400c6313
+#define BC_CLEAR_FREEZE_NOTIFICATION 0x400c6314
+#define BC_FREEZE_NOTIFICATION_DONE 0x40086315
+#define BR_FROZEN_BINDER 0x80107215
+#define BR_CLEAR_FREEZE_NOTIFICATION_DONE 0x80087216
+#define EINVAL 22
 #define BR_TRANSACTION 0x80407202
 #define BR_REPLY 0x80407203
 #define BR_TRANSACTION_COMPLETE 0x7206
@@ -133,8 +141,11 @@ int cmain(void) {
     u32 enter = BC_ENTER_LOOPER;
     bw(mgr, &enter, 4, 0, 0, 0);
 
-    int pp[2];
+    int pp[2], hold[2];
     sys(NR_pipe2, pp, 0);
+    // The child waits on this before it exits, so that its object is alive for the
+    // freeze notifications.
+    sys(NR_pipe2, hold, 0);
     i64 pid = sys(NR_clone, 17, 0, 0, 0, 0);
     if (pid == 0) {
         int fd = open_binder();
@@ -190,6 +201,8 @@ int cmain(void) {
         if (!expect(fd, BR_TRANSACTION_COMPLETE, &acquired)) bad |= 1;
         if (!acquired) expect(fd, BR_ACQUIRE, &acquired); // the manager now holds our object
         if (!acquired) bad |= 2;
+        char c;
+        sys(NR_read, hold[0], &c, 1);
         sys(NR_exit_group, bad);
     }
     sys(NR_close, pp[1]);
@@ -232,11 +245,26 @@ int cmain(void) {
             bw(mgr, &fb3, sizeof fb3, 0, 0, 0);
         }
 
+        // A freeze notification says at once that the child isn't frozen. Asked now,
+        // when this thread is in no call: those go to the process, and a thread in
+        // one doesn't take them.
+        struct { u32 cmd; u32 handle; u64 cookie; } __attribute__((packed)) fz = { BC_REQUEST_FREEZE_NOTIFICATION, handle, 0xf00 };
+        u32 *fr = bw(mgr, &fz, sizeof fz, 0, 0, 0) == 0 ? expect(mgr, BR_FROZEN_BINDER, 0) : 0;
+        check(fr && *(u64 *)fr == 0xf00 && fr[2] == 0, "freeze notification: the child isn't frozen");
+        check(bw(mgr, &fz, sizeof fz, 0, 0, 0) == -EINVAL, "a second one on the handle: EINVAL");
+        // Cleared before it is acknowledged, its DONE waits for the acknowledgement.
+        struct { u32 c1; u32 handle; u64 cookie; u32 c2; u64 done; } __attribute__((packed)) cl = { BC_CLEAR_FREEZE_NOTIFICATION, handle, 0xf00, BC_FREEZE_NOTIFICATION_DONE, 0xf00 };
+        u64 *cd = bw(mgr, &cl, sizeof cl, 0, 0, 0) == 0 ? (u64 *)expect(mgr, BR_CLEAR_FREEZE_NOTIFICATION_DONE, 0) : 0;
+        check(cd && *cd == 0xf00, "cleared and acknowledged: BR_CLEAR_FREEZE_NOTIFICATION_DONE");
+        struct { u32 cmd; u64 cookie; } __attribute__((packed)) dd = { BC_FREEZE_NOTIFICATION_DONE, 0xf00 };
+        check(bw(mgr, &dd, sizeof dd, 0, 0, 0) == -EINVAL, "acknowledging one never sent: EINVAL");
+
         // Watch the child's object die with it. Asked only now, so that its obituary
         // can't come before the second call; if it is dead already, it comes at once.
         struct { u32 cmd; u32 handle; u64 cookie; } __attribute__((packed)) dn = { BC_REQUEST_DEATH_NOTIFICATION, handle, 0xdead };
         bw(mgr, &dn, sizeof dn, 0, 0, 0);
     }
+    sys(NR_write, hold[1], "x", 1);
     char buf[32];
     check(sys(NR_read, pp[0], buf, 32) == 13 && seq(buf, "via binder fd", 13), "child's pipe received the write");
     int st = -1;
@@ -246,6 +274,13 @@ int cmain(void) {
     check((code & 4) == 0, "a sync call's BR_TRANSACTION_COMPLETE comes with its reply, in the read that sent it");
     u64 *cookie = (u64 *)expect(mgr, BR_DEAD_BINDER, 0);
     check(cookie && *cookie == 0xdead, "death notification when the child exits");
+
+    // binderfs says what the driver can do; libbinder won't ask for freeze
+    // notifications unless it says so.
+    sys(NR_mkdirat, -100, "/tmp/binderfs", 0755);
+    int ff = sys(NR_mount, "binder", "/tmp/binderfs", "binder", 0, 0) == 0
+                 ? (int)sys(NR_openat, -100, "/tmp/binderfs/features/freeze_notification", 0, 0) : -1;
+    check(ff >= 0 && sys(NR_read, ff, buf, 32) == 2 && seq(buf, "1\n", 2), "binderfs features/freeze_notification says 1");
 
     puts_(failures ? "SOME CHECKS FAILED\n" : "all checks passed\n");
     return failures;

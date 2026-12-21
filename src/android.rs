@@ -3,7 +3,7 @@
 //! `super`, plus every APEX payload under /apex (unless Android's own init
 //! and apexd are to mount them).
 
-use crate::image::{Dev, FileDev, erofs::Erofs, gpt, lp, zip};
+use crate::image::{Dev, FileDev, gpt, lp, zip};
 use crate::vfs::{FileSystem, LazyFs, Vfs, open_fs};
 use std::io;
 use std::path::Path;
@@ -41,10 +41,7 @@ pub fn open_system_image(path: &Path, apexes: bool) -> io::Result<Vfs> {
     let mut vfs = Vfs::default();
     for (name, mountpoint) in PARTITIONS {
         if let Some(p) = logical.iter().find(|p| p.name == name) {
-            vfs.mount(
-                mountpoint,
-                Erofs::open(p.dev.clone())? as Arc<dyn FileSystem>,
-            );
+            vfs.mount(mountpoint, open_fs(p.dev.clone())?);
         } else if name == "system" {
             return Err(io::Error::other("super has no `system` partition"));
         }

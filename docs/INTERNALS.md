@@ -56,9 +56,9 @@ zip (CRC-checked) → `original_apex` (deflate, for compressed APEXes) → ext4
 payload, mounted at `/apex/<name>` on first use. A program launch takes ~50 ms.
 
 The logical partitions themselves (system, vendor, system_ext, product,
-system_dlkm) are opened as EROFS only (`src/android.rs`). The ext4 reader is used
-for APEX payloads, so images whose partitions are ext4 are refused for now; see the
-README's supported images.
+system_dlkm) are EROFS or ext4, whichever their superblock says (`open_fs`); the
+Google Play images for Android 15 and 16 are EROFS, most others ext4. The same ext4
+reader opens APEX payloads.
 
 ## Processes, memory and signals (M2)
 

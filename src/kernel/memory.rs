@@ -162,6 +162,7 @@ impl Kernel {
             let mapped = match &f.kind {
                 super::files::Kind::Drm(d) => Some(d.mmap(offset, len)),
                 super::files::Kind::DmaBuf(b) => Some(b.mmap(offset, len)),
+                super::files::Kind::Bpf(o) => Some(super::bpf::mmap(o, &self.phys, offset, len, prot, flags & MAP_SHARED != 0, &mut max_prot)),
                 super::files::Kind::Ashmem(a) => {
                     // ashmem_mmap clears the VM_MAY* bits its mask lacks, as at mmap.
                     if super::perm::enforcing() {

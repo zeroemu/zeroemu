@@ -76,8 +76,8 @@ pub fn handles(no: Sysno) -> bool {
             | faccessat2 | readlinkat | getdents64 | getcwd | chdir | fchdir | dup | dup2 | dup3 | fcntl | ioctl | statfs
             | fstatfs | umask | pipe2 | ppoll | eventfd2 | epoll_create1 | epoll_ctl | epoll_pwait | epoll_pwait2 | timerfd_create | userfaultfd
             | timerfd_settime | timerfd_gettime | signalfd4 | mknodat | mkdirat | unlinkat | symlinkat | linkat | renameat
-            | renameat2 | truncate | ftruncate | fallocate | fchmod | fchmodat | fchown | fchownat | sync | fsync | fdatasync
-            | utimensat | memfd_create | flock | pselect6 | sendfile | copy_file_range | splice | inotify_init1 | inotify_add_watch | inotify_rm_watch
+            | renameat2 | truncate | ftruncate | fallocate | fchmod | fchmodat | fchmodat2 | fchown | fchownat | sync | fsync
+            | fdatasync | utimensat | memfd_create | flock | pselect6 | sendfile | copy_file_range | splice | inotify_init1 | inotify_add_watch | inotify_rm_watch
     )
 }
 
@@ -1496,7 +1496,7 @@ impl Kernel {
                 Ok(n)
             }
             mknodat | mkdirat | unlinkat | symlinkat | linkat | renameat | renameat2 | truncate | ftruncate | fallocate | fchmod
-            | fchmodat | fchown | fchownat | sync | fsync | fdatasync | utimensat | memfd_create => self.change_syscall(no, t, a),
+            | fchmodat | fchmodat2 | fchown | fchownat | sync | fsync | fdatasync | utimensat | memfd_create => self.change_syscall(no, t, a),
             inotify_init1 => {
                 const IN_NONBLOCK: u64 = 0o4000;
                 const IN_CLOEXEC: u64 = 0o2000000;
@@ -1605,7 +1605,7 @@ impl Kernel {
         self.vfs.as_deref().ok_or(ENOENT)
     }
 
-    fn dir_path(&self, t: &Thread, dirfd: i64) -> Result<String, i64> {
+    pub(super) fn dir_path(&self, t: &Thread, dirfd: i64) -> Result<String, i64> {
         if dirfd == AT_FDCWD {
             return Ok(t.proc.cwd.lock().unwrap().clone());
         }
@@ -2205,8 +2205,17 @@ impl Kernel {
                 inotify::notify(&node.path, inotify::IN_ATTRIB, 0);
                 Ok(0)
             }
-            fchmodat => {
-                let node = self.target(t, int(a[0]), a[1], 0)?;
+            fchmodat | fchmodat2 => {
+                // fchmodat2 is fchmodat with flags (bionic's fchmodat uses it from
+                // Android 17); a symlink's mode can't be changed (notify_change).
+                let flags = if no == fchmodat2 { a[3] } else { 0 };
+                if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+                    return Err(EINVAL);
+                }
+                let node = self.target(t, int(a[0]), a[1], flags)?;
+                if self.vfs()?.stat(&node)?.mode & S_IFMT == S_IFLNK {
+                    return Err(EOPNOTSUPP);
+                }
                 self.chmod(t, &node, a[2] as u32)?;
                 inotify::notify(&node.path, inotify::IN_ATTRIB, 0);
                 Ok(0)

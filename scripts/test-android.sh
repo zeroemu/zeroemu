@@ -23,6 +23,16 @@ case "$(uname -s)" in
     Darwin) codesign -s - -f --entitlements entitlements.plist "$BIN" 2>/dev/null ;;
 esac
 
+# What differs between the tested images, from the image's own build.prop: Android 16
+# (the default image and its 16 KB build) or Android 17.
+PROP=$("$BIN" --system "$IMG" --cat /system/build.prop)
+API=$(echo "$PROP" | sed -n 's/^ro.build.version.sdk=//p')
+RELEASE=$(echo "$PROP" | sed -n 's/^ro.build.version.release=//p')
+case "$API" in
+    37) BINS=417 PROP_CLASS=100 ;;
+    *)  BINS=404 PROP_CLASS=99 ;;
+esac
+
 pass=0
 fail=0
 # check <name> <expected substring> <zeroemu args...>
@@ -51,7 +61,7 @@ check "mksh arithmetic"     "42"                  /system/bin/sh -c 'x=6; echo $
 check "mksh glob + cwd"     "/system/bin"         /system/bin/sh -c 'cd /system/bin && set -- t*; echo "$PWD $#"'
 # M2: processes, pipes, signals
 check "command substitution" "[nested]"           /system/bin/sh -c 'echo "[$(echo nested)]"'
-check "pipeline"            "404"                 /system/bin/sh -c 'ls /system/bin | wc -l'
+check "pipeline"            "$BINS"               /system/bin/sh -c 'ls /system/bin | wc -l'
 check "4-stage pipeline"    "ro.build.date="      /system/bin/sh -c 'cat /system/build.prop | grep ro.build | sort | head -3'
 check "subshell status"     "status 3"            /system/bin/sh -c '(exit 3); echo "status $?"'
 check "background + wait"   "bg exited 0"         /system/bin/sh -c 'sleep 0.2 & wait $!; echo "bg exited $?"'
@@ -92,13 +102,13 @@ OFF=$("$BIN" --system "$IMG" --cat $SHIM | perl -0777 -ne '$h = index($_, "apex_
 check "block device mount"  "mounted apex_manifest.pb, detached" /system/bin/sh -c "losetup -r -o $OFF /dev/block/loop0 $SHIM && mkdir /data/local/tmp/m && mount -t ext4 -o ro /dev/block/loop0 /data/local/tmp/m && l=\$(ls /data/local/tmp/m | head -1) && umount -D /data/local/tmp/m && losetup -d /dev/block/loop0 && echo \"mounted \$l, detached\""
 check "apexd --bootstrap"   "/apex/com.android.runtime/bin/linker64" /system/bin/sh -c 'mount -t tmpfs tmpfs /apex && apexd --bootstrap 2>/dev/null && ls /apex/com.android.runtime/bin/linker64'
 # properties and binder
-check "getprop"             "16"                  /system/bin/getprop ro.build.version.release
+check "getprop"             "${RELEASE:-no release in /system/build.prop}" /system/bin/getprop ro.build.version.release
 # Derived as init does it: the same as the product partition's own (release-keys in the
 # tested image, dev-keys in its 16 KB build).
 FP=$("$BIN" --system "$IMG" --cat /product/etc/build.prop | sed -n 's/^ro.product.build.fingerprint=//p')
 check "derived fingerprint" "${FP:-no fingerprint in /product/etc/build.prop}" /system/bin/getprop ro.build.fingerprint
 check "setprop round trip"  "value=world"         /system/bin/sh -c 'setprop debug.zeroemu.t world && echo "value=$(getprop debug.zeroemu.t)"'
-check "ro.* is read-only"   "still 36"            /system/bin/sh -c 'setprop ro.build.version.sdk 1 2>/dev/null; echo "still $(getprop ro.build.version.sdk)"'
+check "ro.* is read-only"   "still $API"          /system/bin/sh -c 'setprop ro.build.version.sdk 1 2>/dev/null; echo "still $(getprop ro.build.version.sdk)"'
 check "servicemanager"      "manager: [android.os.IServiceManager]" /system/bin/sh -c 'servicemanager 2>/dev/null & sleep 0.5; service list; kill %1'
 check "service check"       "Service manager: found" /system/bin/sh -c 'servicemanager 2>/dev/null & sleep 0.5; service check manager; kill %1'
 # logd (kernel-side): records print to stderr and read back through logcat
@@ -140,7 +150,7 @@ check "logd takeover tap"   "I taptest: printed by the tap" /system/bin/sh -c '(
 check "logd takeover"       "kernel logd got 0"   /system/bin/sh -c '(sleep 0.6; echo "printed by the tap") | log -t taptest & sleep 0.2; rm /dev/socket/logdw; nc -U -u -l -s /dev/socket/logdw 2>/dev/null & sleep 0.8; echo "kernel logd got $(logcat -d -s taptest | grep -c tap)"'
 check "netlink dumps"       "link=0 addr=0 route=0 ss=0" /system/bin/sh -c 'ip link; l=$?; ip addr; a=$?; ip route; r=$?; ss -a >/dev/null; echo "link=$l addr=$a route=$r ss=$?"'
 # SELinux: selinuxfs from the image's CIL policy, process contexts
-check "selinuxfs class"     "index=99 set=1"      /system/bin/sh -c 'cd /sys/fs/selinux/class/property_service; echo "index=$(cat index) set=$(cat perms/set)"'
+check "selinuxfs class"     "index=$PROP_CLASS set=1" /system/bin/sh -c 'cd /sys/fs/selinux/class/property_service; echo "index=$(cat index) set=$(cat perms/set)"'
 check "attr/current"        "u:r:shell:s0"        /system/bin/toybox cat /proc/self/attr/current
 check "id -Z"               "u:r:shell:s0"        /system/bin/toybox id -Z
 check "compute_create"      "u:r:logd:s0"         /system/bin/sh -c 'i=$(cat /sys/fs/selinux/class/process/index); exec 3<>/sys/fs/selinux/create; echo -n "u:r:init:s0 u:object_r:logd_exec:s0 $i" >&3; cat <&3'

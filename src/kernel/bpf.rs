@@ -7,9 +7,11 @@
 use super::files::{File, Kind};
 use super::{Kernel, Thread};
 use crate::errno::*;
+use crate::mm::{Backing, SharedObject};
+use crate::phys::PhysMem;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, Weak};
 
 const MAP_CREATE: u64 = 0;
 const MAP_LOOKUP_ELEM: u64 = 1;
@@ -29,10 +31,13 @@ const OBJ_GET_INFO_BY_FD: u64 = 15;
 const PROG_QUERY: u64 = 16;
 const MAP_LOOKUP_AND_DELETE_ELEM: u64 = 21;
 const MAP_FREEZE: u64 = 22;
+const MAP_LOOKUP_BATCH: u64 = 24;
+const MAP_LOOKUP_AND_DELETE_BATCH: u64 = 25;
 const BTF_LOAD: u64 = 18;
 const BTF_GET_FD_BY_ID: u64 = 19;
 const BTF_GET_NEXT_ID: u64 = 23;
 
+const HASH: u32 = 1;
 const ARRAY: u32 = 2;
 const PROG_ARRAY: u32 = 3;
 const PERCPU_HASH: u32 = 5;
@@ -52,6 +57,9 @@ const RINGBUF: u32 = 27;
 const BPF_NOEXIST: u64 = 1;
 const BPF_EXIST: u64 = 2;
 const BPF_F_RDONLY_PROG: u32 = 128;
+const BPF_F_LOCK: u64 = 4;
+/// The kernel's own "not supported" (524), which bpf(2) gives for what a map kind lacks.
+const ENOTSUPP: i64 = 524;
 /// bpf_attr is 144 bytes in Linux 6.6; larger structs must be zero past that.
 const ATTR: usize = 144;
 const MAX_INSNS: u64 = 1 << 20;
@@ -78,6 +86,8 @@ struct Map {
     flags: u32,
     name: [u8; 16],
     data: Mutex<BTreeMap<Vec<u8>, Vec<u8>>>,
+    /// A ring buffer's pages, from its first mmap.
+    ring: OnceLock<Arc<SharedObject>>,
 }
 
 struct Prog {
@@ -200,6 +210,68 @@ impl Map {
     }
 }
 
+/// One batch of elements read by BPF_MAP_LOOKUP_BATCH or _AND_DELETE_BATCH.
+struct Batch {
+    keys: Vec<u8>,
+    values: Vec<u8>,
+    count: u32,
+    /// Where the next batch starts (out_batch).
+    next: Vec<u8>,
+    /// Nothing comes after it: ENOENT, with what it read.
+    end: bool,
+}
+
+impl Map {
+    /// Up to `max` elements from `from` (in_batch), deleted if `delete`. Hash maps
+    /// number their batches with a u32 (htab_map_lookup_batch's bucket; here a place in
+    /// key order, which one that deletes leaves where it was); arrays by the last key
+    /// read (generic_map_lookup_batch), and can't delete.
+    fn batch(&self, from: Option<&[u8]>, max: u32, delete: bool) -> Result<Batch, i64> {
+        let mut b = Batch { keys: Vec::new(), values: Vec::new(), count: 0, next: Vec::new(), end: false };
+        if matches!(self.ty, HASH | PERCPU_HASH | LRU_HASH | LRU_PERCPU_HASH) {
+            let at = from.map_or(0, |f| u32_at(f, 0)) as usize;
+            let mut data = self.data.lock().unwrap();
+            let taken: Vec<Vec<u8>> = data.keys().skip(at).take(max as usize).cloned().collect();
+            for k in &taken {
+                b.values.extend_from_slice(&data[k]);
+                b.keys.extend_from_slice(k);
+            }
+            b.count = taken.len() as u32;
+            b.end = at + taken.len() >= data.len();
+            if delete {
+                for k in &taken {
+                    data.remove(k);
+                }
+            }
+            let next = if delete { at } else { at + taken.len() };
+            b.next = (next as u32).to_le_bytes().to_vec();
+            return Ok(b);
+        }
+        if delete || !matches!(self.ty, ARRAY | PERCPU_ARRAY) {
+            return Err(ENOTSUPP);
+        }
+        let mut prev = from.map(<[u8]>::to_vec);
+        while b.count < max {
+            let k = match self.next_key(prev.as_deref()) {
+                Ok(k) => k,
+                Err(_) => {
+                    b.end = true;
+                    break;
+                }
+            };
+            b.values.extend_from_slice(&self.lookup(&k)?);
+            b.keys.extend_from_slice(&k);
+            b.count += 1;
+            prev = Some(k);
+        }
+        if !b.end && self.next_key(prev.as_deref()).is_err() {
+            b.end = true;
+        }
+        b.next = prev.unwrap_or_default();
+        Ok(b)
+    }
+}
+
 /// An LPM-trie lookup: the stored key with the longest prefix covering the
 /// query (keys are a u32 prefix length followed by the data).
 fn lpm_match(data: &BTreeMap<Vec<u8>, Vec<u8>>, key: &[u8]) -> Option<Vec<u8>> {
@@ -280,13 +352,17 @@ impl Kernel {
                 if ty == 0 || (ty != RINGBUF && (key_size == 0 || value_size == 0 || (max == 0) != storage)) || (is_array(ty) && key_size != 4) || key_size > 512 || value_size > 1 << 20 {
                     return Err(EINVAL);
                 }
+                // ringbuf_map_alloc: a power of two, in whole pages, and nothing else.
+                if ty == RINGBUF && (key_size != 0 || value_size != 0 || !max.is_power_of_two() || !(max as u64).is_multiple_of(crate::mm::program_page_size())) {
+                    return Err(EINVAL);
+                }
                 // dev_map_alloc_check: programs may only read device maps.
                 let flags = if matches!(ty, DEVMAP | DEVMAP_HASH) { flags | BPF_F_RDONLY_PROG } else { flags };
                 let percpu = matches!(ty, PERCPU_HASH | PERCPU_ARRAY | LRU_PERCPU_HASH | PERCPU_CGROUP_STORAGE);
                 let user_value = if percpu { value_size.div_ceil(8) * 8 * ncpus() } else { value_size };
                 let mut name = [0u8; 16];
                 name.copy_from_slice(&attr[28..44]);
-                let obj = register(Obj::Map(Map { ty, key_size, value_size: user_value, raw_value_size: value_size, max, flags, name, data: Mutex::default() }));
+                let obj = register(Obj::Map(Map { ty, key_size, value_size: user_value, raw_value_size: value_size, max, flags, name, data: Mutex::default(), ring: OnceLock::new() }));
                 self.bpf_fd(t, obj)
             }
             MAP_LOOKUP_ELEM | MAP_UPDATE_ELEM | MAP_DELETE_ELEM | MAP_GET_NEXT_KEY | MAP_LOOKUP_AND_DELETE_ELEM => {
@@ -316,6 +392,31 @@ impl Kernel {
                     }
                 }
                 Ok(0)
+            }
+            MAP_LOOKUP_BATCH | MAP_LOOKUP_AND_DELETE_BATCH => {
+                // bpf_attr.batch: in_batch, out_batch, keys, values, count, map_fd,
+                // elem_flags, flags.
+                let (inb, outb, kp, vp) = (u64_at(&attr, 0), u64_at(&attr, 8), u64_at(&attr, 16), u64_at(&attr, 24));
+                let (max, elem_flags, flags) = (u32_at(&attr, 32), u64_at(&attr, 40), u64_at(&attr, 48));
+                let obj = self.bpf_obj(t, u32_at(&attr, 36))?;
+                let m = obj.map()?;
+                if elem_flags & !BPF_F_LOCK != 0 || flags != 0 {
+                    return Err(EINVAL);
+                }
+                if max == 0 {
+                    return Ok(0);
+                }
+                let hashed = matches!(m.ty, HASH | PERCPU_HASH | LRU_HASH | LRU_PERCPU_HASH);
+                let from = if inb == 0 { None } else { Some(mm().read_vec(inb, if hashed { 4 } else { m.key_size as usize })?) };
+                let b = m.batch(from.as_deref(), max, cmd == MAP_LOOKUP_AND_DELETE_BATCH)?;
+                let mut mm = mm();
+                mm.write(kp, &b.keys)?;
+                mm.write(vp, &b.values)?;
+                if hashed || b.count > 0 {
+                    mm.write(outb, &b.next)?;
+                }
+                mm.write_u32(uattr + 32, b.count)?;
+                if b.end { Err(ENOENT) } else { Ok(0) }
             }
             PROG_LOAD => {
                 let (ty, cnt, insns) = (u32_at(&attr, 0), u32_at(&attr, 4) as u64, u64_at(&attr, 8));
@@ -499,6 +600,60 @@ impl Kernel {
             }
         }
     }
+}
+
+/// BPF_CGROUP_GETSOCKOPT and BPF_CGROUP_SETSOCKOPT, the attach types of programs that
+/// see getsockopt's answers and setsockopt's requests.
+pub const CGROUP_GETSOCKOPT: u32 = 21;
+pub const CGROUP_SETSOCKOPT: u32 = 22;
+
+/// Whether a program of `attach_type` is attached to some cgroup: programs never run
+/// here, so what one would have done is done in its place where Android needs it.
+pub fn cgroup_hooked(attach_type: u32) -> bool {
+    REG.lock().unwrap().attached.iter().any(|((_, ty), list)| *ty == attach_type && !list.is_empty())
+}
+
+impl Kernel {
+    /// Element 0 of the map pinned at `path`, as a u32: what a program reads from a
+    /// one-entry array. None if nothing is pinned there.
+    pub(super) fn pinned_u32(&self, path: &str) -> Option<u32> {
+        let vfs = self.vfs.as_deref()?;
+        let node = vfs.resolve("/", path, true).ok()?;
+        let key = (Arc::as_ptr(&vfs.fs_arc(&node)) as *const () as usize, node.ino);
+        let obj = REG.lock().unwrap().pins.get(&key).cloned()?;
+        let m = obj.map().ok().filter(|m| m.key_size == 4)?;
+        let v = m.lookup(&0u32.to_le_bytes()).ok()?;
+        (v.len() >= 4).then(|| u32_at(&v, 0))
+    }
+}
+
+/// mmap of a map: only a ring buffer here. Its first page has the consumer's position
+/// and is the only one that may be writable; the producer's position follows, then
+/// the data, which Linux maps twice running so that records can wrap. Programs never
+/// run, so nothing is produced: it stays empty, all zeros.
+pub fn mmap(o: &BpfObj, phys: &Arc<PhysMem>, offset: u64, len: u64, prot: u32, shared: bool, max_prot: &mut u32) -> Result<Backing, i64> {
+    const PROT_WRITE: u32 = 2;
+    let Obj::Map(m) = &o.kind else { return Err(ENODEV) };
+    if m.ty != RINGBUF {
+        return Err(ENODEV);
+    }
+    if !shared {
+        return Err(EINVAL);
+    }
+    let page = crate::mm::program_page_size();
+    let len = len.div_ceil(page) * page;
+    if prot & PROT_WRITE != 0 {
+        if offset != 0 || len != page {
+            return Err(EPERM);
+        }
+    } else {
+        *max_prot &= !PROT_WRITE;
+    }
+    if offset.saturating_add(len) > 2 * page + 2 * m.max as u64 {
+        return Err(EINVAL);
+    }
+    let obj = m.ring.get_or_init(|| SharedObject::new(phys.clone())).clone();
+    Ok(Backing::Shared { obj, offset })
 }
 
 /// /proc/<pid>/fd's name for an open bpf object.

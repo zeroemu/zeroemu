@@ -449,7 +449,10 @@ impl Vsock {
                 }
                 "pipe:qemud:boot-properties" => st.service = Some(Service::BootProperties),
                 "pipe:QemuMiscPipe" => st.service = Some(Service::Misc),
-                "pipe:clipboard" | "pipe:qemud:fingerprintlisten" => st.service = Some(Service::Silent),
+                // The emulator's multidisplay pipe says nothing until displays are added,
+                // which they never are here. Android 17's MultiDisplayProvider crashes
+                // in a loop if it closes instead.
+                "pipe:clipboard" | "pipe:qemud:fingerprintlisten" | "pipe:multidisplay" => st.service = Some(Service::Silent),
                 _ => {
                     if super::verbose() {
                         eprintln!("zeroemu: no host service {name}");

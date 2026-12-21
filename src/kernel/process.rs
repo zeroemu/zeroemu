@@ -10,7 +10,7 @@ use crate::errno::*;
 use crate::hv::{CpuState, Vcpu};
 use crate::mm::AddressSpace;
 use crate::phys::PAGE;
-use crate::vfs::{Node, S_IFMT, S_IFREG};
+use crate::vfs::{Node, S_IFLNK, S_IFMT, S_IFREG};
 use std::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -209,7 +209,10 @@ impl Kernel {
         Ok(())
     }
 
-    pub(super) fn sys_execve(self: &Arc<Self>, t: &Arc<Thread>, vcpu: &mut dyn Vcpu, path: u64, argv: u64, envp: u64) -> Ret {
+    /// execveat, and execve as execveat(AT_FDCWD, path, argv, envp, 0). Android 17's
+    /// bionic runs every program with execveat.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sys_execveat(self: &Arc<Self>, t: &Arc<Thread>, vcpu: &mut dyn Vcpu, dirfd: i64, path: u64, argv: u64, envp: u64, flags: u64) -> Ret {
         let read = || -> Result<(String, Vec<String>, Vec<String>), i64> {
             let mut mm = t.proc.mm();
             Ok((mm.read_cstr(path)?, read_strv(&mut mm, argv)?, read_strv(&mut mm, envp)?))
@@ -218,7 +221,10 @@ impl Kernel {
             Ok(x) => x,
             Err(e) => return Ret::Value(-e),
         };
-        let cwd = t.proc.cwd.lock().unwrap().clone();
+        let (cwd, path) = match self.exec_start(t, dirfd, path, flags) {
+            Ok(x) => x,
+            Err(e) => return Ret::Value(-e),
+        };
         let mut mm = match self.new_address_space() {
             Ok(m) => m,
             Err(e) => return Ret::Value(-e),
@@ -286,6 +292,33 @@ impl Kernel {
             super::vcpus::blocking();
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
+    }
+
+    /// Where execveat's walk starts, and the path it takes from there: from the working
+    /// directory or `dirfd`'s directory as the *at calls go; with AT_EMPTY_PATH and an
+    /// empty path, to the file `dirfd` is open on (fexecve), by its path; with
+    /// AT_SYMLINK_NOFOLLOW, not through a symlink at the end (ELOOP).
+    fn exec_start(&self, t: &Thread, dirfd: i64, path: String, flags: u64) -> Result<(String, String), i64> {
+        const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+        const AT_EMPTY_PATH: u64 = 0x1000;
+        if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+            return Err(EINVAL);
+        }
+        if path.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(ENOENT);
+            }
+            let node = self.target(t, dirfd, 0, AT_EMPTY_PATH)?;
+            return Ok(("/".into(), node.path));
+        }
+        let base = if path.starts_with('/') { "/".into() } else { self.dir_path(t, dirfd)? };
+        if flags & AT_SYMLINK_NOFOLLOW != 0 {
+            let vfs = self.vfs.as_deref().ok_or(ENOENT)?;
+            if vfs.stat(&self.walk(t, &base, &path, false)?)?.mode & S_IFMT == S_IFLNK {
+                return Err(ELOOP);
+            }
+        }
+        Ok((base, path))
     }
 
     /// Loads `path` (an ELF or a `#!` script) into `mm` and builds its stack.

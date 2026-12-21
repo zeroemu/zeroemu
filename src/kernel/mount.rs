@@ -517,6 +517,10 @@ impl Kernel {
                 for (name, rdev) in super::binder::DEVICES {
                     fs.create(fs.root().map_err(|_| EIO)?, name, 0o020600, rdev)?;
                 }
+                // What the driver can do, which libbinder looks for before using it.
+                for feature in super::binder::FEATURES {
+                    fs.write_file(&format!("features/{feature}"), 0o444, "1\n");
+                }
                 let o: Vec<String> = opts.iter().filter(|(k, _)| matches!(*k, "max" | "stats")).map(|(k, v)| format!("{k}={}", v.unwrap_or(""))).collect();
                 (fs, o.join(","))
             }

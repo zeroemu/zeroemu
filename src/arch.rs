@@ -243,6 +243,7 @@ syscalls! {
     mremap = 216, 25;
     clone = 220, 56;
     execve = 221, 59;
+    execveat = 281, 322;
     mmap = 222, 9;
     mprotect = 226, 10;
     madvise = 233, 28;
@@ -274,6 +275,7 @@ syscalls! {
     rseq = 293, 334;
     clone3 = 435, 435;
     faccessat2 = 439, 439;
+    fchmodat2 = 452, 452;
     // x86_64-only (sets the FS base for TLS); arm64 sets TPIDR_EL0 directly.
     arch_prctl = 0xffff_0000, 158;
     // x86_64-only legacy calls (the generic table has only the *at/clone forms).

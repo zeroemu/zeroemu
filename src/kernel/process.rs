@@ -213,25 +213,26 @@ impl Kernel {
     /// bionic runs every program with execveat.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn sys_execveat(self: &Arc<Self>, t: &Arc<Thread>, vcpu: &mut dyn Vcpu, dirfd: i64, path: u64, argv: u64, envp: u64, flags: u64) -> Ret {
-        let read = || -> Result<(String, Vec<String>, Vec<String>), i64> {
+        // The file is found before the arguments are read, as on Linux.
+        let read = || -> Result<(String, Node, Vec<String>, Vec<String>), i64> {
+            let path = t.proc.mm().read_cstr(path)?;
+            let file = self.exec_file(t, dirfd, &path, flags)?;
+            let path = if path.is_empty() { file.path.clone() } else { path };
             let mut mm = t.proc.mm();
-            Ok((mm.read_cstr(path)?, read_strv(&mut mm, argv)?, read_strv(&mut mm, envp)?))
+            Ok((path, file, read_strv(&mut mm, argv)?, read_strv(&mut mm, envp)?))
         };
-        let (path, argv, envp) = match read() {
+        let (path, file, argv, envp) = match read() {
             Ok(x) => x,
             Err(e) => return Ret::Value(-e),
         };
-        let (cwd, path) = match self.exec_start(t, dirfd, path, flags) {
-            Ok(x) => x,
-            Err(e) => return Ret::Value(-e),
-        };
+        // Where a script's interpreter is looked for, if its name is relative.
+        let cwd = t.proc.cwd.lock().unwrap().clone();
         let mut mm = match self.new_address_space() {
             Ok(m) => m,
             Err(e) => return Ret::Value(-e),
         };
         let cmdline = super::cmdline_bytes(&argv);
-        let comm_path = path.clone();
-        let (state, exe, creds) = match self.load_program(Some(t), &mut mm, &cwd, &path, argv, &envp) {
+        let (state, exe, creds) = match self.load_program(Some(t), &mut mm, &cwd, &path, Some(file.clone()), argv, &envp) {
             Ok(x) => x,
             Err(e) => return Ret::Value(-e),
         };
@@ -262,10 +263,10 @@ impl Kernel {
         *t.proc.exe.lock().unwrap() = exe;
         *t.proc.cmdline.lock().unwrap() = cmdline;
         if let Some((creds, how)) = creds {
-            self.exec_attrs(t, &comm_path, creds, how);
+            self.exec_attrs(t, &path, creds, how);
         }
         if let Some(vfs) = self.vfs.as_deref() {
-            self.selinux.exec(t, vfs, &cwd, &path);
+            self.selinux.exec(t, vfs, &file);
         }
         vcpu.set_page_tables(mm.root);
         vcpu.set_state(&state);
@@ -294,45 +295,53 @@ impl Kernel {
         }
     }
 
-    /// Where execveat's walk starts, and the path it takes from there: from the working
-    /// directory or `dirfd`'s directory as the *at calls go; with AT_EMPTY_PATH and an
-    /// empty path, to the file `dirfd` is open on (fexecve), by its path; with
-    /// AT_SYMLINK_NOFOLLOW, not through a symlink at the end (ELOOP).
-    fn exec_start(&self, t: &Thread, dirfd: i64, path: String, flags: u64) -> Result<(String, String), i64> {
+    /// The file execveat names: from the working directory or `dirfd`'s directory as the
+    /// *at calls go; with AT_EMPTY_PATH and an empty path, the file `dirfd` is open on
+    /// (fexecve), whatever its name is now; with AT_SYMLINK_NOFOLLOW, not through a
+    /// symlink at the end (ELOOP).
+    fn exec_file(&self, t: &Thread, dirfd: i64, path: &str, flags: u64) -> Result<Node, i64> {
         const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
         const AT_EMPTY_PATH: u64 = 0x1000;
+        // An int in Linux, so a raw syscall's upper half doesn't count. getname looks
+        // for an empty path before the flags are checked.
+        let flags = flags as u32 as u64;
+        if path.is_empty() && flags & AT_EMPTY_PATH == 0 {
+            return Err(ENOENT);
+        }
         if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
             return Err(EINVAL);
         }
-        if path.is_empty() {
-            if flags & AT_EMPTY_PATH == 0 {
-                return Err(ENOENT);
+        let node = if path.is_empty() {
+            if dirfd != super::files::AT_FDCWD {
+                t.files().get(dirfd)?;
             }
-            let node = self.target(t, dirfd, 0, AT_EMPTY_PATH)?;
-            return Ok(("/".into(), node.path));
+            // Open, but not on a file with a name (a pipe, a socket): not a regular file.
+            self.target(t, dirfd, 0, AT_EMPTY_PATH).map_err(|e| if e == EBADF { EACCES } else { e })?
+        } else {
+            let base = if path.starts_with('/') { "/".into() } else { self.dir_path(t, dirfd)? };
+            self.walk(t, &base, path, flags & AT_SYMLINK_NOFOLLOW == 0)?
+        };
+        if self.vfs.as_deref().ok_or(ENOENT)?.stat(&node)?.mode & S_IFMT == S_IFLNK {
+            return Err(ELOOP);
         }
-        let base = if path.starts_with('/') { "/".into() } else { self.dir_path(t, dirfd)? };
-        if flags & AT_SYMLINK_NOFOLLOW != 0 {
-            let vfs = self.vfs.as_deref().ok_or(ENOENT)?;
-            if vfs.stat(&self.walk(t, &base, &path, false)?)?.mode & S_IFMT == S_IFLNK {
-                return Err(ELOOP);
-            }
-        }
-        Ok((base, path))
+        Ok(node)
     }
 
     /// Loads `path` (an ELF or a `#!` script) into `mm` and builds its stack.
     /// Returns the initial register state, the executable's path, and for
     /// `who`, the thread calling execve, the credentials the program gets and
     /// whether the exec is a secure one. `who` is held to its permissions;
-    /// zeroemu's own first program isn't, and runs as root.
-    pub fn load_program(&self, who: Option<&Thread>, mm: &mut AddressSpace, cwd: &str, path: &str, mut argv: Vec<String>, envp: &[String]) -> Result<(CpuState, String, Option<(Creds, super::creds::Exec)>), i64> {
+    /// zeroemu's own first program isn't, and runs as root. `file` is what `path` names,
+    /// if that has been found already; a relative script interpreter is looked for in `cwd`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn load_program(&self, who: Option<&Thread>, mm: &mut AddressSpace, cwd: &str, path: &str, mut file: Option<Node>, mut argv: Vec<String>, envp: &[String]) -> Result<(CpuState, String, Option<(Creds, super::creds::Exec)>), i64> {
         let vfs = self.vfs.as_deref().ok_or(ENOENT)?;
         // open_exec: the walk, a regular file, then noexec and the x bits.
-        let open_exec = |base: &str, path: &str| -> Result<Node, i64> {
-            let node = match who {
-                Some(t) => self.walk(t, base, path, true)?,
-                None => vfs.resolve(base, path, true)?,
+        let open_exec = |base: &str, path: &str, found: Option<Node>| -> Result<Node, i64> {
+            let node = match (found, who) {
+                (Some(n), _) => n,
+                (None, Some(t)) => self.walk(t, base, path, true)?,
+                (None, None) => vfs.resolve(base, path, true)?,
             };
             let st = vfs.stat(&node)?;
             if st.mode & S_IFMT != S_IFREG {
@@ -345,7 +354,7 @@ impl Kernel {
         };
         let mut path = path.to_string();
         for _ in 0..4 {
-            let node = open_exec(cwd, &path)?;
+            let node = open_exec(cwd, &path, file.take())?;
             let opened = vfs.stat(&node)?;
             let size = opened.size;
             let src = vfs.page_source(&node)?;
@@ -372,7 +381,7 @@ impl Kernel {
             let mut interp_range = None;
             let (entry, base) = match &main.interp {
                 Some(interp) => {
-                    let inode = open_exec("/", interp)?;
+                    let inode = open_exec("/", interp, None)?;
                     let (isrc, isize) = (vfs.page_source(&inode)?, vfs.stat(&inode)?.size);
                     let li = elf::load(mm, &isrc, isize, interp, true).map_err(|e| {
                         eprintln!("[zeroemu] exec: {e}");

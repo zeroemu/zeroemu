@@ -29,6 +29,7 @@ typedef unsigned int u32;
 #define EPERM 1
 #define ENOENT 2
 #define E2BIG 7
+#define EFAULT 14
 #define EEXIST 17
 #define EINVAL 22
 #define ENOPROTOOPT 92
@@ -165,7 +166,7 @@ int cmain(void) {
     n = 2;
     check(batch(24, bh, &at, &at, bkeys, bvals, &n) == -ENOENT && n == 1 && bkeys[0] == 3 && bvals[0] == 30, "... then the last, and ENOENT for the end");
     n = 8;
-    check(batch(25, bh, 0, &at, bkeys, bvals, &n) == -ENOENT && n == 3 && elem(1, bh, &k1, &out, 0) == -ENOENT, "lookup and delete batch empties the map");
+    check(batch(25, bh, 0, &at, bkeys, bvals, &n) == -ENOENT && n == 3 && elem(4 /* MAP_GET_NEXT_KEY */, bh, 0, &out, 0) == -ENOENT, "lookup and delete batch empties the map");
     n = 0;
     check(batch(24, bh, 0, &at, bkeys, bvals, &n) == 0, "a batch of none");
     int ba = map_create(2 /* ARRAY */, 4, 4, 4);
@@ -178,6 +179,12 @@ int cmain(void) {
     check(batch(24, ba, &akey, &akey, bkeys, avals, &n) == -ENOENT && n == 1 && bkeys[0] == 3, "... to its last");
     n = 3;
     check(batch(25, ba, 0, &akey, bkeys, avals, &n) == -ENOTSUPP, "arrays can't delete");
+    n = 4;
+    check(batch(24, ba, 0, &akey, bkeys, avals, &n) == 0 && n == 4 && akey == 3, "a batch that takes all four says nothing of the end");
+    n = 4;
+    check(batch(24, ba, &akey, &akey, bkeys, avals, &n) == -ENOENT && n == 0, "... the next does, with none");
+    n = 4;
+    check(batch(24, ba, 0, &akey, bkeys, (void *)8, &n) == -EFAULT && n == 0, "nowhere to put the values: EFAULT, and none counted");
 
     int rb = map_create(27 /* RINGBUF */, 0, 0, 1 << 16);
     check(rb >= 0 && map_create(27, 0, 0, 3 << 12) == -EINVAL, "a ring buffer, sized as a power of two");
@@ -245,7 +252,12 @@ int cmain(void) {
     u32 slen_ = sizeof sin;
     int lis = (int)sys(NR_socket, 2, 1, 0), c = (int)sys(NR_socket, 2, 1, 0);
     int listening = sys(NR_bind, lis, &sin, sizeof sin) == 0 && sys(NR_listen, lis, 1) == 0 && sys(NR_getsockname, lis, &sin, &slen_) == 0;
-    check(listening && sys(NR_setsockopt, lis, 6, NETD, &off, 1) == 0 && sys(NR_setsockopt, lis, 6, NETD, &on, 1) == 0, "set on a listener");
+    check(listening && sys(NR_setsockopt, lis, 6, NETD, &off, 1) == 0, "clear it on a listener");
+    int c0 = (int)sys(NR_socket, 2, 1, 0);
+    int acc0 = sys(NR_connect, c0, &sin, sizeof sin) == 0 ? (int)sys(NR_accept, lis, 0, 0) : -1;
+    len = 1;
+    check(acc0 >= 0 && sys(NR_getsockopt, acc0, 6, NETD, &flag, &len) == 0 && flag == 0, "a socket it accepts has it clear too");
+    check(sys(NR_setsockopt, lis, 6, NETD, &on, 1) == 0, "set again on the listener");
     sys(NR_setsockopt, c, 6, NETD, &off, 1);
     int acc = sys(NR_connect, c, &sin, sizeof sin) == 0 ? (int)sys(NR_accept, lis, 0, 0) : -1;
     len = 1;

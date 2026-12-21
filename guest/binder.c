@@ -15,6 +15,7 @@ typedef unsigned int u32;
 #define NR_pipe2 59
 #define NR_read 63
 #define NR_write 64
+#define NR_ppoll 73
 #define NR_exit_group 94
 #define NR_clone 220
 #define NR_mmap 222
@@ -146,6 +147,7 @@ int cmain(void) {
     // The child waits on this before it exits, so that its object is alive for the
     // freeze notifications.
     sys(NR_pipe2, hold, 0);
+    u32 handle = 0; // the child's object
     i64 pid = sys(NR_clone, 17, 0, 0, 0, 0);
     if (pid == 0) {
         int fd = open_binder();
@@ -220,7 +222,7 @@ int cmain(void) {
         int passed = (int)fdo->binder_or_handle;
         check(fdo->type == TYPE_FD && sys(NR_write, passed, "via binder fd", 13) == 13, "fd translated into the receiver");
         sys(NR_close, passed);
-        u32 handle = (u32)obj->binder_or_handle;
+        handle = (u32)obj->binder_or_handle;
 
         // Keep the handle: freeing the buffer drops the reference it holds.
         struct { u32 cmd; u32 handle; } __attribute__((packed)) acq = { BC_ACQUIRE, handle };
@@ -253,10 +255,13 @@ int cmain(void) {
         check(fr && *(u64 *)fr == 0xf00 && fr[2] == 0, "freeze notification: the child isn't frozen");
         check(bw(mgr, &fz, sizeof fz, 0, 0, 0) == -EINVAL, "a second one on the handle: EINVAL");
         // Cleared before it is acknowledged, its DONE waits for the acknowledgement.
-        struct { u32 c1; u32 handle; u64 cookie; u32 c2; u64 done; } __attribute__((packed)) cl = { BC_CLEAR_FREEZE_NOTIFICATION, handle, 0xf00, BC_FREEZE_NOTIFICATION_DONE, 0xf00 };
-        u64 *cd = bw(mgr, &cl, sizeof cl, 0, 0, 0) == 0 ? (u64 *)expect(mgr, BR_CLEAR_FREEZE_NOTIFICATION_DONE, 0) : 0;
-        check(cd && *cd == 0xf00, "cleared and acknowledged: BR_CLEAR_FREEZE_NOTIFICATION_DONE");
+        struct { u32 cmd; u32 handle; u64 cookie; } __attribute__((packed)) cl = { BC_CLEAR_FREEZE_NOTIFICATION, handle, 0xf00 };
+        struct { int fd; short events, revents; } pfd = { mgr, 1 /* POLLIN */, 0 };
+        u64 now[2] = { 0, 0 };
+        check(bw(mgr, &cl, sizeof cl, 0, 0, 0) == 0 && sys(NR_ppoll, &pfd, 1, now, 0, 8) == 0, "cleared but not acknowledged: nothing to read yet");
         struct { u32 cmd; u64 cookie; } __attribute__((packed)) dd = { BC_FREEZE_NOTIFICATION_DONE, 0xf00 };
+        u64 *cd = bw(mgr, &dd, sizeof dd, 0, 0, 0) == 0 ? (u64 *)expect(mgr, BR_CLEAR_FREEZE_NOTIFICATION_DONE, 0) : 0;
+        check(cd && *cd == 0xf00, "cleared and acknowledged: BR_CLEAR_FREEZE_NOTIFICATION_DONE");
         check(bw(mgr, &dd, sizeof dd, 0, 0, 0) == -EINVAL, "acknowledging one never sent: EINVAL");
 
         // Watch the child's object die with it. Asked only now, so that its obituary
@@ -274,6 +279,9 @@ int cmain(void) {
     check((code & 4) == 0, "a sync call's BR_TRANSACTION_COMPLETE comes with its reply, in the read that sent it");
     u64 *cookie = (u64 *)expect(mgr, BR_DEAD_BINDER, 0);
     check(cookie && *cookie == 0xdead, "death notification when the child exits");
+
+    struct { u32 cmd; u32 handle; u64 cookie; } __attribute__((packed)) gone = { BC_REQUEST_FREEZE_NOTIFICATION, handle, 0xf01 };
+    check(bw(mgr, &gone, sizeof gone, 0, 0, 0) == -EINVAL, "a freeze notification for a dead object: EINVAL");
 
     // binderfs says what the driver can do; libbinder won't ask for freeze
     // notifications unless it says so.

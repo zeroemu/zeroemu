@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-const AT_FDCWD: i64 = -100;
+pub(super) const AT_FDCWD: i64 = -100;
 const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const AT_EMPTY_PATH: u64 = 0x1000;
 const O_ACCMODE: u32 = 3;
@@ -1847,6 +1847,9 @@ impl Kernel {
     /// The node a path-or-fd syscall (fchmodat, utimensat…) refers to.
     pub(super) fn target(&self, t: &Thread, dirfd: i64, path: u64, flags: u64) -> Result<Node, i64> {
         let p = if path == 0 { String::new() } else { t.proc.mm().read_cstr(path)? };
+        if p.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd == AT_FDCWD {
+            return self.resolve(t, dirfd, ".", true);
+        }
         if p.is_empty() && (path == 0 || flags & AT_EMPTY_PATH != 0) {
             let f = t.files().get(dirfd)?;
             return match &f.kind {
@@ -2208,12 +2211,17 @@ impl Kernel {
             fchmodat | fchmodat2 => {
                 // fchmodat2 is fchmodat with flags (bionic's fchmodat uses it from
                 // Android 17); a symlink's mode can't be changed (notify_change).
-                let flags = if no == fchmodat2 { a[3] } else { 0 };
+                let flags = if no == fchmodat2 { a[3] as u32 as u64 } else { 0 };
                 if flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
                     return Err(EINVAL);
                 }
+                if a[1] == 0 {
+                    return Err(EFAULT);
+                }
                 let node = self.target(t, int(a[0]), a[1], flags)?;
-                if self.vfs()?.stat(&node)?.mode & S_IFMT == S_IFLNK {
+                let vfs = self.vfs()?;
+                // On a read-only mount chmod's EROFS comes first (chmod_common).
+                if !vfs.readonly(&node) && vfs.stat(&node)?.mode & S_IFMT == S_IFLNK {
                     return Err(EOPNOTSUPP);
                 }
                 self.chmod(t, &node, a[2] as u32)?;

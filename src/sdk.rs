@@ -4,7 +4,7 @@
 //! The SDK is found as Google's tools find it: `ANDROID_HOME`, then
 //! `ANDROID_SDK_ROOT` (which Google has deprecated), then the default location.
 
-use crate::image::{FileDev, ext4::Ext4, gpt, le16, le32, lp};
+use crate::image::{FileDev, gpt, le16, le32, lp};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -468,15 +468,11 @@ pub fn probe(system_img: &Path) -> Result<(), String> {
             continue;
         }
         let sb = p.dev.read_vec(1024, 64).map_err(|e| format!("its {name} partition can't be read ({e})"))?;
-        if le32(&sb, 0) == EROFS_MAGIC {
-            continue;
+        if le32(&sb, 0) != EROFS_MAGIC && le16(&sb, 56) != EXT4_MAGIC {
+            return Err(format!("its {name} partition isn't EROFS or ext4"));
         }
-        // The ext4 reader refuses some features: what it says of the superblock.
-        if le16(&sb, 56) == EXT4_MAGIC {
-            Ext4::open(p.dev.clone()).map_err(|e| format!("its {name} partition can't be read ({e})"))?;
-            continue;
-        }
-        return Err(format!("its {name} partition isn't EROFS or ext4"));
+        // The readers refuse some features: what they say of the superblock.
+        crate::vfs::open_fs(p.dev.clone()).map_err(|e| format!("its {name} partition can't be read ({e})"))?;
     }
     Ok(())
 }
@@ -642,7 +638,11 @@ mod tests {
             w64(&mut img, x + 12, ((data_off + i * part_bytes) / SECTOR) as u64);
             let sb = s + data_off + i * part_bytes + 1024;
             match fs {
-                "erofs" => w32(&mut img, sb, EROFS_MAGIC),
+                "erofs" => {
+                    w32(&mut img, sb, EROFS_MAGIC);
+                    img[sb + 12] = 12; // 4 KiB blocks
+                }
+                "erofs-blocks" => w32(&mut img, sb, EROFS_MAGIC), // of 1 byte
                 "ext4" => {
                     img[sb + 56..sb + 58].copy_from_slice(&EXT4_MAGIC.to_le_bytes());
                     w32(&mut img, sb + 40, 8192); // inodes per group
@@ -772,6 +772,7 @@ mod tests {
             (TESTED_LEVEL, TESTED_TAG, host, Some(fake_system_img("erofs"))),
             ("android-36", "google_apis", host, Some(fake_system_img("ext4"))),
             ("android-33", "google_apis", host, Some(fake_system_img("ext4-inline"))),
+            ("android-32", "google_apis", host, Some(fake_system_img("erofs-blocks"))),
             ("android-36", "google_apis_ps16k", host, Some(fake_system_img("erofs"))),
             ("android-35", "google_apis_playstore", host, Some(fake_system_img("erofs"))),
             ("android-35", "google_apis_playstore", other, Some(fake_system_img("erofs"))),
@@ -787,6 +788,7 @@ mod tests {
         want("android-36.1/google_apis_playstore", host, "tested");
         want("android-36/google_apis", host, "untested");
         want("android-33/google_apis", host, "unsupported: its system partition can't be read (ext4: unsupported incompat features 0x8000)");
+        want("android-32/google_apis", host, "unsupported: its system partition can't be read (erofs: unsupported block size 2^0)");
         want("android-36/google_apis_ps16k", host, "untested");
         want("android-35/google_apis_playstore", host, "untested");
         want("android-35/google_apis_playstore", other, &format!("unsupported: {other} image; {} runs {host} images", host_name()));
@@ -795,7 +797,7 @@ mod tests {
         want("android-29/google_apis", host, "unsupported: its system.img is cut short");
         want("android-30/google_apis", host, "unsupported: not fully installed");
         want("android-37/google_apis", "arm64-v8a", "unsupported: not fully installed");
-        assert_eq!(got.len(), 11);
+        assert_eq!(got.len(), 12);
         // By path, as --system gives it: the properties beside it count.
         let tested = d.0.join("system-images").join(TESTED_LEVEL).join(TESTED_TAG).join(host).join("system.img");
         let (img, s) = classify_file(&tested);

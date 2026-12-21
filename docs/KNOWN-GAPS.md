@@ -16,10 +16,11 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
   `system-images;android-36.1;google_apis_playstore_ps16k;arm64-v8a` (Android 16 QPR2
   with Google Play), with emulator 37.1.11 and 37.2.13. The README's supported images
   table lists the rest:
+  - Android 17's (`android-37.2` `google_apis_playstore_ps16k`) reaches the home screen
+    and passes `scripts/test-android.sh` and `scripts/test-adb.sh`, and has had no more
+    testing than that.
   - Other `arm64-v8a` images are untested, whether their partitions are EROFS or ext4.
-    `zeroemu images` says whether zeroemu can read each. Android 17's
-    (`android-37.2` `google_apis_playstore_ps16k`) reaches the home screen and passes
-    `scripts/test-android.sh` and `scripts/test-adb.sh`. One boot of `android-36`
+    `zeroemu images` says whether zeroemu can read each. One boot of `android-36`
     (Android 16) brought adb up, but its system services never started.
   - Images older than Android 10 (no `super` partition) aren't supported.
   - Under a 16 KB image, zeroemu still keeps 4 KB pages itself and shows programs 16 KB
@@ -196,8 +197,14 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
   `com.android.tzdata`); reading `apex_manifest.pb` lazily would fix it.
 - `/linkerconfig/ld.config.txt` is not generated, so the linker warns and uses
   its default search paths.
+- `execveat` and the other `*at` calls start from a directory descriptor's path when it
+  was opened, so one renamed since is looked for by its old name. A `#!` script run by
+  descriptor gets its own path as its argument, where Linux gives `/dev/fd/<n>` (and
+  ENOENT if the descriptor is close-on-exec).
 - BPF programs are loaded and attached but never run, so nothing they would count or
-  block happens. Android 17's netd checks its socket option programs when it starts, so
+  block happens. A batch read of a hash map can stop anywhere, where Linux stops only
+  between buckets (ENOSPC if one doesn't fit). A mapped ring buffer can be grown with
+  `mremap`, and doesn't keep its map's id once every descriptor is closed. Android 17's netd checks its socket option programs when it starts, so
   zeroemu answers their option as they would (a flag on TCP sockets); ring buffers map
   but stay empty.
 - No process is ever frozen: BINDER_FREEZE does nothing, so a freeze notification only

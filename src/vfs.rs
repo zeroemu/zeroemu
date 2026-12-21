@@ -317,10 +317,8 @@ impl crate::image::ReadAt for FileAsDev {
 
 /// Opens whichever read-only filesystem `dev` holds.
 pub fn open_fs(dev: crate::image::Dev) -> io::Result<Arc<dyn FileSystem>> {
-    match Erofs::open(dev.clone()) {
-        Ok(fs) => Ok(fs),
-        Err(_) => Ok(Ext4::open(dev)? as Arc<dyn FileSystem>),
-    }
+    // By its magic, so that what's wrong with an EROFS isn't told as "not ext4".
+    if crate::image::le32(&dev.read_vec(1024, 4)?, 0) == crate::image::erofs::MAGIC { Ok(Erofs::open(dev)?) } else { Ok(Ext4::open(dev)?) }
 }
 
 /// Opens `dev` as `fstype` ("ext4" or "erofs"), for mount(2).

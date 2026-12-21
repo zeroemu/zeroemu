@@ -57,7 +57,6 @@ const RINGBUF: u32 = 27;
 const BPF_NOEXIST: u64 = 1;
 const BPF_EXIST: u64 = 2;
 const BPF_F_RDONLY_PROG: u32 = 128;
-const BPF_F_LOCK: u64 = 4;
 /// The kernel's own "not supported" (524), which bpf(2) gives for what a map kind lacks.
 const ENOTSUPP: i64 = 524;
 /// bpf_attr is 144 bytes in Linux 6.6; larger structs must be zero past that.
@@ -210,10 +209,8 @@ impl Map {
     }
 }
 
-/// One batch of elements read by BPF_MAP_LOOKUP_BATCH or _AND_DELETE_BATCH.
+/// What one BPF_MAP_LOOKUP_BATCH or _AND_DELETE_BATCH read.
 struct Batch {
-    keys: Vec<u8>,
-    values: Vec<u8>,
     count: u32,
     /// Where the next batch starts (out_batch).
     next: Vec<u8>,
@@ -225,18 +222,18 @@ impl Map {
     /// Up to `max` elements from `from` (in_batch), deleted if `delete`. Hash maps
     /// number their batches with a u32 (htab_map_lookup_batch's bucket; here a place in
     /// key order, which one that deletes leaves where it was); arrays by the last key
-    /// read (generic_map_lookup_batch), and can't delete.
-    fn batch(&self, from: Option<&[u8]>, max: u32, delete: bool) -> Result<Batch, i64> {
-        let mut b = Batch { keys: Vec::new(), values: Vec::new(), count: 0, next: Vec::new(), end: false };
+    /// read (generic_map_lookup_batch), and can't delete. `put` stores each element at
+    /// its place in the caller's arrays; none is deleted unless all are stored.
+    fn batch(&self, from: Option<&[u8]>, max: u32, delete: bool, mut put: impl FnMut(u32, &[u8], &[u8]) -> Result<(), i64>) -> Result<Batch, i64> {
+        let mut b = Batch { count: 0, next: Vec::new(), end: false };
         if matches!(self.ty, HASH | PERCPU_HASH | LRU_HASH | LRU_PERCPU_HASH) {
             let at = from.map_or(0, |f| u32_at(f, 0)) as usize;
             let mut data = self.data.lock().unwrap();
             let taken: Vec<Vec<u8>> = data.keys().skip(at).take(max as usize).cloned().collect();
             for k in &taken {
-                b.values.extend_from_slice(&data[k]);
-                b.keys.extend_from_slice(k);
+                put(b.count, k, &data[k])?;
+                b.count += 1;
             }
-            b.count = taken.len() as u32;
             b.end = at + taken.len() >= data.len();
             if delete {
                 for k in &taken {
@@ -247,9 +244,6 @@ impl Map {
             b.next = (next as u32).to_le_bytes().to_vec();
             return Ok(b);
         }
-        if delete || !matches!(self.ty, ARRAY | PERCPU_ARRAY) {
-            return Err(ENOTSUPP);
-        }
         let mut prev = from.map(<[u8]>::to_vec);
         while b.count < max {
             let k = match self.next_key(prev.as_deref()) {
@@ -259,13 +253,9 @@ impl Map {
                     break;
                 }
             };
-            b.values.extend_from_slice(&self.lookup(&k)?);
-            b.keys.extend_from_slice(&k);
+            put(b.count, &k, &self.lookup(&k)?)?;
             b.count += 1;
             prev = Some(k);
-        }
-        if !b.end && self.next_key(prev.as_deref()).is_err() {
-            b.end = true;
         }
         b.next = prev.unwrap_or_default();
         Ok(b)
@@ -400,18 +390,24 @@ impl Kernel {
                 let (max, elem_flags, flags) = (u32_at(&attr, 32), u64_at(&attr, 40), u64_at(&attr, 48));
                 let obj = self.bpf_obj(t, u32_at(&attr, 36))?;
                 let m = obj.map()?;
-                if elem_flags & !BPF_F_LOCK != 0 || flags != 0 {
+                let (hashed, delete) = (matches!(m.ty, HASH | PERCPU_HASH | LRU_HASH | LRU_PERCPU_HASH), cmd == MAP_LOOKUP_AND_DELETE_BATCH);
+                if !hashed && (delete || !matches!(m.ty, ARRAY | PERCPU_ARRAY)) {
+                    return Err(ENOTSUPP);
+                }
+                // BPF_F_LOCK is for values with a spin lock, which only BTF tells of.
+                if elem_flags != 0 || flags != 0 {
                     return Err(EINVAL);
                 }
                 if max == 0 {
                     return Ok(0);
                 }
-                let hashed = matches!(m.ty, HASH | PERCPU_HASH | LRU_HASH | LRU_PERCPU_HASH);
-                let from = if inb == 0 { None } else { Some(mm().read_vec(inb, if hashed { 4 } else { m.key_size as usize })?) };
-                let b = m.batch(from.as_deref(), max, cmd == MAP_LOOKUP_AND_DELETE_BATCH)?;
                 let mut mm = mm();
-                mm.write(kp, &b.keys)?;
-                mm.write(vp, &b.values)?;
+                mm.write_u32(uattr + 32, 0)?;
+                let from = if inb == 0 { None } else { Some(mm.read_vec(inb, if hashed { 4 } else { m.key_size as usize })?) };
+                let b = m.batch(from.as_deref(), max, delete, |i, k, v| {
+                    mm.write(kp.wrapping_add(i as u64 * k.len() as u64), k)?;
+                    mm.write(vp.wrapping_add(i as u64 * v.len() as u64), v)
+                })?;
                 if hashed || b.count > 0 {
                     mm.write(outb, &b.next)?;
                 }
@@ -633,6 +629,7 @@ impl Kernel {
 /// run, so nothing is produced: it stays empty, all zeros.
 pub fn mmap(o: &BpfObj, phys: &Arc<PhysMem>, offset: u64, len: u64, prot: u32, shared: bool, max_prot: &mut u32) -> Result<Backing, i64> {
     const PROT_WRITE: u32 = 2;
+    const PROT_EXEC: u32 = 4;
     let Obj::Map(m) = &o.kind else { return Err(ENODEV) };
     if m.ty != RINGBUF {
         return Err(ENODEV);
@@ -641,7 +638,8 @@ pub fn mmap(o: &BpfObj, phys: &Arc<PhysMem>, offset: u64, len: u64, prot: u32, s
         return Err(EINVAL);
     }
     let page = crate::mm::program_page_size();
-    let len = len.div_ceil(page) * page;
+    let len = len.div_ceil(page).saturating_mul(page);
+    *max_prot &= !PROT_EXEC;
     if prot & PROT_WRITE != 0 {
         if offset != 0 || len != page {
             return Err(EPERM);

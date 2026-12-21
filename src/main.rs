@@ -675,7 +675,7 @@ fn boot_guest(
     let kernel = Kernel::new(hv, vfs, partitions, strace, extras, gpu)?;
     let mut mm = kernel.new_address_space().map_err(|e| format!("address space: errno {e}"))?;
     let (state, exe) = if system.is_some() {
-        let (state, exe, _) = kernel.load_program(None, &mut mm, "/", &program, argv, &envp).map_err(|e| format!("{program}: cannot execute (errno {e})"))?;
+        let (state, exe, _) = kernel.load_program(None, &mut mm, "/", &program, None, argv, &envp).map_err(|e| format!("{program}: cannot execute (errno {e})"))?;
         (state, exe)
     } else {
         // No image: a freestanding host binary (the test guests).

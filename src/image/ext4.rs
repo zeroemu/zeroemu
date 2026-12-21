@@ -14,7 +14,7 @@ const INCOMPAT_EXTENTS: u32 = 0x40;
 const INCOMPAT_64BIT: u32 = 0x80;
 const INCOMPAT_FLEX_BG: u32 = 0x200;
 const INCOMPAT_SUPPORTED: u32 = INCOMPAT_FILETYPE | INCOMPAT_EXTENTS | INCOMPAT_64BIT | INCOMPAT_FLEX_BG
-    | 0x10 /* meta_bg */ | 0x1000 /* csum_seed */ | 0x4 /* recover: read-only, ignore journal */;
+    | 0x2000 /* csum_seed */;
 const EXTENTS_FL: u32 = 0x80000;
 const INLINE_DATA_FL: u32 = 0x1000_0000;
 const EXTENT_MAGIC: u16 = 0xf30a;
@@ -76,23 +76,26 @@ impl Ext4 {
                 incompat & !INCOMPAT_SUPPORTED
             )));
         }
-        // Blocks of up to 64 KiB, and groups with inodes in them.
-        if le32(&sb, 24) > 6 || le32(&sb, 40) == 0 {
+        // Blocks of up to 32 KiB (a directory entry's length has a form of its own in
+        // 64 KiB ones), and groups with inodes in them.
+        if le32(&sb, 24) > 5 || le32(&sb, 40) == 0 {
             return Err(invalid("ext4: bad superblock"));
         }
         let bs = 1024u64 << le32(&sb, 24);
         let has_64bit = incompat & INCOMPAT_64BIT != 0;
-        let rev = le32(&sb, 76);
+        let inode_size = if le32(&sb, 76) >= 1 { le16(&sb, 88) as u64 } else { 128 };
+        let desc_size = if has_64bit { le16(&sb, 254) as u64 } else { 32 };
+        // As ext4_inode_info_init and __ext4_fill_super check them.
+        if !inode_size.is_power_of_two() || !(128..=bs).contains(&inode_size) || !desc_size.is_power_of_two() || has_64bit && !(64..=1024).contains(&desc_size) {
+            return Err(invalid("ext4: bad superblock"));
+        }
         Ok(Arc::new(Ext4 {
             bs,
             inodes_per_group: le32(&sb, 40) as u64,
-            inode_size: if rev >= 1 { le16(&sb, 88) as u64 } else { 128 },
-            desc_size: if has_64bit {
-                (le16(&sb, 254) as u64).max(32)
-            } else {
-                32
-            },
-            desc_table: (le32(&sb, 20) as u64 + 1) * bs,
+            inode_size,
+            desc_size,
+            // The block after the superblock's (descriptor_loc).
+            desc_table: (1024 / bs + 1) * bs,
             has_64bit,
             dev,
             meta: Mutex::default(),
@@ -119,7 +122,8 @@ impl Ext4 {
         if self.has_64bit && self.desc_size >= 64 {
             table |= (le32(&desc, 0x28) as u64) << 32;
         }
-        self.dev.read_vec(table * self.bs + index * self.inode_size, len as usize)
+        let table = table.checked_mul(self.bs).ok_or_else(|| invalid("ext4: bad inode table"))?;
+        self.dev.read_vec(table.saturating_add(index * self.inode_size), len as usize)
     }
 
     pub fn inode(&self, ino: u64) -> io::Result<Inode> {
@@ -191,6 +195,10 @@ impl Ext4 {
         if keep && let Some(d) = self.meta.lock().unwrap().get(&ino.ino) {
             return Ok(d.clone());
         }
+        // Nothing read whole is larger than its image: a damaged size.
+        if ino.size > self.dev.len() {
+            return Err(invalid(format!("ext4: bad size (inode {})", ino.ino)));
+        }
         let mut v = vec![0; ino.size as usize];
         let n = self.read_range(ino, 0, &mut v)?;
         v.truncate(n);
@@ -241,7 +249,7 @@ impl Ext4 {
         }
         let mut runs = Vec::new();
         if ino.flags & EXTENTS_FL != 0 {
-            self.extent_runs(&ino.block, &mut runs, 0)?;
+            self.extent_runs(&ino.block, &mut runs, None)?;
         } else {
             self.indirect_runs(&ino.block, ino.size.div_ceil(self.bs), &mut runs)?;
         }
@@ -260,13 +268,15 @@ impl Ext4 {
         &self,
         node: &[u8],
         runs: &mut Vec<(u64, u64, u64)>,
-        depth_guard: u32,
+        // The depth its parent says it has; the root's own may be up to 5.
+        want: Option<u16>,
     ) -> io::Result<()> {
-        if le16(node, 0) != EXTENT_MAGIC || depth_guard > 8 {
-            return Err(invalid("ext4: bad extent header"));
-        }
         let entries = le16(node, 2) as usize;
         let depth = le16(node, 6);
+        // As __ext4_ext_check: entries that fit the node, each level one less deep.
+        if le16(node, 0) != EXTENT_MAGIC || 12 + entries * 12 > node.len() || want.map_or(depth > 5, |d| depth != d) {
+            return Err(invalid("ext4: bad extent header"));
+        }
         for i in 0..entries {
             let e = &node[12 + i * 12..24 + i * 12];
             if depth == 0 {
@@ -282,7 +292,7 @@ impl Ext4 {
             } else {
                 let leaf = (le16(e, 8) as u64) << 32 | le32(e, 4) as u64;
                 let child = self.dev.read_vec(leaf * self.bs, self.bs as usize)?;
-                self.extent_runs(&child, runs, depth_guard + 1)?;
+                self.extent_runs(&child, runs, Some(depth - 1))?;
             }
         }
         Ok(())
@@ -471,6 +481,56 @@ mod tests {
         put(&mut img, 4096 + 11 * 256 + 164, &entry(6, "selinux", 200, 0, 24)); // runs past the inode
         let fs = Ext4::open(Arc::new(MemDev(img.into()))).unwrap();
         assert!(fs.xattrs(12).is_err());
+    }
+
+    /// Superblocks Linux refuses, or whose layout this reader would misread.
+    #[test]
+    fn open_refuses_what_it_would_misread() {
+        let good = fixture();
+        let open = |at: usize, v: &[u8]| {
+            let mut img = good.dev.read_vec(0, good.dev.len() as usize).unwrap();
+            put(&mut img, 1024 + at, v);
+            Ext4::open(Arc::new(MemDev(img.into())))
+        };
+        assert!(open(96, &0x2000u32.to_le_bytes()).is_ok(), "csum_seed");
+        for (what, bit) in [("meta_bg", 0x10u32), ("dirdata", 0x1000), ("needs recovery", 0x4)] {
+            assert!(open(96, &bit.to_le_bytes()).is_err(), "{what}");
+        }
+        assert!(open(24, &6u32.to_le_bytes()).is_err(), "64 KiB blocks");
+        for size in [0u16, 64, 200, 2048] {
+            assert!(open(88, &size.to_le_bytes()).is_err(), "inodes of {size} bytes in 1 KiB blocks");
+        }
+        assert!(open(96, &INCOMPAT_64BIT.to_le_bytes()).is_err(), "64bit, with descriptors of 0 bytes");
+    }
+
+    /// A damaged inode is an error, not a panic nor a huge allocation.
+    #[test]
+    fn damaged_extents_and_sizes_are_errors() {
+        let good = fixture();
+        let read = |entries: u16, depth: u16, size: u32| {
+            let mut img = good.dev.read_vec(0, good.dev.len() as usize).unwrap();
+            let at = 4096 + 12 * 256; // inode 13
+            put(&mut img, at, &0o040755u16.to_le_bytes());
+            put(&mut img, at + 4, &1024u32.to_le_bytes());
+            put(&mut img, at + 108, &size.to_le_bytes()); // i_size_high
+            put(&mut img, at + 32, &EXTENTS_FL.to_le_bytes());
+            put(&mut img, at + 40, &EXTENT_MAGIC.to_le_bytes());
+            put(&mut img, at + 42, &entries.to_le_bytes());
+            put(&mut img, at + 46, &depth.to_le_bytes());
+            // An index entry and an extent both: block 11, whose own header is at depth 1.
+            put(&mut img, at + 52, &[0, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0]);
+            put(&mut img, 11 * 1024, &EXTENT_MAGIC.to_le_bytes());
+            put(&mut img, 11 * 1024 + 2, &1u16.to_le_bytes());
+            put(&mut img, 11 * 1024 + 6, &1u16.to_le_bytes());
+            put(&mut img, 11 * 1024 + 16, &11u32.to_le_bytes()); // itself
+            let fs = Ext4::open(Arc::new(MemDev(img.into()))).unwrap();
+            fs.read(&fs.inode(13).unwrap()).map(|d| d.len())
+        };
+        assert_eq!(read(0, 0, 0).unwrap(), 1024, "no extents: a hole");
+        assert!(read(5, 0, 0).is_err(), "more entries than i_block holds");
+        assert!(read(1, 1, 0).is_err(), "a child no less deep than its parent");
+        assert!(read(0, 6, 0).is_err(), "deeper than ext4 goes");
+        assert!(read(0, 0, 0xffff).is_err(), "larger than the image");
     }
 
     /// APEX payloads in the SDK image are ext4; their labels come from the build.

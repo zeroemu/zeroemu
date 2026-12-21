@@ -101,8 +101,9 @@ const LOOPER_ENTERED: u32 = 2;
 /// For a caller with no SELinux label yet.
 const SECCTX_UNLABELED: &[u8] = b"u:r:kernel:s0\0";
 
-/// binderfs's features directory: each a file saying 1.
-pub const FEATURES: [&str; 3] = ["oneway_spam_detection", "extended_error", "freeze_notification"];
+/// binderfs's features directory: each a file saying 1. Linux's has also
+/// oneway_spam_detection and extended_error, whose ioctls here only succeed.
+pub const FEATURES: [&str; 1] = ["freeze_notification"];
 
 /// /dev/binder, /dev/hwbinder, /dev/vndbinder (misc major 10).
 pub const DEVICES: [(&str, u64); 3] = [("binder", 0xa36), ("hwbinder", 0xa37), ("vndbinder", 0xa38)];
@@ -158,8 +159,9 @@ struct Freeze {
     cookie: u64,
     /// On the process's list.
     queued: bool,
-    /// Read, and not yet acknowledged with BC_FREEZE_NOTIFICATION_DONE.
-    sent: bool,
+    /// Read, and not yet acknowledged with BC_FREEZE_NOTIFICATION_DONE: a number from
+    /// next_freeze, as an acknowledgement is for the first sent with its cookie.
+    sent: Option<u64>,
     /// To go again once acknowledged.
     resend: bool,
     /// Cleared: what goes next is BR_CLEAR_FREEZE_NOTIFICATION_DONE.
@@ -1343,8 +1345,10 @@ impl Kernel {
                 let (handle, cookie) = (u32_at(a, 0), u64_at(a, 4));
                 let w = held.get_or_insert_with(world).as_mut().unwrap();
                 let node = w.procs.get(&b.id).and_then(|p| p.refs.get(&handle)).map(|r| r.node).ok_or(EINVAL)?;
-                // Its owner's state now, unless it has none left: it's gone.
-                let alive = w.nodes.get(&node).is_some_and(|n| !n.dead);
+                // No owner left to tell of.
+                if w.nodes.get(&node).is_none_or(|n| n.dead) {
+                    return Err(EINVAL);
+                }
                 let p = w.procs.get_mut(&b.id).unwrap();
                 let r = p.refs.get_mut(&handle).unwrap();
                 if r.freeze.is_some() {
@@ -1353,11 +1357,9 @@ impl Kernel {
                 p.next_freeze += 1;
                 let id = p.next_freeze;
                 r.freeze = Some(id);
-                p.freezes.insert(id, Freeze { cookie, queued: alive, sent: false, resend: false, cleared: false });
-                if alive {
-                    p.todo.push_back(Work::Freeze(id));
-                    w.wake_proc(b.id);
-                }
+                p.freezes.insert(id, Freeze { cookie, queued: true, sent: None, resend: false, cleared: false });
+                p.todo.push_back(Work::Freeze(id));
+                w.wake_proc(b.id);
             }
             BC_CLEAR_FREEZE_NOTIFICATION => {
                 let (handle, cookie) = (u32_at(a, 0), u64_at(a, 4));
@@ -1370,10 +1372,10 @@ impl Kernel {
                 }
                 f.cleared = true;
                 // Queued, it goes as the DONE; read and unacknowledged, after that.
-                let queue = !f.queued && !f.sent;
+                let queue = !f.queued && f.sent.is_none();
                 if queue {
                     f.queued = true;
-                } else if f.sent {
+                } else if f.sent.is_some() {
                     f.resend = true;
                 }
                 p.refs.get_mut(&handle).unwrap().freeze = None;
@@ -1386,8 +1388,8 @@ impl Kernel {
                 let cookie = u64_at(a, 0);
                 let w = held.get_or_insert_with(world).as_mut().unwrap();
                 let p = w.procs.get_mut(&b.id).unwrap();
-                let (&id, f) = p.freezes.iter_mut().find(|(_, f)| f.sent && f.cookie == cookie).ok_or(EINVAL)?;
-                f.sent = false;
+                let (&id, f) = p.freezes.iter_mut().filter(|(_, f)| f.sent.is_some() && f.cookie == cookie).min_by_key(|(_, f)| f.sent).ok_or(EINVAL)?;
+                f.sent = None;
                 if std::mem::take(&mut f.resend) {
                     f.queued = true;
                     p.todo.push_back(Work::Freeze(id));
@@ -2061,7 +2063,8 @@ impl Kernel {
                     put32(out, BR_CLEAR_FREEZE_NOTIFICATION_DONE);
                     put64(out, cookie);
                 } else {
-                    f.sent = true;
+                    p.next_freeze += 1;
+                    f.sent = Some(p.next_freeze);
                     // struct binder_frozen_state_info: the cookie, is_frozen, reserved.
                     put32(out, BR_FROZEN_BINDER);
                     put64(out, cookie);

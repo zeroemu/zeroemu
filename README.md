@@ -390,7 +390,7 @@ What you see:
 |---|---|
 | `android-36.1` `google_apis_playstore` `arm64-v8a` (Android 16 QPR2 with Google Play) | **Tested**, with emulator 37.1.11 and 37.2.13 |
 | `android-36.1` `google_apis_playstore_ps16k` `arm64-v8a` (the same, with 16 KB pages) | **Tested**: Android and apps see 16 KB pages, as on a device built for them |
-| `android-37.2` `google_apis_playstore_ps16k` `arm64-v8a` (Android 17 with Google Play, 16 KB pages) | **Untested, but boots:** it reaches the home screen, and passes `scripts/test-android.sh` and `scripts/test-adb.sh` |
+| `android-37.2` `google_apis_playstore_ps16k` `arm64-v8a` (Android 17 with Google Play, 16 KB pages) | **Boots:** it reaches the home screen and passes `scripts/test-android.sh` and `scripts/test-adb.sh`, but gets less testing than the two above, so `zeroemu images` calls it untested |
 | Other `arm64-v8a` images: Google Play, Google APIs (`google_apis`), AOSP (`default`), ATD, Wear OS, Android TV and Google TV, with 4 KB or 16 KB pages | **Untested:** `zeroemu images` says whether zeroemu can read each. One boot of `android-36` (Android 16) brought adb up, but its system services never started |
 | Images older than Android 10 | **Not supported:** they have no `super` partition |
 | `x86_64` images | **Can't run on Apple Silicon:** zeroemu runs guest code on the host CPU, so the image's instruction set must be the host's |

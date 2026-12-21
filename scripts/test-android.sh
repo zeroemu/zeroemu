@@ -108,7 +108,7 @@ check "getprop"             "${RELEASE:-no release in /system/build.prop}" /syst
 FP=$("$BIN" --system "$IMG" --cat /product/etc/build.prop | sed -n 's/^ro.product.build.fingerprint=//p')
 check "derived fingerprint" "${FP:-no fingerprint in /product/etc/build.prop}" /system/bin/getprop ro.build.fingerprint
 check "setprop round trip"  "value=world"         /system/bin/sh -c 'setprop debug.zeroemu.t world && echo "value=$(getprop debug.zeroemu.t)"'
-check "ro.* is read-only"   "still $API"          /system/bin/sh -c 'setprop ro.build.version.sdk 1 2>/dev/null; echo "still $(getprop ro.build.version.sdk)"'
+check "ro.* is read-only"   "still ${API:-no sdk in /system/build.prop}" /system/bin/sh -c 'setprop ro.build.version.sdk 1 2>/dev/null; echo "still $(getprop ro.build.version.sdk)"'
 check "servicemanager"      "manager: [android.os.IServiceManager]" /system/bin/sh -c 'servicemanager 2>/dev/null & sleep 0.5; service list; kill %1'
 check "service check"       "Service manager: found" /system/bin/sh -c 'servicemanager 2>/dev/null & sleep 0.5; service check manager; kill %1'
 # logd (kernel-side): records print to stderr and read back through logcat
@@ -123,7 +123,7 @@ check "logcat -d"           "W/t2      (    3): two"  /system/bin/sh -c 'log -t 
 check "logcat stream"       "I/t3      (    4): live" /system/bin/sh -c 'logcat -v brief -s t3 > /data/local/tmp/o & sleep 0.3; log -t t3 live; sleep 0.3; kill %1; cat /data/local/tmp/o'
 check "logcat -c"           "one=0 two=1"         /system/bin/sh -c 'log -t t one; logcat -c; log -t t two; d=$(logcat -d -s t); echo "one=$(echo "$d" | grep -c one) two=$(echo "$d" | grep -c two)"'
 # extended attributes: SELinux labels from the image, tmpfs labels and xattrs
-check "EROFS label"         "u:object_r:init_exec:s0 /system/bin/init" /system/bin/toybox ls -Z /system/bin/init
+check "system image label"  "u:object_r:init_exec:s0 /system/bin/init" /system/bin/toybox ls -Z /system/bin/init
 check "ext4 APEX label"     "u:object_r:adbd_exec:s0 /apex/com.android.adbd/bin/adbd" /system/bin/toybox ls -Z /apex/com.android.adbd/bin/adbd
 check "tmpfs mount labels"  "/dev=u:object_r:device:s0 /dev/socket=u:object_r:socket_device:s0" /system/bin/sh -c 'echo $(ls -Zd /dev /dev/socket | while read c p; do echo "$p=$c"; done)'
 check "chcon on tmpfs"      "u:object_r:system_file:s0 f" /system/bin/sh -c 'cd /data/local/tmp && echo x > f && chcon u:object_r:system_file:s0 f && ls -Z f'

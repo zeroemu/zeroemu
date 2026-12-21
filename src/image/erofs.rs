@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::io;
 use std::sync::{Arc, Mutex};
 
-const MAGIC: u32 = 0xe0f5_e1e2;
+pub const MAGIC: u32 = 0xe0f5_e1e2;
 const FEATURE_INCOMPAT_ZERO_PADDING: u32 = 0x1;
 const FEATURE_INCOMPAT_FRAGMENTS: u32 = 0x20;
 const FEATURE_INCOMPAT_XATTR_PREFIXES: u32 = 0x40;

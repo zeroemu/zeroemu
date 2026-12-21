@@ -352,11 +352,11 @@ impl Selinux {
     /// Applies an execve's transition to the calling thread: its exec
     /// context if one is set, else the policy's type transition for the
     /// executable's label. fscreate, keycreate and sockcreate reset.
-    pub(super) fn exec(&self, t: &Thread, vfs: &Vfs, cwd: &str, path: &str) {
+    pub(super) fn exec(&self, t: &Thread, vfs: &Vfs, node: &Node) {
         let cur = t.proc.sec.current();
         let new = match t.sec.0[0].swap(0, Ordering::Relaxed) {
             0 => {
-                let file = vfs.resolve(cwd, path, true).map(|n| file_context(vfs, &n)).unwrap_or_else(|_| "u:object_r:system_file:s0".into());
+                let file = file_context(vfs, node);
                 let (p, scon) = (self.policy(), context(cur).unwrap_or_default());
                 let process = p.class_index("process");
                 process.and_then(|c| compute_create(&p, &scon, &file, c, None).ok()).map_or(cur, |c| sid(&c))

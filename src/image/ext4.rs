@@ -19,6 +19,8 @@ const EXTENTS_FL: u32 = 0x80000;
 const INLINE_DATA_FL: u32 = 0x1000_0000;
 const EXTENT_MAGIC: u16 = 0xf30a;
 const XATTR_MAGIC: u32 = 0xea02_0000;
+/// EXT4_XATTR_SIZE_MAX.
+const XATTR_SIZE_MAX: usize = 1 << 24;
 /// Name prefixes by EXT4_XATTR_INDEX_* that Linux exposes.
 const XATTR_PREFIXES: [&str; 11] = ["", "user.", "system.posix_acl_access", "system.posix_acl_default", "trusted.", "", "security.", "", "", "", "gnu."];
 
@@ -76,9 +78,9 @@ impl Ext4 {
                 incompat & !INCOMPAT_SUPPORTED
             )));
         }
-        // Blocks of up to 32 KiB (a directory entry's length has a form of its own in
-        // 64 KiB ones), and groups with inodes in them.
-        if le32(&sb, 24) > 5 || le32(&sb, 40) == 0 {
+        // Blocks of up to 32 KiB: a directory entry's length has a form of its own in
+        // 64 KiB ones.
+        if le32(&sb, 24) > 5 {
             return Err(invalid("ext4: bad superblock"));
         }
         let bs = 1024u64 << le32(&sb, 24);
@@ -87,6 +89,10 @@ impl Ext4 {
         let desc_size = if has_64bit { le16(&sb, 254) as u64 } else { 32 };
         // As ext4_inode_info_init and __ext4_fill_super check them.
         if !inode_size.is_power_of_two() || !(128..=bs).contains(&inode_size) || !desc_size.is_power_of_two() || has_64bit && !(64..=1024).contains(&desc_size) {
+            return Err(invalid("ext4: bad superblock"));
+        }
+        // A group's inodes fill a block of its table at least, and fit its bitmap's block.
+        if !(bs / inode_size..=bs * 8).contains(&(le32(&sb, 40) as u64)) {
             return Err(invalid("ext4: bad superblock"));
         }
         Ok(Arc::new(Ext4 {
@@ -176,7 +182,13 @@ impl Ext4 {
             let (nlen, index, voff, inum, vsize) = (e[0] as usize, e[1], le16(e, 2) as usize, le32(e, 4) as u64, le32(e, 8) as usize);
             let name = area.get(p + 16..p + 16 + nlen).ok_or_else(bad)?;
             let value = if inum != 0 {
-                self.read(&self.inode(inum)?)?.get(..vsize).ok_or_else(bad)?.to_vec()
+                let ea = self.inode(inum)?;
+                if vsize as u64 > ea.size || vsize > XATTR_SIZE_MAX {
+                    return Err(bad());
+                }
+                let mut v = vec![0; vsize];
+                self.read_range(&ea, 0, &mut v)?;
+                v
             } else {
                 area.get(voff..voff + vsize).ok_or_else(bad)?.to_vec()
             };
@@ -195,8 +207,8 @@ impl Ext4 {
         if keep && let Some(d) = self.meta.lock().unwrap().get(&ino.ino) {
             return Ok(d.clone());
         }
-        // Nothing read whole is larger than its image: a damaged size.
-        if ino.size > self.dev.len() {
+        // No directory or symlink is larger than its image: a damaged size.
+        if keep && ino.size > self.dev.len() {
             return Err(invalid(format!("ext4: bad size (inode {})", ino.ino)));
         }
         let mut v = vec![0; ino.size as usize];
@@ -500,6 +512,9 @@ mod tests {
         for size in [0u16, 64, 200, 2048] {
             assert!(open(88, &size.to_le_bytes()).is_err(), "inodes of {size} bytes in 1 KiB blocks");
         }
+        for n in [0u32, 1, 3, 8193] {
+            assert!(open(40, &n.to_le_bytes()).is_err(), "{n} inodes a group");
+        }
         assert!(open(96, &INCOMPAT_64BIT.to_le_bytes()).is_err(), "64bit, with descriptors of 0 bytes");
     }
 
@@ -531,6 +546,20 @@ mod tests {
         assert!(read(1, 1, 0).is_err(), "a child no less deep than its parent");
         assert!(read(0, 6, 0).is_err(), "deeper than ext4 goes");
         assert!(read(0, 0, 0xffff).is_err(), "larger than the image");
+    }
+
+    /// A file may be larger than its image (it has holes), and an EA inode's value isn't
+    /// larger than the inode.
+    #[test]
+    fn sparse_files_read_and_long_ea_values_dont() {
+        let good = fixture();
+        let mut img = good.dev.read_vec(0, good.dev.len() as usize).unwrap();
+        put(&mut img, 4096 + 12 * 256 + 4, &(1u32 << 20).to_le_bytes()); // inode 13, no blocks
+        put(&mut img, 4096 + 13 * 256 + 164, &entry(4, "big", 0, 15, 6)); // inode 15 has 5 bytes
+        let fs = Ext4::open(Arc::new(MemDev(img.into()))).unwrap();
+        let data = fs.read(&fs.inode(13).unwrap()).unwrap();
+        assert!(data.len() == 1 << 20 && data.iter().all(|&b| b == 0));
+        assert!(fs.xattrs(14).is_err());
     }
 
     /// APEX payloads in the SDK image are ext4; their labels come from the build.

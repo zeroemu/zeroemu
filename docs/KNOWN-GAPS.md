@@ -200,7 +200,8 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
 - `execveat` and the other `*at` calls start from a directory descriptor's path when it
   was opened, so one renamed since is looked for by its old name. A `#!` script run by
   descriptor gets its own path as its argument, where Linux gives `/dev/fd/<n>` (and
-  ENOENT if the descriptor is close-on-exec).
+  ENOENT if the descriptor is close-on-exec). A program renamed since it was opened
+  runs, but `/proc/self/exe` still has its old name; one unlinked since doesn't run.
 - BPF programs are loaded and attached but never run, so nothing they would count or
   block happens. A batch read of a hash map can stop anywhere, where Linux stops only
   between buckets (ENOSPC if one doesn't fit). A mapped ring buffer can be grown with

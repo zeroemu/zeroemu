@@ -121,9 +121,9 @@ struct stat { u64 dev, ino; u32 mode, nlink, uid, gid; u64 rdev, pad; i64 size; 
 static u32 mode_of(const char *p) { struct stat st; memset(&st, 0, sizeof st); sys(NR_newfstatat, AT_FDCWD, p, &st, 0); return st.mode & 07777; }
 static i64 size_of(const char *p) { struct stat st; memset(&st, 0, sizeof st); st.size = -1; sys(NR_newfstatat, AT_FDCWD, p, &st, 0); return st.size; }
 
-enum { AS_ROOT = 1, NNP = 2, NO_SETGID = 4, NO_RANDOM = 8, BIG_STACK = 16 };
+enum { AS_ROOT = 1, NNP = 2, NO_SETGID = 4, NO_RANDOM = 8, BIG_STACK = 16, BAD_FLAG_TOO = 32 };
 enum { EXEC, WRITE, TRUNCATE, OPEN_TRUNC, READ_TRUNC, WRITE_UNLINKED, CREATE_TRUNC, WRITE_FAR, CREATE_SGID, SETCAP_NO_ROOT,
-       AT_DIR, AT_FD, AT_FD_NO_FLAG, AT_NOFOLLOW, AT_BAD_FLAG, AT_FD_RENAMED, AT_CWD, AT_PIPE, AT_BAD_ARGV, AT_WIDE_FLAG };
+       AT_DIR, AT_FD, AT_FD_NO_FLAG, AT_NOFOLLOW, AT_BAD_FLAG, AT_FD_RENAMED, AT_CWD, AT_PIPE, AT_BAD_ARGV, AT_WIDE_FLAG, CHMOD_CWD };
 
 // In a child: sets ADDR_NO_RANDOMIZE if NO_RANDOM, an unlimited stack if
 // BIG_STACK, drops to uid and gid 10001 (no capabilities left) unless AS_ROOT,
@@ -149,6 +149,12 @@ static int child(int op, const char *path, int flags) {
             i64 r = sys(NR_execve, path, argv, envp);
             sys(NR_exit_group, 200 + (-r & 0x3f));
         }
+        // In a directory of its own that it can't search.
+        if (op == CHMOD_CWD) {
+            if (sys(NR_chdir, "/tmp") || sys(NR_mkdirat, AT_FDCWD, "/tmp/mine", 0700) || sys(NR_chdir, "/tmp/mine") || sys(NR_fchmodat, AT_FDCWD, "/tmp/mine", 0600)) sys(NR_exit_group, 94);
+            if (sys(NR_fchmodat, AT_FDCWD, ".", 0700) != -EACCES) sys(NR_exit_group, 95);
+            sys(NR_exit_group, sys(NR_fchmodat2, AT_FDCWD, "", 0700, AT_EMPTY_PATH) ? 96 : 0);
+        }
         // execveat: `path` in /tmp/x by a descriptor on the directory, the program
         // by a descriptor on it (AT_EMPTY_PATH, and without it), not following a
         // symbolic link, and with a flag it doesn't have. By a descriptor on it once
@@ -161,7 +167,9 @@ static int child(int op, const char *path, int flags) {
             if (op == AT_DIR) {
                 r = sys(NR_execveat, sys(NR_openat, AT_FDCWD, "/tmp/x", O_RDONLY | O_DIRECTORY), path, argv, envp, 0);
             } else if (op == AT_FD || op == AT_FD_NO_FLAG) {
-                r = sys(NR_execveat, sys(NR_openat, AT_FDCWD, path, O_RDONLY), "", argv, envp, op == AT_FD ? AT_EMPTY_PATH : 0);
+                i64 fd = sys(NR_openat, AT_FDCWD, path, O_RDONLY);
+                if (fd < 0) sys(NR_exit_group, 94);
+                r = sys(NR_execveat, fd, "", argv, envp, op == AT_FD ? AT_EMPTY_PATH : 0);
             } else if (op == AT_FD_RENAMED) {
                 i64 fd = sys(NR_openat, AT_FDCWD, path, O_RDONLY);
                 if (fd < 0 || sys(NR_renameat, AT_FDCWD, path, AT_FDCWD, "/tmp/x/elsewhere") || put(path, "no", 2, 0644)) sys(NR_exit_group, 94);
@@ -171,7 +179,7 @@ static int child(int op, const char *path, int flags) {
                 if (op == AT_PIPE && sys(NR_pipe2, pp, 0)) sys(NR_exit_group, 94);
                 r = sys(NR_execveat, pp[0], "", argv, envp, AT_EMPTY_PATH);
             } else if (op == AT_BAD_ARGV) {
-                r = sys(NR_execveat, AT_FDCWD, path, 8, envp, 1);
+                r = sys(NR_execveat, AT_FDCWD, path, 8, envp, flags & BAD_FLAG_TOO ? 1 : 0);
             } else {
                 r = sys(NR_execveat, AT_FDCWD, path, argv, envp, op == AT_NOFOLLOW ? AT_SYMLINK_NOFOLLOW : op == AT_WIDE_FLAG ? 1L << 32 : 1);
             }
@@ -282,14 +290,19 @@ static int cmain(void) {
     check(helper("/tmp/x/moved", 0755) == 0 && child(AT_FD_RENAMED, "/tmp/x/moved", AS_ROOT) == ROOT, "execveat: a descriptor's own file, though another has its name now");
     check(child(AT_CWD, "/tmp/x", AS_ROOT) == 200 + EACCES, "execveat: the working directory itself is EACCES");
     check(child(AT_PIPE, "/tmp/x", AS_ROOT) == 200 + EACCES, "... and so is a pipe");
-    check(child(AT_BAD_ARGV, "/tmp/x/plain", AS_ROOT) == 200 + EINVAL, "an unknown flag comes before a bad argv");
+    check(child(AT_BAD_ARGV, "/tmp/x/plain", AS_ROOT) == 200 + EFAULT, "a bad argv: EFAULT");
+    check(child(AT_BAD_ARGV, "/tmp/x/plain", AS_ROOT | BAD_FLAG_TOO) == 200 + EINVAL, "... after an unknown flag");
+    check(child(AT_BAD_ARGV, "/tmp/x", AS_ROOT) == 200 + EACCES, "... and after a file that can't be run");
     check(child(AT_WIDE_FLAG, "/tmp/x/plain", AS_ROOT) == ROOT, "only an int's worth of flags counts");
     // A relative interpreter is looked for in the working directory, wherever the script is.
+    struct stat cwd;
     const char rel[] = "#!plain\n";
     check(sys(NR_chdir, "/tmp/x") == 0 && put("/tmp/rel", rel, sizeof rel - 1, 0755) == 0 && run("/tmp/rel", AS_ROOT) == ROOT, "a script's relative interpreter");
     check(sys(NR_fchmodat2, AT_FDCWD, "", 0711, AT_EMPTY_PATH) == 0 && mode_of("/tmp/x") == 0711, "fchmodat2 on the working directory, AT_EMPTY_PATH");
     check(sys(NR_fchmodat2, AT_FDCWD, "", 0755, 0) == -ENOENT && sys(NR_fchmodat2, AT_FDCWD, 0, 0755, 0) == -EFAULT, "... without it ENOENT, and no path at all EFAULT");
     sys(NR_fchmodat2, AT_FDCWD, "/tmp/x", 0755, 0);
+    check(sys(NR_fchownat, AT_FDCWD, 0, 1000, 1000, AT_EMPTY_PATH) < 0 && sys(NR_newfstatat, AT_FDCWD, "/tmp/x", &cwd, 0) == 0 && cwd.uid == 0, "fchownat with no path at all changes nothing");
+    check(child(CHMOD_CWD, "", 0) == 0, "a directory's owner without search permission: chmod by its empty path, not by \".\"");
     sys(NR_chdir, "/");
     check(sys(NR_fchmodat2, AT_FDCWD, "/tmp/x/plain", 0700, AT_SYMLINK_NOFOLLOW) == 0 && mode_of("/tmp/x/plain") == 0700, "fchmodat2 not following a link, on a file");
     check(sys(NR_fchmodat2, AT_FDCWD, "/tmp/x/link", 0755, AT_SYMLINK_NOFOLLOW) == -EOPNOTSUPP && mode_of("/tmp/x/plain") == 0700, "... on a link: EOPNOTSUPP");

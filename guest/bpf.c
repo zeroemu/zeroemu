@@ -187,7 +187,7 @@ int cmain(void) {
     check(batch(24, ba, 0, &akey, bkeys, (void *)8, &n) == -EFAULT && n == 0, "nowhere to put the values: EFAULT, and none counted");
 
     int rb = map_create(27 /* RINGBUF */, 0, 0, 1 << 16);
-    check(rb >= 0 && map_create(27, 0, 0, 3 << 12) == -EINVAL, "a ring buffer, sized as a power of two");
+    check(rb >= 0 && map_create(27, 0, 0, 3 << 14) == -EINVAL, "a ring buffer, sized as a power of two");
     // The consumer's position, on its first page, is the only part that may be written.
     u64 *cons = (u64 *)sys(NR_mmap, 0, 4096, 3 /* PROT_READ|PROT_WRITE */, 1 /* MAP_SHARED */, rb, 0);
     u64 *cons2 = (u64 *)sys(NR_mmap, 0, 4096, 1, 1, rb, 0);

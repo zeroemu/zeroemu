@@ -1844,11 +1844,17 @@ impl Kernel {
         mode & !S_ISGID
     }
 
+    /// The working directory itself: no walk, so no search permission.
+    fn cwd_node(&self, t: &Thread) -> Result<Node, i64> {
+        let cwd = t.proc.cwd.lock().unwrap().clone();
+        self.vfs()?.resolve("/", &cwd, true)
+    }
+
     /// The node a path-or-fd syscall (fchmodat, utimensat…) refers to.
     pub(super) fn target(&self, t: &Thread, dirfd: i64, path: u64, flags: u64) -> Result<Node, i64> {
         let p = if path == 0 { String::new() } else { t.proc.mm().read_cstr(path)? };
-        if p.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd == AT_FDCWD {
-            return self.resolve(t, dirfd, ".", true);
+        if path != 0 && p.is_empty() && flags & AT_EMPTY_PATH != 0 && dirfd == AT_FDCWD {
+            return self.cwd_node(t);
         }
         if p.is_empty() && (path == 0 || flags & AT_EMPTY_PATH != 0) {
             let f = t.files().get(dirfd)?;
@@ -2798,8 +2804,7 @@ impl Kernel {
         let path = t.proc.mm().read_cstr(path)?;
         if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
             if dirfd == AT_FDCWD {
-                let cwd = t.proc.cwd.lock().unwrap().clone();
-                return self.vfs()?.stat(&self.vfs()?.resolve("/", &cwd, true)?);
+                return self.vfs()?.stat(&self.cwd_node(t)?);
             }
             return self.fd_stat(t, dirfd);
         }

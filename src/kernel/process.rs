@@ -321,10 +321,19 @@ impl Kernel {
             let base = if path.starts_with('/') { "/".into() } else { self.dir_path(t, dirfd)? };
             self.walk(t, &base, path, flags & AT_SYMLINK_NOFOLLOW == 0)?
         };
-        if self.vfs.as_deref().ok_or(ENOENT)?.stat(&node)?.mode & S_IFMT == S_IFLNK {
-            return Err(ELOOP);
-        }
+        self.exec_check(t, &node)?;
         Ok(node)
+    }
+
+    /// Whether `t` may run `node`: a regular file, then noexec and the x bits (may_open,
+    /// do_open_execat).
+    fn exec_check(&self, t: &Thread, node: &Node) -> Result<(), i64> {
+        let st = self.vfs.as_deref().ok_or(ENOENT)?.stat(node)?;
+        match st.mode & S_IFMT {
+            S_IFREG => self.may_exec(t, node, &st),
+            S_IFLNK => Err(ELOOP),
+            _ => Err(EACCES),
+        }
     }
 
     /// Loads `path` (an ELF or a `#!` script) into `mm` and builds its stack.
@@ -332,29 +341,23 @@ impl Kernel {
     /// `who`, the thread calling execve, the credentials the program gets and
     /// whether the exec is a secure one. `who` is held to its permissions;
     /// zeroemu's own first program isn't, and runs as root. `file` is what `path` names,
-    /// if that has been found already; a relative script interpreter is looked for in `cwd`.
+    /// if that has been found and checked already; a relative script interpreter is looked for in `cwd`.
     #[allow(clippy::too_many_arguments)]
     pub fn load_program(&self, who: Option<&Thread>, mm: &mut AddressSpace, cwd: &str, path: &str, mut file: Option<Node>, mut argv: Vec<String>, envp: &[String]) -> Result<(CpuState, String, Option<(Creds, super::creds::Exec)>), i64> {
         let vfs = self.vfs.as_deref().ok_or(ENOENT)?;
-        // open_exec: the walk, a regular file, then noexec and the x bits.
-        let open_exec = |base: &str, path: &str, found: Option<Node>| -> Result<Node, i64> {
-            let node = match (found, who) {
-                (Some(n), _) => n,
-                (None, Some(t)) => self.walk(t, base, path, true)?,
-                (None, None) => vfs.resolve(base, path, true)?,
+        // open_exec: the walk, then exec_check.
+        let open_exec = |base: &str, path: &str| -> Result<Node, i64> {
+            let Some(t) = who else {
+                let node = vfs.resolve(base, path, true)?;
+                return if vfs.stat(&node)?.mode & S_IFMT == S_IFREG { Ok(node) } else { Err(EACCES) };
             };
-            let st = vfs.stat(&node)?;
-            if st.mode & S_IFMT != S_IFREG {
-                return Err(EACCES);
-            }
-            if let Some(t) = who {
-                self.may_exec(t, &node, &st)?;
-            }
+            let node = self.walk(t, base, path, true)?;
+            self.exec_check(t, &node)?;
             Ok(node)
         };
         let mut path = path.to_string();
         for _ in 0..4 {
-            let node = open_exec(cwd, &path, file.take())?;
+            let node = file.take().map_or_else(|| open_exec(cwd, &path), Ok)?;
             let opened = vfs.stat(&node)?;
             let size = opened.size;
             let src = vfs.page_source(&node)?;
@@ -381,7 +384,7 @@ impl Kernel {
             let mut interp_range = None;
             let (entry, base) = match &main.interp {
                 Some(interp) => {
-                    let inode = open_exec("/", interp, None)?;
+                    let inode = open_exec("/", interp)?;
                     let (isrc, isize) = (vfs.page_source(&inode)?, vfs.stat(&inode)?.size);
                     let li = elf::load(mm, &isrc, isize, interp, true).map_err(|e| {
                         eprintln!("[zeroemu] exec: {e}");

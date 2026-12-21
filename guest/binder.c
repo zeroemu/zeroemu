@@ -283,6 +283,12 @@ int cmain(void) {
     struct { u32 cmd; u32 handle; u64 cookie; } __attribute__((packed)) gone = { BC_REQUEST_FREEZE_NOTIFICATION, handle, 0xf01 };
     check(bw(mgr, &gone, sizeof gone, 0, 0, 0) == -EINVAL, "a freeze notification for a dead object: EINVAL");
 
+    // The commands before one that fails were carried out, and the driver says so.
+    u32 two[2] = { BC_ENTER_LOOPER, 0x63ff /* no such command */ };
+    struct bwr half = { sizeof two, 0, (u64)two, sizeof rbuf, 0, (u64)rbuf };
+    check(sys(NR_ioctl, mgr, BINDER_WRITE_READ, &half) == -EINVAL && half.wcons == 4 && half.rcons == 0,
+          "an unknown command after a good one: EINVAL, with the good one consumed");
+
     // binderfs says what the driver can do; libbinder won't ask for freeze
     // notifications unless it says so.
     sys(NR_mkdirat, -100, "/tmp/binderfs", 0755);

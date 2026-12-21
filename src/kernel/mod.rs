@@ -72,6 +72,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 pub use files::FdTable;
+pub use hostio::flush as flush_connections;
 use signal::{Actions, SigInfo};
 
 /// Returned by a blocking syscall interrupted by a signal: restarted

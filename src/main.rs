@@ -210,6 +210,7 @@ fn main() -> ExitCode {
         }
     }
     let result = run(args);
+    kernel::flush_connections(std::time::Duration::from_secs(1));
     kernel::trace::flush();
     match result {
         Ok(code) => {

@@ -17,8 +17,8 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
   with Google Play), with emulator 37.1.11 and 37.2.13. The README's supported images
   table lists the rest:
   - Android 17's (`android-37.2` `google_apis_playstore_ps16k`) reaches the home screen
-    and passes `scripts/test-android.sh` and `scripts/test-adb.sh`, and has had no more
-    testing than that.
+    and passes `scripts/test-android.sh`, `scripts/test-adb.sh` and
+    `scripts/test-video.sh`, and has had no more testing than that.
   - Other `arm64-v8a` images are untested, whether their partitions are EROFS or ext4.
     `zeroemu images` says whether zeroemu can read each. One boot of `android-36`
     (Android 16) brought adb up, but its system services never started.
@@ -40,7 +40,9 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
     host's.
 - zeroemu calls a few of the emulator renderer's internal functions by name, so an
   emulator release other than the tested ones (37.1 and 37.2) can break it. 37.3, on
-  Google's preview channel, is untested.
+  Google's preview channel, is untested. One that zeroemu can't find its workaround's
+  functions in says so as it starts: a screenshot or recording of a video may then show
+  old frames, and so may apps that draw video as a texture.
 - There is one display, of the size and density a device is set to (1080x2400 at 420 dpi
   by default). A size or density set inside Android (Settings > Display size, `wm size`,
   `wm density`) is saved in its `/data` and still wins over the device's after an Edit.

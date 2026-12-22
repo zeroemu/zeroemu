@@ -39,6 +39,7 @@ through the runner in `.cargo/config.toml` (`scripts/macos-runner.sh`). After a 
 | `scripts/test-net.py` | Apple Silicon, a signed release build and the guests |
 | `scripts/test-tcp.py` | Apple Silicon, a signed release build and the guests |
 | `scripts/test-controls.sh` | The same as `test-adb.sh`. Uses the window's toolbar, menu bar and shortcuts through a test FIFO, and checks what Android did |
+| `scripts/test-video.sh` | The same as `test-adb.sh`, and `python3`. Plays a numbered clip in H.264, HEVC and VP9 in Google Photos and reads the frames off the display and Android's `screencap` |
 | `scripts/test-devices.sh` | The same as `test-adb.sh`. Checks that named devices keep their own `/data` across boots and that a wipe clears it |
 | `scripts/test-checkpoints.sh` | The same as `test-adb.sh`. Kills zeroemu after writing to `/data`, and checks that the next boot has what the last checkpoint did |
 | `scripts/test-adb.sh` | Apple Silicon, a signed release build, and the SDK with `emulator`, `platform-tools` and the image. Boots Android (its window opens behind yours) and uses real adb against it |

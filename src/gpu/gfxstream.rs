@@ -888,6 +888,11 @@ impl Gfxstream {
         if r != 0 {
             return Err(format!("stream_renderer_init returned {r}"));
         }
+        // SAFETY: init has filled the table in, and nothing else calls the renderer yet.
+        #[cfg(target_os = "macos")]
+        if !lookup(self._lib, "_ZN9gfxstream4host2gl7s_gles2E").is_ok_and(|t| unsafe { super::reattach::install(t) }) {
+            eprintln!("zeroemu: this renderer isn't one zeroemu knows: a screenshot or recording of a video may show old frames");
+        }
         *self.live.write().unwrap_or_else(|p| p.into_inner()) = true;
         #[cfg(target_os = "macos")]
         install_window_ops(self._lib);
@@ -1288,6 +1293,9 @@ impl Gfxstream {
             pipes.res.get(&handle).map(|p| (pipes.own(p, t.ctx_id), p.ctx))
         };
         let Some((own, ctx)) = found else {
+            #[cfg(target_os = "macos")]
+            return ck(self.worker.run(|| super::reattach::uploading(|| call(&[]))));
+            #[cfg(not(target_os = "macos"))]
             return ck(self.worker.run(|| call(&[])));
         };
         let run = || {

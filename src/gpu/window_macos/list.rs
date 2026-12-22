@@ -93,6 +93,7 @@ pub fn choose() -> Option<String> {
     let show = !background();
     let mut timer = std::ptr::null_mut();
     with_pool(|| unsafe {
+        register_in_background();
         let app = msg0(cls("NSApplication"), sel("sharedApplication"));
         msg_i64(app, sel("setActivationPolicy:"), 0);
         set_app_icon(app);

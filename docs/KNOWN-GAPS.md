@@ -185,7 +185,11 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
 
 - An app that speaks the renderer's pipe protocol wrong gets an error, where the renderer
   would abort, but not through a pipe it has attached to two contexts at once, which
-  zeroemu doesn't follow. Android's GL library never does that.
+  zeroemu doesn't follow. A connection string past the first 4 KB of a pipe's pages is
+  refused, though the renderer would take it. Android's GL library does neither.
+- A `/dev/dma_heap` buffer gets its memory as it is touched, so one there isn't room for
+  is a crash on use, where Linux fails the allocation. A mapping of a dma-buf keeps the
+  name it had when it was made in `/proc/<pid>/maps`.
 - Guest GLES reaches the renderer over virtio-gpu's pipe, not its shared-memory ring:
   gfxstream's guest library picks the pipe for the emulator's own EGL. Each GL call that
   waits for an answer is a round trip through zeroemu (a few hundred a second while an
@@ -207,9 +211,9 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
   runs, but `/proc/self/exe` still has its old name; one unlinked since doesn't run.
 - BPF programs are loaded and attached but never run, so nothing they would count or
   block happens. A batch read of a hash map can stop anywhere, where Linux stops only
-  between buckets (ENOSPC if one doesn't fit). A mapped ring buffer can be grown with
-  `mremap`, and doesn't keep its map's id once every descriptor is closed. Android 17's netd checks its socket option programs when it starts, so
-  zeroemu answers their option as they would (a flag on TCP sockets); ring buffers map
-  but stay empty.
+  between buckets (ENOSPC if one doesn't fit). A mapped ring buffer doesn't keep its
+  map's id once every descriptor is closed. Android 17's netd checks its socket option
+  programs when it starts, so zeroemu answers their option as they would (a flag on TCP
+  sockets); ring buffers map but stay empty.
 - No process is ever frozen: BINDER_FREEZE does nothing, so a freeze notification only
   ever says a process is running.

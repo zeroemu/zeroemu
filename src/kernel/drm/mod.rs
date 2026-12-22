@@ -71,6 +71,7 @@ const EXEC_FENCE_OUT: u32 = 0x02;
 const EXEC_RING: u32 = 0x04;
 pub const O_CLOEXEC_FLAG: u32 = 0x80000;
 pub const O_ACCMODE_FLAGS: u32 = 3;
+const DRM_RDWR: u32 = 2;
 
 /// What an ioctl may do to the caller's memory and file table.
 pub trait Io {
@@ -781,10 +782,12 @@ impl Gems {
         (handle, gem)
     }
 
-    /// The handle's dma-buf, made if its buffer has none.
-    fn export(&mut self, handle: u32, access: u32) -> Result<DmaBuf, i64> {
+    /// The handle's dma-buf, made if its buffer has none, and whether this is the first
+    /// export or import of the handle.
+    fn export(&mut self, handle: u32, access: u32) -> Result<(DmaBuf, bool), i64> {
         let gem = self.map.get(&handle).ok_or(ENOENT)?;
-        Ok(self.prime.entry(handle).or_insert_with(|| DmaBuf::of_gem(gem, access)).clone())
+        let new = !self.prime.contains_key(&handle);
+        Ok((self.prime.entry(handle).or_insert_with(|| DmaBuf::of_gem(gem, access)).clone(), new))
     }
 
     /// The handle's object and dma-buf, for the caller to drop without this locked: the
@@ -1158,18 +1161,23 @@ fn gem_close(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     // Read under `attaching`: one read before could be 0 for a buffer made before
     // CONTEXT_INIT that an execbuffer then attached to the new context, and detach nothing.
     let ctx = o.st.lock().unwrap().ctx;
-    let gone = o.gems.lock().unwrap().remove(ru32(&b, 0));
-    if let Some((gem, _)) = &gone {
-        gem.res.detach(ctx);
-    }
+    let gone = o.gems.lock().unwrap().remove(ru32(&b, 0)).ok_or(EINVAL)?;
+    gone.0.res.detach(ctx);
     Ok(0)
 }
 
 fn prime_handle_to_fd(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let mut b = io.read_mem(arg, 12)?;
-    let flags = ru32(&b, 4);
-    let dma = o.gems.lock().unwrap().export(ru32(&b, 0), flags & O_ACCMODE_FLAGS)?;
-    let fd = io.add_dma(dma, flags & O_CLOEXEC_FLAG != 0)?;
+    let (handle, flags) = (ru32(&b, 0), ru32(&b, 4));
+    if flags & !(O_CLOEXEC_FLAG | DRM_RDWR) != 0 {
+        return Err(EINVAL);
+    }
+    let (dma, new) = o.gems.lock().unwrap().export(handle, flags & O_ACCMODE_FLAGS)?;
+    let fd = io.add_dma(dma, flags & O_CLOEXEC_FLAG != 0).inspect_err(|_| {
+        // No descriptor, no export: the next one sets the access mode.
+        let undone = new.then(|| o.gems.lock().unwrap().prime.remove(&handle));
+        drop(undone);
+    })?;
     wu32(&mut b, 8, fd as u32);
     store(io, arg, &b)?;
     Ok(0)

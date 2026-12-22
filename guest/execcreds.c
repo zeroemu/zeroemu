@@ -25,6 +25,7 @@ typedef unsigned int u32;
 #define NR_ftruncate 46
 #define NR_fchmodat 53
 #define NR_fchownat 54
+#define NR_linkat 37
 #define NR_openat 56
 #define NR_close 57
 #define NR_write 64
@@ -301,7 +302,10 @@ static int cmain(void) {
     check(sys(NR_fchmodat2, AT_FDCWD, "", 0711, AT_EMPTY_PATH) == 0 && mode_of("/tmp/x") == 0711, "fchmodat2 on the working directory, AT_EMPTY_PATH");
     check(sys(NR_fchmodat2, AT_FDCWD, "", 0755, 0) == -ENOENT && sys(NR_fchmodat2, AT_FDCWD, 0, 0755, 0) == -EFAULT, "... without it ENOENT, and no path at all EFAULT");
     sys(NR_fchmodat2, AT_FDCWD, "/tmp/x", 0755, 0);
-    check(sys(NR_fchownat, AT_FDCWD, 0, 1000, 1000, AT_EMPTY_PATH) < 0 && sys(NR_newfstatat, AT_FDCWD, "/tmp/x", &cwd, 0) == 0 && cwd.uid == 0, "fchownat with no path at all changes nothing");
+    i64 plain = sys(NR_openat, AT_FDCWD, "/tmp/x/plain", O_RDONLY);
+    check(sys(NR_fchownat, plain, 0, 0, 0, AT_EMPTY_PATH) == -EFAULT && sys(NR_linkat, plain, 0, AT_FDCWD, "/tmp/x/linked", AT_EMPTY_PATH) == -EFAULT, "fchownat and linkat with a descriptor and no path at all: EFAULT");
+    sys(NR_close, plain);
+    check(sys(NR_fchownat, AT_FDCWD, 0, 1000, 1000, AT_EMPTY_PATH) == -EFAULT && sys(NR_newfstatat, AT_FDCWD, "/tmp/x", &cwd, 0) == 0 && cwd.uid == 0, "fchownat with no path at all changes nothing");
     check(child(CHMOD_CWD, "", 0) == 0, "a directory's owner without search permission: chmod by its empty path, not by \".\"");
     sys(NR_chdir, "/");
     check(sys(NR_fchmodat2, AT_FDCWD, "/tmp/x/plain", 0700, AT_SYMLINK_NOFOLLOW) == 0 && mode_of("/tmp/x/plain") == 0700, "fchmodat2 not following a link, on a file");

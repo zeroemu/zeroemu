@@ -19,6 +19,7 @@ typedef unsigned int u32;
 #define NR_exit_group 94
 #define NR_clone 220
 #define NR_mmap 222
+#define EFAULT 14
 #define NR_wait4 260
 
 static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
@@ -288,6 +289,13 @@ int cmain(void) {
     struct bwr half = { sizeof two, 0, (u64)two, sizeof rbuf, 0, (u64)rbuf };
     check(sys(NR_ioctl, mgr, BINDER_WRITE_READ, &half) == -EINVAL && half.wcons == 4 && half.rcons == 0,
           "an unknown command after a good one: EINVAL, with the good one consumed");
+    // All of the argument is copied back, so one whose end can't be written is EFAULT.
+    char *pair = (char *)sys(NR_mmap, 0, 0x8000, 3, 0x22 /* MAP_PRIVATE|MAP_ANONYMOUS */, -1, 0);
+    struct bwr *split = (struct bwr *)(pair + 0x4000 - 40);
+    *split = half;
+    split->wcons = 0;
+    sys(226 /* mprotect */, pair + 0x4000, 0x4000, 1);
+    check(sys(NR_ioctl, mgr, BINDER_WRITE_READ, split) == -EFAULT, "... and an argument with a read-only end: EFAULT");
 
     // binderfs says what the driver can do; libbinder won't ask for freeze
     // notifications unless it says so.

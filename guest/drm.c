@@ -17,6 +17,7 @@ typedef unsigned char u8;
 #define NR_exit_group 94
 #define NR_munmap 215
 #define NR_mmap 222
+#define NR_prlimit64 261
 #define NR_openat 56
 
 #define AT_FDCWD (-100)
@@ -218,6 +219,21 @@ int cmain(void) {
           "exporting it again with DRM_RDWR gives the same dma-buf, no more writable");
     memset(buf, 0, 12);
     w32(buf, 0, hhandle);
+    w32(buf, 4, 1 /* O_WRONLY */);
+    check(xioctl(rd, ioc(3, 'd', 0x2d, 12), buf) == -EINVAL, "PRIME handle to fd with another flag: EINVAL");
+    {
+        // At the descriptor limit: EMFILE, and no export for the next one to be held to.
+        u64 lim[2], none[2] = {0, 0};
+        check(sys(NR_prlimit64, 0, 7 /* RLIMIT_NOFILE */, 0, lim) == 0, "the descriptor limit");
+        none[1] = lim[1];
+        sys(NR_prlimit64, 0, 7, none, 0);
+        memset(buf, 0, 12);
+        w32(buf, 0, hhandle);
+        check(xioctl(rd, ioc(3, 'd', 0x2d, 12), buf) == -24, "PRIME handle to fd with no descriptor left: EMFILE");
+        sys(NR_prlimit64, 0, 7, lim, 0);
+    }
+    memset(buf, 0, 12);
+    w32(buf, 0, hhandle);
     w32(buf, 4, 2 /* DRM_RDWR */);
     check(xioctl(rd, ioc(3, 'd', 0x2d, 12), buf) == 0, "PRIME handle to fd");
     int dma = (int)r32(buf, 8);
@@ -244,6 +260,7 @@ int cmain(void) {
         memset(buf, 0, 8);
         w32(buf, 0, first);
         check(xioctl(card, ioc(3, 'd', 0x09, 8), buf) == 0, "GEM_CLOSE an import");
+        check(xioctl(card, ioc(3, 'd', 0x09, 8), buf) == -EINVAL, "and again: EINVAL");
         memset(buf, 0, 12);
         w32(buf, 0, first);
         check(xioctl(card, ioc(3, 'd', 0x2d, 12), buf) == -2, "one close ends every import of it: ENOENT");

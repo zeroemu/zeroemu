@@ -133,10 +133,8 @@ impl Kernel {
         // be made writable later. A noexec mount's files can't be mapped executable.
         let mut max_prot = PROT_ALL;
         if flags & MAP_ANONYMOUS == 0 && super::perm::enforcing() {
-            let (rw, noexec) = match self.fd_map_rights(t, fd) {
-                Ok(x) => x,
-                Err(e) => return -e,
-            };
+            let Some(f) = &file else { return -EBADF };
+            let (rw, noexec) = self.map_rights(f);
             let shared = flags & MAP_SHARED != 0;
             if let Some((readable, writable)) = rw {
                 if shared && prot & PROT_WRITE != 0 && !writable {
@@ -156,9 +154,7 @@ impl Kernel {
                 max_prot &= !PROT_EXEC;
             }
         }
-        if flags & MAP_ANONYMOUS == 0
-            && let Ok(f) = t.files().get(fd)
-        {
+        if let Some(f) = &file {
             let mapped = match &f.kind {
                 super::files::Kind::Drm(d) => Some(d.mmap(offset, len)),
                 super::files::Kind::DmaBuf(b) => Some(b.mmap(offset, len, flags & MAP_SHARED != 0)),
@@ -177,11 +173,16 @@ impl Kernel {
                     Ok(b) => b,
                     Err(e) => return -e,
                 };
-                let name = super::files::file_name(&f);
+                let name = super::files::file_name(f);
+                // Drivers map all there is at once (VM_DONTEXPAND); ashmem's is a tmpfs file.
+                let fixed_size = !matches!(f.kind, super::files::Kind::Ashmem(_));
                 let mut mm = t.proc.mm();
                 return match mm.map(place, len, prot & !PROT_IGNORED, backing) {
                     Ok(a) => {
                         mm.set_name(a, len, &name);
+                        if fixed_size {
+                            mm.dont_expand(a, len);
+                        }
                         if max_prot != PROT_ALL {
                             mm.limit_prot(a, len, max_prot);
                         }
@@ -207,7 +208,7 @@ impl Kernel {
             match super::files::shared_object(f) {
                 Some(obj) if shared => Backing::Shared { obj, offset },
                 // Private mappings, and read-only image files, share pages until written.
-                _ => match self.fd_page_source(t, fd) {
+                _ => match self.page_source(f) {
                     Ok(src) => Backing::File { src, offset },
                     Err(e) => return -e,
                 },

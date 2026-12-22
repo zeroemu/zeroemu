@@ -869,6 +869,8 @@ pub struct Vma {
     pub max_prot: u32,
     pub backing: Backing,
     pub on_fork: OnFork,
+    /// VM_DONTEXPAND: mremap can't make it longer than the driver mapped it.
+    pub dont_expand: bool,
     /// Shown in /proc/<pid>/maps (a file path, "[stack]", …).
     pub name: Option<Arc<str>>,
     /// The userfaultfd that supplies this mapping's missing pages.
@@ -1207,7 +1209,7 @@ impl AddressSpace {
                 if h != 0 && self.is_free(h, h.saturating_add(len)) { h } else { self.gap(len)? }
             }
         };
-        self.vmas.insert(start, Vma { end: start + len, prot, max_prot: PROT_ALL, backing, on_fork: OnFork::Copy, name: None, uffd: None, writer: None });
+        self.vmas.insert(start, Vma { end: start + len, prot, max_prot: PROT_ALL, backing, on_fork: OnFork::Copy, dont_expand: false, name: None, uffd: None, writer: None });
         Ok(start)
     }
 
@@ -1236,6 +1238,14 @@ impl AddressSpace {
         self.merge(start, end);
     }
 
+    /// Keeps mremap from growing the mapping made at `start` (see `Vma::dont_expand`).
+    pub fn dont_expand(&mut self, start: u64, len: u64) {
+        let end = start.saturating_add(self.up(len));
+        for (_, v) in self.vmas.range_mut(start..end) {
+            v.dont_expand = true;
+        }
+    }
+
     /// Labels the mappings in [start, start+len) for /proc/<pid>/maps.
     pub fn set_name(&mut self, start: u64, len: u64, name: &str) {
         let end = start.saturating_add(self.up(len));
@@ -1258,6 +1268,7 @@ impl AddressSpace {
                 && a.prot == b.prot
                 && a.max_prot == b.max_prot
                 && a.on_fork == b.on_fork
+                && a.dont_expand == b.dont_expand
                 && a.name == b.name
                 && a.writer.is_some() == b.writer.is_some()
                 && match (a.uffd(), b.uffd()) {
@@ -1598,8 +1609,11 @@ impl AddressSpace {
         if dont_unmap && (old_len != new_len || !matches!(vma.backing, Backing::Anon)) {
             return Err(EINVAL);
         }
+        if new_len > old_len && vma.dont_expand {
+            return Err(EFAULT);
+        }
         // The moved mapping keeps its hold on a memfd; if this fails, the copy is dropped.
-        let (prot, max_prot, on_fork, mut backing, vma_name, writer) = (vma.prot, vma.max_prot, vma.on_fork, vma.backing.clone(), vma.name.clone(), vma.writer.clone());
+        let (prot, max_prot, on_fork, dont_expand, mut backing, vma_name, writer) = (vma.prot, vma.max_prot, vma.on_fork, vma.dont_expand, vma.backing.clone(), vma.name.clone(), vma.writer.clone());
         if !dont_unmap && fixed.is_none() && new_len <= old_len {
             self.unmap(old + new_len, old_len - new_len)?;
             return Ok(old);
@@ -1650,7 +1664,7 @@ impl AddressSpace {
         if !dont_unmap {
             self.unmap(old, old_len)?;
         }
-        self.vmas.insert(dst, Vma { end: dst + new_len, prot, max_prot, backing, on_fork, name: vma_name, uffd: None, writer });
+        self.vmas.insert(dst, Vma { end: dst + new_len, prot, max_prot, backing, on_fork, dont_expand, name: vma_name, uffd: None, writer });
         for (off, e) in moves {
             // These exist now, so this can't fail, and it can't use up anything.
             let slot = walk(&self.phys, owner, &mut self.tables, self.root.root, 0, dst + off, true)?.unwrap();

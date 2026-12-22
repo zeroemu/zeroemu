@@ -1183,9 +1183,10 @@ impl Kernel {
                     // The commands before it were carried out, and the caller is told how
                     // far that was; nothing was read (binder_ioctl_write_read).
                     drop(held.take());
-                    let mut mm = t.proc.mm();
-                    mm.write_u64(arg + 8, consumed)?;
-                    mm.write_u64(arg + 32, 0)?;
+                    let mut out = bwr.clone();
+                    out[8..16].copy_from_slice(&consumed.to_le_bytes());
+                    out[32..40].fill(0);
+                    t.proc.mm().write(arg, &out)?;
                     return Err(e);
                 }
                 off += 4 + size;

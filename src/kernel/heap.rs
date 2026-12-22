@@ -114,6 +114,10 @@ impl Pages {
         if offset.checked_add(len).is_none_or(|end| end > self.size) {
             return Err(EINVAL);
         }
+        // It maps page by page, and remap_pfn_range takes only the whole of a private mapping.
+        if !shared && len > crate::mm::program_page_size() {
+            return Err(EINVAL);
+        }
         let obj = self.obj.clone();
         Ok(if shared { Backing::Shared { obj, offset } } else { Backing::File { src: obj, offset } })
     }

@@ -19,8 +19,6 @@ const EXTENTS_FL: u32 = 0x80000;
 const INLINE_DATA_FL: u32 = 0x1000_0000;
 const EXTENT_MAGIC: u16 = 0xf30a;
 const XATTR_MAGIC: u32 = 0xea02_0000;
-/// EXT4_XATTR_SIZE_MAX.
-const XATTR_SIZE_MAX: usize = 1 << 24;
 /// Name prefixes by EXT4_XATTR_INDEX_* that Linux exposes.
 const XATTR_PREFIXES: [&str; 11] = ["", "user.", "system.posix_acl_access", "system.posix_acl_default", "trusted.", "", "security.", "", "", "", "gnu."];
 
@@ -173,7 +171,8 @@ impl Ext4 {
     }
 
     /// struct ext4_xattr_entry records from `first` up to a zero word;
-    /// values sit at offsets into `area`, or in an EA inode.
+    /// values sit at offsets into `area`. One in an inode of its own is refused: only an
+    /// image with the ea_inode feature has those, which `open` refuses.
     fn parse_xattrs(&self, area: &[u8], first: usize, ino: u64, out: &mut Vec<(String, Vec<u8>)>) -> io::Result<()> {
         let bad = || invalid(format!("ext4: corrupt xattrs (inode {ino})"));
         let mut p = first;
@@ -182,13 +181,7 @@ impl Ext4 {
             let (nlen, index, voff, inum, vsize) = (e[0] as usize, e[1], le16(e, 2) as usize, le32(e, 4) as u64, le32(e, 8) as usize);
             let name = area.get(p + 16..p + 16 + nlen).ok_or_else(bad)?;
             let value = if inum != 0 {
-                let ea = self.inode(inum)?;
-                if vsize as u64 > ea.size || vsize > XATTR_SIZE_MAX {
-                    return Err(bad());
-                }
-                let mut v = vec![0; vsize];
-                self.read_range(&ea, 0, &mut v)?;
-                v
+                return Err(bad());
             } else {
                 area.get(voff..voff + vsize).ok_or_else(bad)?.to_vec()
             };
@@ -207,8 +200,9 @@ impl Ext4 {
         if keep && let Some(d) = self.meta.lock().unwrap().get(&ino.ino) {
             return Ok(d.clone());
         }
-        // No directory or symlink is larger than its image: a damaged size.
-        if keep && ino.size > self.dev.len() {
+        // No directory is larger than its image, nor a symlink than a block: a damaged size.
+        let most = if ino.mode & 0o170000 == 0o120000 { self.bs } else { self.dev.len() };
+        if keep && ino.size > most {
             return Err(invalid(format!("ext4: bad size (inode {})", ino.ino)));
         }
         let mut v = vec![0; ino.size as usize];
@@ -266,6 +260,10 @@ impl Ext4 {
             self.indirect_runs(&ino.block, ino.size.div_ceil(self.bs), &mut runs)?;
         }
         runs.sort_unstable();
+        // read_range finds where to start by where runs end, which must be in order too.
+        if runs.windows(2).any(|r| r[0].0 + r[0].2 > r[1].0) {
+            return Err(invalid(format!("ext4: overlapping extents (inode {})", ino.ino)));
+        }
         let runs: Arc<[Run]> = runs.into();
         let mut kept = self.maps.lock().unwrap();
         if kept.values().map(|r| r.len()).sum::<usize>() + runs.len() > RUNS_KEPT {
@@ -428,8 +426,8 @@ mod tests {
     }
 
     /// 1 KiB blocks, 256-byte inodes in a table at block 4. Inode 12 has an
-    /// in-inode label and an xattr block (block 9); 13 has none; 14 keeps its
-    /// value in EA inode 15, whose data is block 10.
+    /// in-inode label and an xattr block (block 9); 13 has none; 14 has one whose
+    /// value is said to be in inode 15, whose data is block 10.
     fn fixture() -> Arc<Ext4> {
         let mut img = vec![0u8; 12 * 1024];
         let sb = 1024;
@@ -461,7 +459,7 @@ mod tests {
         put(&mut img, blk + 32 + e1.len(), &entry(7, "data", 1012, 0, 0)); // system.data: hidden
         put(&mut img, blk + 1000, b"text/plain");
         inode(&mut img, 13);
-        // Inode 14: trusted.big lives in EA inode 15 (block map, one block).
+        // Inode 14: trusted.big names inode 15, a file (block map, one block).
         let at = inode(&mut img, 14);
         put(&mut img, at + 160, &XATTR_MAGIC.to_le_bytes());
         put(&mut img, at + 164, &entry(4, "big", 0, 15, 5));
@@ -473,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn xattrs_in_inode_block_and_ea_inode() {
+    fn xattrs_in_inode_and_block() {
         let fs = fixture();
         let attrs = fs.xattrs(12).unwrap();
         let names: Vec<&str> = attrs.iter().map(|(n, _)| n.as_str()).collect();
@@ -482,7 +480,7 @@ mod tests {
         assert_eq!(fs.getxattr(12, "user.mime_type").unwrap(), b"text/plain");
         assert_eq!(fs.getxattr(12, "system.data"), Err(ENODATA));
         assert_eq!(fs.listxattr(13).unwrap(), Vec::<String>::new());
-        assert_eq!(fs.getxattr(14, "trusted.big").unwrap(), b"hello");
+        assert!(fs.xattrs(14).is_err(), "a file's contents are no attribute");
         assert_eq!(fs.setxattr(12, "user.x", b"", 0), Err(EROFS));
     }
 
@@ -548,18 +546,42 @@ mod tests {
         assert!(read(0, 0, 0xffff).is_err(), "larger than the image");
     }
 
-    /// A file may be larger than its image (it has holes), and an EA inode's value isn't
-    /// larger than the inode.
+    /// A file may be larger than its image (it has holes), but a symlink no longer than a
+    /// block.
     #[test]
-    fn sparse_files_read_and_long_ea_values_dont() {
+    fn sparse_files_read_and_long_symlinks_dont() {
         let good = fixture();
         let mut img = good.dev.read_vec(0, good.dev.len() as usize).unwrap();
         put(&mut img, 4096 + 12 * 256 + 4, &(1u32 << 20).to_le_bytes()); // inode 13, no blocks
-        put(&mut img, 4096 + 13 * 256 + 164, &entry(4, "big", 0, 15, 6)); // inode 15 has 5 bytes
+        put(&mut img, 4096 + 13 * 256, &0o120777u16.to_le_bytes()); // inode 14, within the image
+        put(&mut img, 4096 + 13 * 256 + 4, &1025u32.to_le_bytes());
         let fs = Ext4::open(Arc::new(MemDev(img.into()))).unwrap();
         let data = fs.read(&fs.inode(13).unwrap()).unwrap();
         assert!(data.len() == 1 << 20 && data.iter().all(|&b| b == 0));
-        assert!(fs.xattrs(14).is_err());
+        assert!(fs.read(&fs.inode(14).unwrap()).is_err());
+    }
+
+    /// Extents that overlap are an error, not a panic: a read past the end of a short one
+    /// inside two longer ones started at the first of them.
+    #[test]
+    fn overlapping_extents_are_an_error() {
+        let good = fixture();
+        let read = |extents: &[(u32, u16)]| {
+            let mut img = good.dev.read_vec(0, good.dev.len() as usize).unwrap();
+            let at = 4096 + 12 * 256; // inode 13
+            put(&mut img, at + 4, &(8 * 1024u32).to_le_bytes());
+            put(&mut img, at + 32, &EXTENTS_FL.to_le_bytes());
+            put(&mut img, at + 40, &EXTENT_MAGIC.to_le_bytes());
+            put(&mut img, at + 42, &(extents.len() as u16).to_le_bytes());
+            for (i, (logical, len)) in extents.iter().enumerate() {
+                put(&mut img, at + 52 + i * 12, &logical.to_le_bytes());
+                put(&mut img, at + 56 + i * 12, &len.to_le_bytes());
+            }
+            let fs = Ext4::open(Arc::new(MemDev(img.into()))).unwrap();
+            fs.read_range(&fs.inode(13).unwrap(), 5 * 1024, &mut [0; 1024])
+        };
+        assert_eq!(read(&[(0, 2), (2, 1), (3, 5)]).unwrap(), 1024);
+        assert!(read(&[(0, 8), (1, 7), (2, 1)]).is_err());
     }
 
     /// APEX payloads in the SDK image are ext4; their labels come from the build.

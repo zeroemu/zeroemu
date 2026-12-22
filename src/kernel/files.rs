@@ -2082,6 +2082,9 @@ impl Kernel {
                 Ok(0)
             }
             linkat => {
+                if a[1] == 0 {
+                    return Err(EFAULT);
+                }
                 let old = self.target(t, int(a[0]), a[1], a[4] ^ AT_SYMLINK_NOFOLLOW)?; // no-follow by default
                 let path = t.proc.mm().read_cstr(a[3])?;
                 let (dir, name) = self.parent(t, int(a[2]), &path)?;
@@ -2239,6 +2242,9 @@ impl Kernel {
                 Ok(0)
             }
             fchownat => {
+                if a[1] == 0 {
+                    return Err(EFAULT);
+                }
                 let node = self.target(t, int(a[0]), a[1], a[4])?;
                 self.chown(t, &node, a[2] as u32, a[3] as u32)?;
                 inotify::notify(&node.path, inotify::IN_ATTRIB, 0);
@@ -2357,8 +2363,7 @@ impl Kernel {
     /// For mmap: whether the descriptor is open for reading and for writing (None
     /// for kinds open() didn't make, which carry no access mode), and whether its
     /// file is on a noexec mount.
-    pub(super) fn fd_map_rights(&self, t: &Thread, fd: i64) -> Result<(Option<(bool, bool)>, bool), i64> {
-        let f = t.files().get(fd)?;
+    pub(super) fn map_rights(&self, f: &File) -> (Option<(bool, bool)>, bool) {
         let rw = match &f.kind {
             Kind::Mem(m) => Some((m.readable, m.writable)),
             _ => f.opened_for.get().map(|&a| (a == 0 || a == O_RDWR, a == O_WRONLY || a == O_RDWR)),
@@ -2369,7 +2374,7 @@ impl Kernel {
             _ => None,
         };
         let noexec = node.is_some_and(|n| self.vfs().is_ok_and(|v| v.mount_flags(&n) & crate::vfs::MS_NOEXEC != 0));
-        Ok((rw, noexec))
+        (rw, noexec)
     }
 
     /// fcntl's F_GET_SEALS and F_ADD_SEALS (memfd_fcntl in mm/memfd.c). Only tmpfs
@@ -2414,8 +2419,7 @@ impl Kernel {
     }
 
     /// Where a private mapping of the regular file behind `fd` gets its pages.
-    pub(super) fn fd_page_source(&self, t: &Thread, fd: i64) -> Result<Arc<dyn crate::pagecache::PageSource>, i64> {
-        let f = t.files().get(fd)?;
+    pub(super) fn page_source(&self, f: &File) -> Result<Arc<dyn crate::pagecache::PageSource>, i64> {
         if let Kind::Mem(m) = &f.kind {
             return Ok(m.file.obj.clone());
         }

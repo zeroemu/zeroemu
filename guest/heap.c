@@ -17,6 +17,7 @@ typedef unsigned int u32;
 #define NR_fstat 80
 #define NR_exit_group 94
 #define NR_munmap 215
+#define NR_mremap 216
 #define NR_mmap 222
 
 #define ENOMEM 12
@@ -113,10 +114,12 @@ int cmain(void) {
     check(zero, "it starts as zeros");
     a[2 * PAGE + 5] = 42;
     check(b[5] == 42, "both mappings share the pages");
-    char *p = (char *)map(fd, size, 3, 2 /* MAP_PRIVATE */, 0);
-    check((i64)p > 0 && p[2 * PAGE + 5] == 42, "a private mapping sees them");
-    p[2 * PAGE + 5] = 7;
-    check(b[5] == 42 && p[2 * PAGE + 5] == 7, "and keeps its writes to itself");
+    char *p = (char *)map(fd, PAGE, 3, 2 /* MAP_PRIVATE */, 2 * PAGE);
+    check((i64)p > 0 && p[5] == 42, "a private mapping of a page sees it");
+    p[5] = 7;
+    check(b[5] == 42 && p[5] == 7, "and keeps its writes to itself");
+    check(map(fd, size, 3, 2, 0) == -EINVAL, "a private mapping of more: EINVAL");
+    check(sys(NR_mremap, b, PAGE, 2 * PAGE, 1 /* MREMAP_MAYMOVE */, 0) == -EFAULT, "mremap can't grow a mapping past the buffer: EFAULT");
     check(map(fd, size + PAGE, 3, 1, 0) == -EINVAL && map(fd, PAGE, 3, 1, 3 * PAGE) == -EINVAL, "no mapping past the end: EINVAL");
     check(sys(NR_read, fd, st, 8) == -EINVAL && sys(NR_write, fd, st, 8) == -EINVAL && sys(NR_read, heap, st, 8) == -EINVAL && sys(NR_write, heap, st, 8) == -9,
           "a buffer has no read or write: EINVAL, as a heap has no read; written, a read-only heap is EBADF first");

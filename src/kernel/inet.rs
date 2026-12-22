@@ -22,7 +22,7 @@ use super::files::{File, Kind};
 use super::hostio::{self, Io, Link};
 use super::unix::{SockOpts, deadline, sockopt_bytes, wait_or_give_up};
 use super::wait::EVENTS;
-use super::{Kernel, Thread, dns, net};
+use super::{Kernel, Thread, bpf, dns, net};
 use crate::arch::Sysno;
 use crate::errno::*;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -77,6 +77,8 @@ const SO_ACCEPTCONN: u64 = 30;
 const SO_SNDBUFFORCE: u64 = 32;
 const SO_RCVBUFFORCE: u64 = 33;
 const SO_PROTOCOL: u64 = 38;
+/// The option Android's netd getsockopt program answers (see inet_getsockopt).
+const SO_NETD_STORAGE: u64 = 0xad0_1d01;
 const SO_DOMAIN: u64 = 39;
 const SO_COOKIE: u64 = 57;
 const SO_ZEROCOPY: u64 = 60;
@@ -176,6 +178,10 @@ struct State {
     /// connected, if it is. Connected, the host tells of a closed port.
     host_udp: Option<Arc<UdpSocket>>,
     host_peer: Option<SocketAddr>,
+    /// The flag netd's programs keep in a socket's BPF storage (byte 0x94), which they
+    /// read and write as the TCP option SO_NETD_STORAGE: set for a TCP socket when it's
+    /// made, and an accepted one's copied from its listener (the map's BPF_F_CLONE).
+    netd_flag: bool,
 }
 
 pub struct Inet {
@@ -1173,7 +1179,8 @@ impl Kernel {
             (_, SOCK_STREAM | SOCK_DGRAM, _) => return Err(EPROTONOSUPPORT),
             _ => return Err(ESOCKTNOSUPPORT),
         };
-        let sock = Inet { family: a[0], ty, proto, key: hostio::fresh_key(), st: Mutex::default() };
+        let st = State { netd_flag: ty == SOCK_STREAM && proto == IPPROTO_TCP, ..State::default() };
+        let sock = Inet { family: a[0], ty, proto, key: hostio::fresh_key(), st: Mutex::new(st) };
         let file = File::new(Kind::Inet(Arc::new(sock)), (a[1] & SOCK_NONBLOCK) as u32);
         t.files().alloc(file, a[1] & SOCK_CLOEXEC != 0, 0)
     }
@@ -1468,7 +1475,8 @@ impl Kernel {
         }
         let place = UNACCEPTED.take(uid).ok_or(ECONNREFUSED)?;
         let (opts, stored) = (l.opts.clone(), l.stored.clone());
-        let server = State { opts, stored, local: Some(here), peer: Some(name), phase: Phase::Connected, io: Some(theirs), unaccepted: Some(place), ..State::default() };
+        let netd_flag = l.netd_flag;
+        let server = State { opts, stored, local: Some(here), peer: Some(name), phase: Phase::Connected, io: Some(theirs), unaccepted: Some(place), netd_flag, ..State::default() };
         l.backlog.push_back(Arc::new(Inet { family: listener.family, ty: s.ty, proto: s.proto, key: server_key, st: Mutex::new(server) }));
         drop(l);
         EVENTS.bump_key(listener.key);
@@ -1713,6 +1721,30 @@ impl Kernel {
         if s.raw() && level != SOL_SOCKET {
             return self.iptables_get(t, s, level, name, val, len);
         }
+        // Android 17's netd attaches a getsockopt program (netd.o's getsockopt/prog)
+        // to the root cgroup. It answers this option, which no kernel has, with a u64
+        // kept in the socket's BPF storage and then cleared, and with EINVAL if there's
+        // no room for one; netd checks both when it starts. The storage is only written
+        // by programs, which never run here, so it is always 0.
+        if level == SOL_SOCKET && name == SO_NETD_STORAGE && bpf::cgroup_hooked(bpf::CGROUP_GETSOCKOPT) {
+            if len < 8 {
+                return Err(EINVAL);
+            }
+            let mut mm = t.proc.mm();
+            mm.write(val, &0u64.to_le_bytes())?;
+            mm.write_u32(lenp, 8)?;
+            return Ok(0);
+        }
+        if self.netd_flag_access(t, s, level, name, bpf::CGROUP_GETSOCKOPT)? {
+            if len < 1 {
+                return Err(EINVAL);
+            }
+            let flag = s.st.lock().unwrap().netd_flag;
+            let mut mm = t.proc.mm();
+            mm.write(val, &[flag as u8])?;
+            mm.write_u32(lenp, 1)?;
+            return Ok(0);
+        }
         let value = s.get_option(level, name)?;
         let n = len.min(value.len());
         let mut mm = t.proc.mm();
@@ -1731,8 +1763,34 @@ impl Kernel {
             return Err(EPERM);
         }
         let v = sockopt_bytes(t, val, a[4])?;
+        if self.netd_flag_access(t, s, level, name, bpf::CGROUP_SETSOCKOPT)? {
+            let on = *v.first().ok_or(EINVAL)? != 0;
+            let mut st = s.st.lock().unwrap();
+            // Only set before a connection: in TCP_CLOSE or TCP_LISTEN.
+            let unconnected = st.phase == Phase::Listening || st.phase == Phase::Idle && st.io.is_none();
+            if on && !st.netd_flag && !unconnected {
+                return Err(EISCONN);
+            }
+            st.netd_flag = on;
+            return Ok(0);
+        }
         s.set_option(level, name, &v)?;
         Ok(0)
+    }
+
+    /// Whether a TCP-level option is netd's flag, answered by its getsockopt or
+    /// setsockopt program (`hook`) where one is attached, and if so whether the caller
+    /// may use it: root, in the process whose pid netd keeps in its map. Programs never
+    /// run here, so this does what netd.o's would.
+    fn netd_flag_access(&self, t: &Thread, s: &Inet, level: u64, name: u64, hook: u32) -> Result<bool, i64> {
+        if level != SOL_TCP || name != SO_NETD_STORAGE || !s.is_stream() || s.proto != IPPROTO_TCP || !bpf::cgroup_hooked(hook) {
+            return Ok(false);
+        }
+        let netd = self.pinned_u32("/sys/fs/bpf/netd_shared/map_netd_netd_pid_map");
+        if self.creds(t).uid != 0 || netd != Some(t.proc.pid as u32) {
+            return Err(EPERM);
+        }
+        Ok(true)
     }
 
     /// netd's questions about its tables, on a raw socket.

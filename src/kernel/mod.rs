@@ -24,6 +24,7 @@ mod uffd;
 mod epoll;
 mod files;
 mod futex;
+mod heap;
 mod fuse;
 mod dns;
 mod inet;
@@ -71,6 +72,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 pub use files::FdTable;
+pub use hostio::flush as flush_connections;
 use signal::{Actions, SigInfo};
 
 /// Returned by a blocking syscall interrupted by a signal: restarted
@@ -1332,6 +1334,7 @@ impl Kernel {
         if let Some(d) = &drm {
             d.publish(dev.as_ref(), sys.as_ref());
         }
+        heap::publish(dev.as_ref(), sys.as_ref());
         net::publish(sys.clone(), extras.as_ref().is_some_and(|e| e.network) || std::env::var("ZEROEMU_NET").as_deref() == Ok("1"));
         power::publish(sys.as_ref());
         let sysctl = sysctl::Sysctl::new();
@@ -2119,7 +2122,7 @@ impl Kernel {
         if self.strace && strace_wanted(t) {
             let name = sysno.map_or_else(|| format!("syscall_{}", regs.nr), |s| format!("{s:?}"));
             let path = match sysno {
-                Some(Sysno::openat | Sysno::newfstatat | Sysno::readlinkat | Sysno::faccessat | Sysno::faccessat2 | Sysno::statx | Sysno::execve) => {
+                Some(Sysno::openat | Sysno::newfstatat | Sysno::readlinkat | Sysno::faccessat | Sysno::faccessat2 | Sysno::statx | Sysno::execve | Sysno::execveat) => {
                     let at = if sysno == Some(Sysno::execve) { a[0] } else { a[1] };
                     t.proc.mm.lock().unwrap().as_mut().and_then(|mm| mm.read_cstr(at).ok()).map(|p| format!(" \"{p}\"")).unwrap_or_default()
                 }
@@ -2148,7 +2151,8 @@ impl Kernel {
                 Ok(v) => v,
                 Err(e) => -e,
             },
-            execve => return self.sys_execve(t, vcpu, a[0], a[1], a[2]),
+            execve => return self.sys_execveat(t, vcpu, -100, a[0], a[1], a[2], 0),
+            execveat => return self.sys_execveat(t, vcpu, int(a[0]), a[1], a[2], a[3], a[4]),
             exit => return Ret::ExitThread,
             exit_group => {
                 self.exit_group(&t.proc, (a[0] as i32 & 0xff) << 8, Some(t.tid));

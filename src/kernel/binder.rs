@@ -59,6 +59,9 @@ const BC_CLEAR_DEATH_NOTIFICATION: u32 = 0x400c_630f;
 const BC_DEAD_BINDER_DONE: u32 = 0x4008_6310;
 const BC_TRANSACTION_SG: u32 = 0x4048_6311;
 const BC_REPLY_SG: u32 = 0x4048_6312;
+const BC_REQUEST_FREEZE_NOTIFICATION: u32 = 0x400c_6313;
+const BC_CLEAR_FREEZE_NOTIFICATION: u32 = 0x400c_6314;
+const BC_FREEZE_NOTIFICATION_DONE: u32 = 0x4008_6315;
 
 // Returns to user space.
 const BR_TRANSACTION_SEC_CTX: u32 = 0x8048_7202;
@@ -75,6 +78,8 @@ const BR_SPAWN_LOOPER: u32 = 0x720d;
 const BR_DEAD_BINDER: u32 = 0x8008_720f;
 const BR_CLEAR_DEATH_NOTIFICATION_DONE: u32 = 0x8008_7210;
 const BR_FAILED_REPLY: u32 = 0x7211;
+const BR_FROZEN_BINDER: u32 = 0x8010_7215;
+const BR_CLEAR_FREEZE_NOTIFICATION_DONE: u32 = 0x8008_7216;
 /// mmap_area keeps receive areas to this size.
 pub(super) const MAX_AREA: u64 = 4 << 20;
 
@@ -95,6 +100,10 @@ const LOOPER_ENTERED: u32 = 2;
 /// The security context servicemanager is handed with each call.
 /// For a caller with no SELinux label yet.
 const SECCTX_UNLABELED: &[u8] = b"u:r:kernel:s0\0";
+
+/// binderfs's features directory: each a file saying 1. Linux's has also
+/// oneway_spam_detection and extended_error, whose ioctls here only succeed.
+pub const FEATURES: [&str; 1] = ["freeze_notification"];
 
 /// /dev/binder, /dev/hwbinder, /dev/vndbinder (misc major 10).
 pub const DEVICES: [(&str, u64); 3] = [("binder", 0xa36), ("hwbinder", 0xa37), ("vndbinder", 0xa38)];
@@ -138,6 +147,25 @@ enum Work {
     Node(NodeId),
     DeadBinder(u64),
     ClearDeathDone(u64),
+    /// A freeze notification (BProc::freezes): BR_FROZEN_BINDER, or once cleared
+    /// BR_CLEAR_FREEZE_NOTIFICATION_DONE.
+    Freeze(u64),
+}
+
+/// A freeze notification asked for on a handle, as Linux's binder_ref_freeze.
+/// Processes are never frozen here (BINDER_FREEZE does nothing), so all it tells
+/// is that its owner is running, once.
+struct Freeze {
+    cookie: u64,
+    /// On the process's list.
+    queued: bool,
+    /// Read, and not yet acknowledged with BC_FREEZE_NOTIFICATION_DONE: a number from
+    /// next_freeze, as an acknowledgement is for the first sent with its cookie.
+    sent: Option<u64>,
+    /// To go again once acknowledged.
+    resend: bool,
+    /// Cleared: what goes next is BR_CLEAR_FREEZE_NOTIFICATION_DONE.
+    cleared: bool,
 }
 
 /// What a receive buffer holds until it is freed.
@@ -184,6 +212,8 @@ struct Ref {
     node: NodeId,
     strong: u32,
     weak: u32,
+    /// Its freeze notification, until cleared (BProc::freezes).
+    freeze: Option<u64>,
 }
 
 #[derive(Default)]
@@ -308,6 +338,19 @@ struct BProc {
     /// its DONE. That must wait: libbinder frees the proxy when it reads the DONE,
     /// and the obituary still names it.
     deaths_pending: HashMap<u64, bool>,
+    /// Freeze notifications, by an id of their own: a cleared one lives on until
+    /// its DONE is read, and its cookie may be asked for again meanwhile.
+    freezes: HashMap<u64, Freeze>,
+    next_freeze: u64,
+}
+
+impl BProc {
+    /// A handle goes, and its freeze notification with it (binder_cleanup_ref_olocked).
+    fn remove_ref(&mut self, handle: u32) {
+        if let Some(id) = self.refs.remove(&handle).and_then(|r| r.freeze) {
+            self.freezes.remove(&id);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -539,6 +582,8 @@ pub fn open(t: &Thread, rdev: u64) -> Option<BinderFile> {
             euid: t.proc.creds.lock().unwrap().euid,
             sid: t.proc.sec.current(),
             deaths_pending: HashMap::new(),
+            freezes: HashMap::new(),
+            next_freeze: 0,
         },
     );
     Some(BinderFile { id })
@@ -756,7 +801,7 @@ impl World {
         }
         let is_mgr = self.mgr[proc.ctx] == Some(node);
         let h = if is_mgr { 0 } else { proc.refs.keys().next_back().map_or(1, |&k| (k + 1).max(1)) };
-        proc.refs.insert(h, Ref { node, strong: 0, weak: 0 });
+        proc.refs.insert(h, Ref { node, strong: 0, weak: 0, freeze: None });
         proc.node_refs.insert(node, h);
         self.nodes.get_mut(&node).unwrap().refs += 1;
         h
@@ -776,7 +821,7 @@ impl World {
         // A reference this call just made, with nothing counted on it, goes again.
         let proc = self.procs.get_mut(&p).unwrap();
         if proc.refs.get(&h).is_some_and(|r| r.strong == 0 && r.weak == 0) {
-            proc.refs.remove(&h);
+            proc.remove_ref(h);
             proc.node_refs.remove(&node);
             self.drop_ref(p, node);
         }
@@ -811,7 +856,7 @@ impl World {
         *count -= 1;
         let (now, gone) = (*count, r.strong == 0 && r.weak == 0);
         if gone {
-            proc.refs.remove(&handle);
+            proc.remove_ref(handle);
             proc.node_refs.remove(&node);
         }
         if strong && now == 0 {
@@ -1135,6 +1180,13 @@ impl Kernel {
                             th.note(format_args!("command {cmd:#x} failed: {e}"));
                         }
                     }
+                    // The commands before it were carried out, and the caller is told how
+                    // far that was; nothing was read (binder_ioctl_write_read).
+                    drop(held.take());
+                    let mut out = bwr.clone();
+                    out[8..16].copy_from_slice(&consumed.to_le_bytes());
+                    out[32..40].fill(0);
+                    t.proc.mm().write(arg, &out)?;
                     return Err(e);
                 }
                 off += 4 + size;
@@ -1295,6 +1347,61 @@ impl Kernel {
                     }
                 }
                 w.wake_proc(b.id);
+            }
+            BC_REQUEST_FREEZE_NOTIFICATION => {
+                let (handle, cookie) = (u32_at(a, 0), u64_at(a, 4));
+                let w = held.get_or_insert_with(world).as_mut().unwrap();
+                let node = w.procs.get(&b.id).and_then(|p| p.refs.get(&handle)).map(|r| r.node).ok_or(EINVAL)?;
+                // No owner left to tell of.
+                if w.nodes.get(&node).is_none_or(|n| n.dead) {
+                    return Err(EINVAL);
+                }
+                let p = w.procs.get_mut(&b.id).unwrap();
+                let r = p.refs.get_mut(&handle).unwrap();
+                if r.freeze.is_some() {
+                    return Err(EINVAL);
+                }
+                p.next_freeze += 1;
+                let id = p.next_freeze;
+                r.freeze = Some(id);
+                p.freezes.insert(id, Freeze { cookie, queued: true, sent: None, resend: false, cleared: false });
+                p.todo.push_back(Work::Freeze(id));
+                w.wake_proc(b.id);
+            }
+            BC_CLEAR_FREEZE_NOTIFICATION => {
+                let (handle, cookie) = (u32_at(a, 0), u64_at(a, 4));
+                let w = held.get_or_insert_with(world).as_mut().unwrap();
+                let p = w.procs.get_mut(&b.id).unwrap();
+                let id = p.refs.get(&handle).ok_or(EINVAL)?.freeze.ok_or(EINVAL)?;
+                let f = p.freezes.get_mut(&id).unwrap();
+                if f.cookie != cookie {
+                    return Err(EINVAL);
+                }
+                f.cleared = true;
+                // Queued, it goes as the DONE; read and unacknowledged, after that.
+                let queue = !f.queued && f.sent.is_none();
+                if queue {
+                    f.queued = true;
+                } else if f.sent.is_some() {
+                    f.resend = true;
+                }
+                p.refs.get_mut(&handle).unwrap().freeze = None;
+                if queue {
+                    p.todo.push_back(Work::Freeze(id));
+                    w.wake_proc(b.id);
+                }
+            }
+            BC_FREEZE_NOTIFICATION_DONE => {
+                let cookie = u64_at(a, 0);
+                let w = held.get_or_insert_with(world).as_mut().unwrap();
+                let p = w.procs.get_mut(&b.id).unwrap();
+                let (&id, f) = p.freezes.iter_mut().filter(|(_, f)| f.sent.is_some() && f.cookie == cookie).min_by_key(|(_, f)| f.sent).ok_or(EINVAL)?;
+                f.sent = None;
+                if std::mem::take(&mut f.resend) {
+                    f.queued = true;
+                    p.todo.push_back(Work::Freeze(id));
+                    w.wake_proc(b.id);
+                }
             }
             _ => {
                 if super::verbose() {
@@ -1952,6 +2059,28 @@ impl Kernel {
                 put32(out, BR_CLEAR_DEATH_NOTIFICATION_DONE);
                 put64(out, cookie);
             }
+            Work::Freeze(id) => {
+                let p = w.procs.get_mut(&me).unwrap();
+                // Its handle went, and it with it.
+                let Some(f) = p.freezes.get_mut(&id) else { return false };
+                f.queued = false;
+                let cookie = f.cookie;
+                if f.cleared {
+                    p.freezes.remove(&id);
+                    put32(out, BR_CLEAR_FREEZE_NOTIFICATION_DONE);
+                    put64(out, cookie);
+                } else {
+                    p.next_freeze += 1;
+                    f.sent = Some(p.next_freeze);
+                    // struct binder_frozen_state_info: the cookie, is_frozen, reserved.
+                    put32(out, BR_FROZEN_BINDER);
+                    put64(out, cookie);
+                    put32(out, 0);
+                    put32(out, 0);
+                    // As an obituary, it can cause calls: nothing after it in this read.
+                    return true;
+                }
+            }
             Work::Txn(id) | Work::Reply(id) => {
                 if ring_on() {
                     let what = w.txns.get(&id).map(|x| (x.reply, x.code, x.flags, x.from));
@@ -2046,6 +2175,8 @@ mod tests {
             euid: 0,
             sid: 0,
             deaths_pending: HashMap::new(),
+            freezes: HashMap::new(),
+            next_freeze: 0,
         };
         for tid in 1..=n {
             p.threads.insert(tid, BThread { parked: true, looper: LOOPER_ENTERED, ..Default::default() });

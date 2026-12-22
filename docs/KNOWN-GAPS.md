@@ -16,12 +16,12 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
   `system-images;android-36.1;google_apis_playstore_ps16k;arm64-v8a` (Android 16 QPR2
   with Google Play), with emulator 37.1.11 and 37.2.13. The README's supported images
   table lists the rest:
-  - Other `google_apis_playstore` `arm64-v8a` images with 4 KB pages are untested.
+  - Android 17's (`android-37.2` `google_apis_playstore_ps16k`) reaches the home screen
+    and passes `scripts/test-android.sh`, `scripts/test-adb.sh` and
+    `scripts/test-video.sh`, and has had no more testing than that.
+  - Other `arm64-v8a` images are untested, whether their partitions are EROFS or ext4.
     `zeroemu images` says whether zeroemu can read each. One boot of `android-36`
     (Android 16) brought adb up, but its system services never started.
-  - Images whose partitions are ext4 are refused: the partitions are opened as EROFS
-    only. That is every Google APIs, AOSP, ATD, Wear OS, Android TV and Google TV image,
-    and the Google Play images for Android 12, 13, 14 and 17 (API 31, 33, 34 and 37).
   - Images older than Android 10 (no `super` partition) aren't supported.
   - Under a 16 KB image, zeroemu still keeps 4 KB pages itself and shows programs 16 KB
     ones, as Android's own x86_64 16 KB emulator kernels do. What a program can still
@@ -40,7 +40,9 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
     host's.
 - zeroemu calls a few of the emulator renderer's internal functions by name, so an
   emulator release other than the tested ones (37.1 and 37.2) can break it. 37.3, on
-  Google's preview channel, is untested.
+  Google's preview channel, is untested. One that zeroemu can't find its workaround's
+  functions in says so as it starts: a screenshot or recording of a video may then show
+  old frames, and so may apps that draw video as a texture.
 - There is one display, of the size and density a device is set to (1080x2400 at 420 dpi
   by default). A size or density set inside Android (Settings > Display size, `wm size`,
   `wm density`) is saved in its `/data` and still wins over the device's after an Edit.
@@ -183,6 +185,13 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
 
 ## Graphics
 
+- An app that speaks the renderer's pipe protocol wrong gets an error, where the renderer
+  would abort, but not through a pipe it has attached to two contexts at once, which
+  zeroemu doesn't follow. A connection string past the first 4 KB of a pipe's pages is
+  refused, though the renderer would take it. Android's GL library does neither.
+- A `/dev/dma_heap` buffer gets its memory as it is touched, so one there isn't room for
+  is a crash on use, where Linux fails the allocation. A mapping of a dma-buf keeps the
+  name it had when it was made in `/proc/<pid>/maps`.
 - Guest GLES reaches the renderer over virtio-gpu's pipe, not its shared-memory ring:
   gfxstream's guest library picks the pipe for the emulator's own EGL. Each GL call that
   waits for an answer is a round trip through zeroemu (a few hundred a second while an
@@ -197,3 +206,16 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
   `com.android.tzdata`); reading `apex_manifest.pb` lazily would fix it.
 - `/linkerconfig/ld.config.txt` is not generated, so the linker warns and uses
   its default search paths.
+- `execveat` and the other `*at` calls start from a directory descriptor's path when it
+  was opened, so one renamed since is looked for by its old name. A `#!` script run by
+  descriptor gets its own path as its argument, where Linux gives `/dev/fd/<n>` (and
+  ENOENT if the descriptor is close-on-exec). A program renamed since it was opened
+  runs, but `/proc/self/exe` still has its old name; one unlinked since doesn't run.
+- BPF programs are loaded and attached but never run, so nothing they would count or
+  block happens. A batch read of a hash map can stop anywhere, where Linux stops only
+  between buckets (ENOSPC if one doesn't fit). A mapped ring buffer doesn't keep its
+  map's id once every descriptor is closed. Android 17's netd checks its socket option
+  programs when it starts, so zeroemu answers their option as they would (a flag on TCP
+  sockets); ring buffers map but stay empty.
+- No process is ever frozen: BINDER_FREEZE does nothing, so a freeze notification only
+  ever says a process is running.

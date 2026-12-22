@@ -3,6 +3,7 @@
 // no_new_privs, a #! script's interpreter, AT_SECURE and the auxiliary vector's
 // ids, and how writes, truncation and chown take a file's privileges away. Each
 // is what Linux does (fs/exec.c, security/commoncap.c, fs/inode.c, fs/attr.c).
+// Also execveat, which Android 17's bionic runs every program with, and fchmodat2.
 // Runs as root on zeroemu's tmpfs; the programs it runs are guest/whoami.c, which
 // build-guests.sh embeds as target/guest/whoami.h, and their exit status says
 // what they were given.
@@ -15,11 +16,16 @@ typedef unsigned int u32;
 #define NR_setxattr 5
 #define NR_getxattr 8
 #define NR_mkdirat 34
+#define NR_symlinkat 36
 #define NR_unlinkat 35
+#define NR_renameat 38
+#define NR_chdir 49
+#define NR_pipe2 59
 #define NR_mount 40
 #define NR_ftruncate 46
 #define NR_fchmodat 53
 #define NR_fchownat 54
+#define NR_linkat 37
 #define NR_openat 56
 #define NR_close 57
 #define NR_write 64
@@ -36,7 +42,12 @@ typedef unsigned int u32;
 #define NR_clone 220
 #define NR_execve 221
 #define NR_wait4 260
+#define NR_execveat 281
+#define NR_fchmodat2 452
 #define AT_FDCWD -100
+#define AT_SYMLINK_NOFOLLOW 0x100
+#define AT_EMPTY_PATH 0x1000
+#define O_DIRECTORY 040000
 #define O_RDONLY 0
 #define O_WRONLY 1
 #define O_RDWR 2
@@ -49,10 +60,15 @@ typedef unsigned int u32;
 #define PR_SET_NO_NEW_PRIVS 38
 #define CAP_SETGID 6
 #define EPERM 1
+#define EACCES 13
+#define EFAULT 14
+#define ENOENT 2
 #define ENOEXEC 8
 #define EINVAL 22
 #define EFBIG 27
+#define ELOOP 40
 #define ENODATA 61
+#define EOPNOTSUPP 95
 
 static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
     register i64 x8 __asm__("x8") = n;
@@ -106,8 +122,9 @@ struct stat { u64 dev, ino; u32 mode, nlink, uid, gid; u64 rdev, pad; i64 size; 
 static u32 mode_of(const char *p) { struct stat st; memset(&st, 0, sizeof st); sys(NR_newfstatat, AT_FDCWD, p, &st, 0); return st.mode & 07777; }
 static i64 size_of(const char *p) { struct stat st; memset(&st, 0, sizeof st); st.size = -1; sys(NR_newfstatat, AT_FDCWD, p, &st, 0); return st.size; }
 
-enum { AS_ROOT = 1, NNP = 2, NO_SETGID = 4, NO_RANDOM = 8, BIG_STACK = 16 };
-enum { EXEC, WRITE, TRUNCATE, OPEN_TRUNC, READ_TRUNC, WRITE_UNLINKED, CREATE_TRUNC, WRITE_FAR, CREATE_SGID, SETCAP_NO_ROOT };
+enum { AS_ROOT = 1, NNP = 2, NO_SETGID = 4, NO_RANDOM = 8, BIG_STACK = 16, BAD_FLAG_TOO = 32 };
+enum { EXEC, WRITE, TRUNCATE, OPEN_TRUNC, READ_TRUNC, WRITE_UNLINKED, CREATE_TRUNC, WRITE_FAR, CREATE_SGID, SETCAP_NO_ROOT,
+       AT_DIR, AT_FD, AT_FD_NO_FLAG, AT_NOFOLLOW, AT_BAD_FLAG, AT_FD_RENAMED, AT_CWD, AT_PIPE, AT_BAD_ARGV, AT_WIDE_FLAG, CHMOD_CWD };
 
 // In a child: sets ADDR_NO_RANDOMIZE if NO_RANDOM, an unlimited stack if
 // BIG_STACK, drops to uid and gid 10001 (no capabilities left) unless AS_ROOT,
@@ -131,6 +148,42 @@ static int child(int op, const char *path, int flags) {
             const char *argv[] = {path, 0};
             const char *envp[] = {0};
             i64 r = sys(NR_execve, path, argv, envp);
+            sys(NR_exit_group, 200 + (-r & 0x3f));
+        }
+        // In a directory of its own that it can't search.
+        if (op == CHMOD_CWD) {
+            if (sys(NR_chdir, "/tmp") || sys(NR_mkdirat, AT_FDCWD, "/tmp/mine", 0700) || sys(NR_chdir, "/tmp/mine") || sys(NR_fchmodat, AT_FDCWD, "/tmp/mine", 0600)) sys(NR_exit_group, 94);
+            if (sys(NR_fchmodat, AT_FDCWD, ".", 0700) != -EACCES) sys(NR_exit_group, 95);
+            sys(NR_exit_group, sys(NR_fchmodat2, AT_FDCWD, "", 0700, AT_EMPTY_PATH) ? 96 : 0);
+        }
+        // execveat: `path` in /tmp/x by a descriptor on the directory, the program
+        // by a descriptor on it (AT_EMPTY_PATH, and without it), not following a
+        // symbolic link, and with a flag it doesn't have. By a descriptor on it once
+        // another file, that can't be run, has its name; an empty path from the working
+        // directory, and on a pipe; a bad flag and a bad argv; a flag past an int's bits.
+        if (op >= AT_DIR) {
+            const char *argv[] = {path, 0};
+            const char *envp[] = {0};
+            i64 r;
+            if (op == AT_DIR) {
+                r = sys(NR_execveat, sys(NR_openat, AT_FDCWD, "/tmp/x", O_RDONLY | O_DIRECTORY), path, argv, envp, 0);
+            } else if (op == AT_FD || op == AT_FD_NO_FLAG) {
+                i64 fd = sys(NR_openat, AT_FDCWD, path, O_RDONLY);
+                if (fd < 0) sys(NR_exit_group, 94);
+                r = sys(NR_execveat, fd, "", argv, envp, op == AT_FD ? AT_EMPTY_PATH : 0);
+            } else if (op == AT_FD_RENAMED) {
+                i64 fd = sys(NR_openat, AT_FDCWD, path, O_RDONLY);
+                if (fd < 0 || sys(NR_renameat, AT_FDCWD, path, AT_FDCWD, "/tmp/x/elsewhere") || put(path, "no", 2, 0644)) sys(NR_exit_group, 94);
+                r = sys(NR_execveat, fd, "", argv, envp, AT_EMPTY_PATH);
+            } else if (op == AT_CWD || op == AT_PIPE) {
+                int pp[2] = {AT_FDCWD, 0};
+                if (op == AT_PIPE && sys(NR_pipe2, pp, 0)) sys(NR_exit_group, 94);
+                r = sys(NR_execveat, pp[0], "", argv, envp, AT_EMPTY_PATH);
+            } else if (op == AT_BAD_ARGV) {
+                r = sys(NR_execveat, AT_FDCWD, path, 8, envp, flags & BAD_FLAG_TOO ? 1 : 0);
+            } else {
+                r = sys(NR_execveat, AT_FDCWD, path, argv, envp, op == AT_NOFOLLOW ? AT_SYMLINK_NOFOLLOW : op == AT_WIDE_FLAG ? 1L << 32 : 1);
+            }
             sys(NR_exit_group, 200 + (-r & 0x3f));
         }
         if (op == SETCAP_NO_ROOT) sys(NR_exit_group, setcap(path, NO_ROOT, sizeof NO_ROOT) == -EPERM ? 0 : 95);
@@ -228,6 +281,39 @@ static int cmain(void) {
           "revision 3 for root uid 0 reads back as revision 2");
     check(run("/tmp/x/w11", 0) == (2 | 4 | 16), "... and gives what it says");
     check(sys(NR_getxattr, "/tmp/x/w9", "security.capability", got, sizeof got) == -EINVAL, "an empty capability value reads as EINVAL");
+    const int ROOT = 1 | 2 | 8 | 16;
+    check(child(AT_DIR, "plain", AS_ROOT) == ROOT, "execveat: a path relative to a directory descriptor");
+    check(child(AT_FD, "/tmp/x/plain", AS_ROOT) == ROOT, "execveat: the program's own descriptor, AT_EMPTY_PATH");
+    check(child(AT_FD_NO_FLAG, "/tmp/x/plain", AS_ROOT) == 200 + ENOENT, "... an empty path without it is ENOENT");
+    check(sys(NR_symlinkat, "plain", AT_FDCWD, "/tmp/x/link") == 0 && run("/tmp/x/link", AS_ROOT) == ROOT, "a symbolic link to the program runs it");
+    check(child(AT_NOFOLLOW, "/tmp/x/link", AS_ROOT) == 200 + ELOOP, "... and AT_SYMLINK_NOFOLLOW makes that ELOOP");
+    check(child(AT_BAD_FLAG, "/tmp/x/plain", AS_ROOT) == 200 + EINVAL, "execveat with an unknown flag: EINVAL");
+    check(helper("/tmp/x/moved", 0755) == 0 && child(AT_FD_RENAMED, "/tmp/x/moved", AS_ROOT) == ROOT, "execveat: a descriptor's own file, though another has its name now");
+    check(child(AT_CWD, "/tmp/x", AS_ROOT) == 200 + EACCES, "execveat: the working directory itself is EACCES");
+    check(child(AT_PIPE, "/tmp/x", AS_ROOT) == 200 + EACCES, "... and so is a pipe");
+    check(child(AT_BAD_ARGV, "/tmp/x/plain", AS_ROOT) == 200 + EFAULT, "a bad argv: EFAULT");
+    check(child(AT_BAD_ARGV, "/tmp/x/plain", AS_ROOT | BAD_FLAG_TOO) == 200 + EINVAL, "... after an unknown flag");
+    check(child(AT_BAD_ARGV, "/tmp/x", AS_ROOT) == 200 + EACCES, "... and after a file that can't be run");
+    check(child(AT_WIDE_FLAG, "/tmp/x/plain", AS_ROOT) == ROOT, "only an int's worth of flags counts");
+    // A relative interpreter is looked for in the working directory, wherever the script is.
+    struct stat cwd;
+    const char rel[] = "#!plain\n";
+    check(sys(NR_chdir, "/tmp/x") == 0 && put("/tmp/rel", rel, sizeof rel - 1, 0755) == 0 && run("/tmp/rel", AS_ROOT) == ROOT, "a script's relative interpreter");
+    check(sys(NR_fchmodat2, AT_FDCWD, "", 0711, AT_EMPTY_PATH) == 0 && mode_of("/tmp/x") == 0711, "fchmodat2 on the working directory, AT_EMPTY_PATH");
+    check(sys(NR_fchmodat2, AT_FDCWD, "", 0755, 0) == -ENOENT && sys(NR_fchmodat2, AT_FDCWD, 0, 0755, 0) == -EFAULT, "... without it ENOENT, and no path at all EFAULT");
+    sys(NR_fchmodat2, AT_FDCWD, "/tmp/x", 0755, 0);
+    i64 plain = sys(NR_openat, AT_FDCWD, "/tmp/x/plain", O_RDONLY);
+    check(sys(NR_fchownat, plain, 0, 0, 0, AT_EMPTY_PATH) == -EFAULT && sys(NR_linkat, plain, 0, AT_FDCWD, "/tmp/x/linked", AT_EMPTY_PATH) == -EFAULT, "fchownat and linkat with a descriptor and no path at all: EFAULT");
+    sys(NR_close, plain);
+    check(sys(NR_fchownat, AT_FDCWD, 0, 1000, 1000, AT_EMPTY_PATH) == -EFAULT && sys(NR_newfstatat, AT_FDCWD, "/tmp/x", &cwd, 0) == 0 && cwd.uid == 0, "fchownat with no path at all changes nothing");
+    check(child(CHMOD_CWD, "", 0) == 0, "a directory's owner without search permission: chmod by its empty path, not by \".\"");
+    sys(NR_chdir, "/");
+    check(sys(NR_fchmodat2, AT_FDCWD, "/tmp/x/plain", 0700, AT_SYMLINK_NOFOLLOW) == 0 && mode_of("/tmp/x/plain") == 0700, "fchmodat2 not following a link, on a file");
+    check(sys(NR_fchmodat2, AT_FDCWD, "/tmp/x/link", 0755, AT_SYMLINK_NOFOLLOW) == -EOPNOTSUPP && mode_of("/tmp/x/plain") == 0700, "... on a link: EOPNOTSUPP");
+    i64 pfd = sys(NR_openat, AT_FDCWD, "/tmp/x/plain", O_RDONLY | O_CLOEXEC);
+    check(sys(NR_fchmodat2, pfd, "", 0755, AT_EMPTY_PATH) == 0 && mode_of("/tmp/x/plain") == 0755, "fchmodat2 on a descriptor, AT_EMPTY_PATH");
+    check(sys(NR_fchmodat2, AT_FDCWD, "/tmp/x/plain", 0755, 1) == -EINVAL, "fchmodat2 with an unknown flag: EINVAL");
+    sys(NR_close, pfd);
     check(helper("/tmp/x/w5", 04755) == 0 && setcap("/tmp/x/w5", RUN_AS, sizeof RUN_AS) == 0 && child(WRITE, "/tmp/x/w5", AS_ROOT) == 0,
           "root writes its set-uid program with capabilities");
     check(mode_of("/tmp/x/w5") == 04755 && !has_caps("/tmp/x/w5"), "... CAP_FSETID keeps set-uid, the capabilities go anyway");

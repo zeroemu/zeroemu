@@ -468,10 +468,11 @@ pub fn probe(system_img: &Path) -> Result<(), String> {
             continue;
         }
         let sb = p.dev.read_vec(1024, 64).map_err(|e| format!("its {name} partition can't be read ({e})"))?;
-        if le32(&sb, 0) == EROFS_MAGIC {
-            continue;
+        if le32(&sb, 0) != EROFS_MAGIC && le16(&sb, 56) != EXT4_MAGIC {
+            return Err(format!("its {name} partition isn't EROFS or ext4"));
         }
-        return Err(if le16(&sb, 56) == EXT4_MAGIC { "ext4 partitions aren't supported yet".into() } else { format!("its {name} partition isn't EROFS") });
+        // The readers refuse some features: what they say of the superblock.
+        crate::vfs::open_fs(p.dev.clone()).map_err(|e| format!("its {name} partition can't be read ({e})"))?;
     }
     Ok(())
 }
@@ -637,8 +638,21 @@ mod tests {
             w64(&mut img, x + 12, ((data_off + i * part_bytes) / SECTOR) as u64);
             let sb = s + data_off + i * part_bytes + 1024;
             match fs {
-                "erofs" => w32(&mut img, sb, EROFS_MAGIC),
-                "ext4" => img[sb + 56..sb + 58].copy_from_slice(&EXT4_MAGIC.to_le_bytes()),
+                "erofs" => {
+                    w32(&mut img, sb, EROFS_MAGIC);
+                    img[sb + 12] = 12; // 4 KiB blocks
+                }
+                "erofs-blocks" => w32(&mut img, sb, EROFS_MAGIC), // of 1 byte
+                "ext4" => {
+                    img[sb + 56..sb + 58].copy_from_slice(&EXT4_MAGIC.to_le_bytes());
+                    w32(&mut img, sb + 40, 8192); // inodes per group
+                }
+                // One the ext4 reader can't read: inline data (incompat 0x8000).
+                "ext4-inline" => {
+                    img[sb + 56..sb + 58].copy_from_slice(&EXT4_MAGIC.to_le_bytes());
+                    w32(&mut img, sb + 40, 8192);
+                    w32(&mut img, sb + 96, 0x8000);
+                }
                 _ => {}
             }
         }
@@ -730,13 +744,13 @@ mod tests {
         assert_eq!(names[0], format!("android-36.1/google_apis {host}"), "newest first: {names:?}");
         assert_eq!(names.len(), 5);
         // Classified by name alone here: the tested one boots, google_apis doesn't.
-        let by_name = |i: &Image| if i.is_tested() { Support::Tested } else if i.tag == "google_apis" && i.level == "android-36.1" { Support::Unsupported("ext4 partitions aren't supported yet".into()) } else { Support::Untested };
+        let by_name = |i: &Image| if i.is_tested() { Support::Tested } else if i.tag == "google_apis" && i.level == "android-36.1" { Support::Unsupported("its system partition isn't EROFS or ext4".into()) } else { Support::Untested };
         let pick_ = |s: &str| pick(s, &images, by_name).map(|(i, s)| (i.package(), s));
         assert_eq!(pick_("android-36.1"), Ok((tested_package(), Support::Tested)));
         assert_eq!(pick_("36.1/google_apis_playstore"), Ok((tested_package(), Support::Tested)));
         assert_eq!(pick_(&tested_package()), Ok((tested_package(), Support::Tested)));
         assert_eq!(pick_("android-35"), Ok((format!("system-images;android-35;google_apis;{host}"), Support::Untested)));
-        assert!(pick_("android-36.1/google_apis").unwrap_err().contains("ext4 partitions aren't supported yet"));
+        assert!(pick_("android-36.1/google_apis").unwrap_err().contains("its system partition isn't EROFS or ext4"));
         assert!(pick_(&format!("android-35/google_apis/{other}")).unwrap_err().contains(&format!("{other} images can't run here: {} runs {host} images", host_name())));
         assert!(pick_("android-34").unwrap_err().contains("unsupported"));
         assert!(pick_("android-33").unwrap_err().contains("no installed system image matches"));
@@ -757,6 +771,8 @@ mod tests {
         let d = fake_sdk(&[
             (TESTED_LEVEL, TESTED_TAG, host, Some(fake_system_img("erofs"))),
             ("android-36", "google_apis", host, Some(fake_system_img("ext4"))),
+            ("android-33", "google_apis", host, Some(fake_system_img("ext4-inline"))),
+            ("android-32", "google_apis", host, Some(fake_system_img("erofs-blocks"))),
             ("android-36", "google_apis_ps16k", host, Some(fake_system_img("erofs"))),
             ("android-35", "google_apis_playstore", host, Some(fake_system_img("erofs"))),
             ("android-35", "google_apis_playstore", other, Some(fake_system_img("erofs"))),
@@ -770,16 +786,18 @@ mod tests {
         let got: HashMap<String, String> = list_images(&d.0).iter().map(|i| (format!("{} {}", i.name(), i.abi), classify(i).to_string())).collect();
         let want = |name: &str, abi: &str, s: &str| assert_eq!(got.get(&format!("{name} {abi}")).map(String::as_str), Some(s), "{name} {abi}: {got:?}");
         want("android-36.1/google_apis_playstore", host, "tested");
-        want("android-36/google_apis", host, "unsupported: ext4 partitions aren't supported yet");
+        want("android-36/google_apis", host, "untested");
+        want("android-33/google_apis", host, "unsupported: its system partition can't be read (ext4: unsupported incompat features 0x8000)");
+        want("android-32/google_apis", host, "unsupported: its system partition can't be read (erofs: unsupported block size 2^0)");
         want("android-36/google_apis_ps16k", host, "untested");
         want("android-35/google_apis_playstore", host, "untested");
         want("android-35/google_apis_playstore", other, &format!("unsupported: {other} image; {} runs {host} images", host_name()));
-        want("android-34/default", host, "unsupported: its system partition isn't EROFS");
+        want("android-34/default", host, "unsupported: its system partition isn't EROFS or ext4");
         want("android-28/google_apis", host, "unsupported: needs Android 10 or newer");
         want("android-29/google_apis", host, "unsupported: its system.img is cut short");
         want("android-30/google_apis", host, "unsupported: not fully installed");
         want("android-37/google_apis", "arm64-v8a", "unsupported: not fully installed");
-        assert_eq!(got.len(), 10);
+        assert_eq!(got.len(), 12);
         // By path, as --system gives it: the properties beside it count.
         let tested = d.0.join("system-images").join(TESTED_LEVEL).join(TESTED_TAG).join(host).join("system.img");
         let (img, s) = classify_file(&tested);

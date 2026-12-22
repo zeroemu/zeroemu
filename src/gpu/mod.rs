@@ -15,6 +15,8 @@ pub mod controls;
 pub(crate) mod fake;
 mod gfxstream;
 #[cfg(target_os = "macos")]
+mod reattach;
+#[cfg(target_os = "macos")]
 mod window_macos;
 #[cfg(windows)]
 mod window_windows;

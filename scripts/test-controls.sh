@@ -37,9 +37,16 @@ trap stop EXIT
 # One line to the FIFO: zeroemu reads until the writer closes, then opens it again.
 send() { limit 10 sh -c 'printf "%s\n" "$1" > "$2"' - "$*" "$TMP/in"; }
 
+# Whether its window has come to the front, looked at all through the boot. A click on it
+# brings it there too, and fails the check.
+came_forward=
+watch_front() { lsappinfo info -only pid "$(lsappinfo front)" | grep -qx "\"pid\"=$pid" && came_forward=yes; }
+never_in_front() { watch_front; [ -z "$came_forward" ]; }
+
 serial=
 n=0
-while [ $n -lt 120 ]; do
+while [ $n -lt 120 ] && kill -0 "$pid" 2>/dev/null; do
+    watch_front
     port=$(lsof -nP -a -p "$pid" -iTCP -sTCP:LISTEN 2>/dev/null | awk 'NR>1 {split($9, a, ":"); print a[2]}' | sort -n | head -1)
     if [ -n "$port" ] && [ "$($ADB -s "emulator-$port" get-state 2>/dev/null)" = device ]; then
         serial=emulator-$port
@@ -48,10 +55,11 @@ while [ $n -lt 120 ]; do
     sleep 1
     n=$((n + 1))
 done
-[ -n "$serial" ] || { echo "FAIL no device after ${n}s"; exit 1; }
+[ -n "$serial" ] || { echo "FAIL no device after ${n}s"; tail -5 "$TMP/boot.log"; exit 1; }
 A() { limit 60 "$ADB" -s "$serial" "$@"; }
-until [ "$(A shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] || [ $n -gt 240 ]; do sleep 1; n=$((n + 1)); done
+until [ "$(A shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = 1 ] || [ $n -gt 240 ]; do watch_front; sleep 1; n=$((n + 1)); done
 echo "ok   booted after ${n}s"
+check "the window left the keyboard with the app that had it" never_in_front
 
 focus_is() { A shell dumpsys window | grep -m1 mCurrentFocus | grep -q "$1"; }
 # Something else has the focus: only once adb has said what does.
@@ -95,6 +103,15 @@ matches_screencap() {
 }
 landscape() { sips -g pixelWidth -g pixelHeight "$(ls -t "$TMP"/shots/*.png 2>/dev/null | head -1)" 2>/dev/null | awk '/Width/ {w = $2} /Height/ {h = $2} END {exit !(w > h)}'; }
 landscape_as_shown() { landscape && matches_screencap; }
+# Saves a screenshot with the command given and compares it. A new one each time it's
+# tried: one taken while the screen still changed never matches a later screencap.
+a_shot() { ls "$TMP"/shots/*.png >/dev/null 2>&1; } # it's there once it's whole
+saves() { # the check, then what saves a screenshot
+    is=$1; shift
+    rm -f "$TMP"/shots/*.png
+    "$@"
+    settle 10 a_shot && "$is"
+}
 android_shots() { A shell ls /sdcard/Pictures/Screenshots 2>/dev/null | grep -c png; }
 more_android_shots() { [ "$(android_shots)" -gt "$1" ]; }
 go_home() { send action home; settle 5 focus_is nexuslauncher; }
@@ -125,12 +142,13 @@ check "Notifications opens the shade" settle 10 focus_is NotificationShade
 send action notifications
 check "and closes it" settle 10 focus_is nexuslauncher
 
+# With nothing playing, a press while the volume panel isn't up only opens it (Android's
+# VolumeController.suppressAdjustment), and its first opening can take seconds.
+press_until() { send action "$1"; sleep 1; "$2" "$3"; }
 before=$(music)
-send action volume-up; sleep 1; send action volume-up
-check "Volume Up turns the media volume up" settle 10 louder_than "$before"
+check "Volume Up turns the media volume up" settle 10 press_until volume-up louder_than "$before"
 before=$(music)
-send action volume-down
-check "Volume Down turns it down" settle 10 quieter_than "$before"
+check "Volume Down turns it down" settle 10 press_until volume-down quieter_than "$before"
 send action mute
 check "Mute mutes it" settle 10 is_muted true
 send action mute
@@ -160,14 +178,11 @@ go_home
 # Turning: the launcher stays upright on a phone, so Settings shows it.
 send action settings; settle 10 focus_is com.android.settings
 sleep 2
-send action screenshot
-check "Save Screenshot saves what Android shows" settle 10 matches_screencap
+check "Save Screenshot saves what Android shows" settle 10 saves matches_screencap send action screenshot
 send action rotate-left
 check "Rotate Left turns Android to 90 degrees" settle 10 rotation 1
 sleep 2
-rm -f "$TMP"/shots/*.png
-send action screenshot
-check "and the screenshot is landscape, the right way up" settle 10 landscape_as_shown
+check "and the screenshot is landscape, the right way up" settle 10 saves landscape_as_shown send action screenshot
 # A click where the user sees the top left part of the turned screen lands on the
 # panel where that is: turned left, the shown picture's (0.25, 0.1) is the panel's
 # (0.9, 0.25), its top edge now on the left.
@@ -181,9 +196,12 @@ touch_at() { # the shown U and V, then the panel's X and Y it must land on, as f
     kill $reader 2>/dev/null; wait $reader 2>/dev/null
     x=$(awk '/ABS_MT_POSITION_X/ {print $3; exit}' "$TMP/touch" | tr -d '\r')
     y=$(awk '/ABS_MT_POSITION_Y/ {print $3; exit}' "$TMP/touch" | tr -d '\r')
-    [ -n "$x" ] && [ -n "$y" ] && [ -n "$range" ] || return 1
+    [ -n "$x" ] && [ -n "$y" ] && [ -n "$range" ] || { echo "     no touch reached Android (its range: ${range:-unknown})"; return 1; }
     awk -v x="$(printf %d "0x$x")" -v y="$(printf %d "0x$y")" -v range="$range" -v want_x="$3" -v want_y="$4" \
         'BEGIN { split(range, m, " "); dx = x / m[1] - want_x; dy = y / m[2] - want_y; exit !(m[1] > 0 && dx * dx < 0.0004 && dy * dy < 0.0004) }'
+    landed=$?
+    [ $landed = 0 ] || echo "     landed at $((0x$x)) $((0x$y)) of $range"
+    return $landed
 }
 check "a click on the turned screen lands where it's shown" touch_at 0.25 0.1 0.9 0.25
 # It may have opened something (Settings' search bar is there): back to Settings.
@@ -236,9 +254,7 @@ send menu "Device/Rotate Right"
 check "the Device menu's Rotate Right" settle 10 rotation 3
 send action rotate-left
 settle 10 rotation 0
-rm -f "$TMP"/shots/*.png
-send menu "File/Save Screenshot"
-check "File > Save Screenshot" settle 10 matches_screencap
+check "File > Save Screenshot" settle 10 saves matches_screencap send menu "File/Save Screenshot"
 send action settings; settle 10 focus_is com.android.settings
 send keyeq none 53 x
 check "Escape, without Command, still reaches Android as Back" settle 10 focus_is nexuslauncher

@@ -93,6 +93,7 @@ pub fn choose() -> Option<String> {
     let show = !background();
     let mut timer = std::ptr::null_mut();
     with_pool(|| unsafe {
+        register_in_background();
         let app = msg0(cls("NSApplication"), sel("sharedApplication"));
         msg_i64(app, sel("setActivationPolicy:"), 0);
         set_app_icon(app);
@@ -1801,7 +1802,7 @@ mod tests {
 
     #[test]
     fn the_form_chooses_the_tested_image_else_the_first_that_boots() {
-        let no = || Support::Unsupported("ext4 partitions aren't supported yet".into());
+        let no = || Support::Unsupported("needs Android 10 or newer".into());
         assert_eq!(default_image(&[no(), Support::Untested, Support::Tested]), Some(2));
         assert_eq!(default_image(&[no(), Support::Untested, Support::Untested]), Some(1));
         // None boots: nothing to create, the form shows them from the first.

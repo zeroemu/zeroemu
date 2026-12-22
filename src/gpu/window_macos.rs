@@ -43,7 +43,26 @@ pub fn set_title(name: &str) {
 unsafe fn finish_launching(app: *mut c_void) {
     static DONE: AtomicBool = AtomicBool::new(false);
     if !DONE.swap(true, Ordering::AcqRel) {
-        unsafe { msg_void(app, sel("finishLaunching")) };
+        unsafe {
+            // AppKit takes arguments it can't pair up for documents to open, and comes
+            // forward to show them: the path in `--boot --data <path>` was one.
+            let defaults = msg0(cls("NSUserDefaults"), sel("standardUserDefaults"));
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> *mut c_void = std::mem::transmute(objc_msgSend as *const ());
+            let no = f(cls("NSDictionary"), sel("dictionaryWithObject:forKey:"), ns_str("NO"), ns_str("NSTreatUnknownArgumentsAsOpen"));
+            msg_id(defaults, sel("registerDefaults:"), no);
+            msg_void(app, sel("finishLaunching"));
+        }
+        if background() {
+            // AppKit comes forward as it handles the event that says the app was opened,
+            // with the handler finishLaunching has just installed.
+            const CORE_EVENT_CLASS: u32 = u32::from_be_bytes(*b"aevt");
+            const OPEN_APPLICATION: u32 = u32::from_be_bytes(*b"oapp");
+            unsafe {
+                let f: unsafe extern "C" fn(*mut c_void, *mut c_void, u32, u32) = std::mem::transmute(objc_msgSend as *const ());
+                let events = msg0(cls("NSAppleEventManager"), sel("sharedAppleEventManager"));
+                f(events, sel("removeEventHandlerForEventClass:andEventID:"), CORE_EVENT_CLASS, OPEN_APPLICATION);
+            }
+        }
     }
 }
 static WINDOW: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
@@ -191,6 +210,21 @@ pub fn background() -> bool {
     std::env::var_os("ZEROEMU_BACKGROUND").is_some_and(|v| !v.is_empty() && v != "0")
 }
 
+/// Before the first sharedApplication, which registers the process with macOS: that
+/// brings an ordinary app forward there and then, with the keyboard. One whose bundle
+/// says it's a UI element is left where it is, and can be made a regular app after.
+unsafe fn register_in_background() {
+    if background() {
+        unsafe {
+            let info = msg0(msg0(cls("NSBundle"), sel("mainBundle")), sel("infoDictionary"));
+            if !info.is_null() {
+                let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) = std::mem::transmute(objc_msgSend as *const ());
+                f(info, sel("setObject:forKey:"), ns_str("1"), ns_str("LSUIElement"));
+            }
+        }
+    }
+}
+
 /// How big the first window's content is, in points, for a device screen of `display`
 /// on a Mac screen with `room` points to spare (width, height) at `dpr` pixels a
 /// point: the device's shape, as large as fits, but with no more than one of the Mac
@@ -215,6 +249,7 @@ pub fn open(display: super::Display) -> Result<(), String> {
         return Err("gfxstream window must be created on the main thread".into());
     }
     unsafe {
+        register_in_background();
         let app = msg0(cls("NSApplication"), sel("sharedApplication"));
         if app.is_null() {
             return Err("NSApplication sharedApplication failed".into());

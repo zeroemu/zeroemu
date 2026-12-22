@@ -72,6 +72,7 @@ behind other windows without taking focus, which the boot tests use.
 | `scripts/test-net.py` | zeroemu's host connections, which adb uses, from the host side | Apple Silicon, a signed `target/release/zeroemu` and the guests |
 | `scripts/test-tcp.py` | Guest sockets against real servers on the host, reached through 10.0.2.2 | Apple Silicon, a signed `target/release/zeroemu` and the guests |
 | `scripts/test-controls.sh` | Boots the tested image (its window behind others, `/data` in a scratch file), does each of the window's device controls through `ZEROEMU_INPUT_FIFO`, and checks with adb what Android did. Some go the way a user's would, as Device menu items, toolbar items, shortcuts and a click on a turned screen. Screenshots are compared with Android's own `screencap`. Ends with Quit, which must save `/data` and exit 0 | The same as `test-adb.sh` |
+| `scripts/test-video.sh` | Boots the tested image and plays the numbered clips in `scripts/video` (H.264, HEVC, VP9) in Google Photos. The frame numbers read off the buffer the window shows, and off Android's `screencap` running beside it, must only go up: an old buffer shown again or a clip that doesn't play fails it | The same as `test-adb.sh`; Photos, which the Google Play images have |
 | `scripts/test-devices.sh` | Boots two named devices of the same image in a scratch store and uses adb to check that each keeps its own `/data` across boots, and that a wipe clears it; and that a place chosen in the window is saved in device.ini and reaches Android's GPS (Maps asks for it), that one saved there while the device runs moves it, and that it starts there next time | The same as `test-adb.sh`; Maps, which the Google Play images have |
 | `scripts/test-checkpoints.sh` | Boots the tested image with `/data` in a scratch file and a checkpoint every 10 seconds, writes to `/data` over adb, and kills zeroemu with SIGKILL once a checkpoint has been taken since; the next boot must have what was written. Then a clean exit must save the file and delete the log, and a kill on top of that saved file must leave the next boot the log's checkpoint | The same as `test-adb.sh` |
 | `scripts/test-adb.sh` | Boots the tested image (ephemeral, its window behind others) and uses real adb against it: shell, logcat, push and pull, shared storage, screencap, input, install, reconnecting, and a key adbd doesn't know being refused | Apple Silicon, a signed `target/release/zeroemu`, and the SDK with `emulator`, `platform-tools` and the image (`IMG` picks another). With build-tools, a platform and a JDK it also installs a small debuggable app from `scripts/sdtest`, and checks `run-as` with it |
@@ -79,7 +80,7 @@ behind other windows without taking focus, which the boot tests use.
 `ZEROEMU_TEST_IMAGE=<system.img>` picks the image the unit tests read. Without it, they
 read the tested image from the SDK zeroemu finds, and skip when it isn't installed. An
 image named by `ZEROEMU_TEST_IMAGE` must be one zeroemu can open: the tests fail, rather
-than skip, on one it refuses (an ext4 image, for example).
+than skip, on one it refuses (one older than Android 10, for example).
 
 GitHub's macOS runners have no nested virtualization, so CI runs only the build, a
 check with Rust 1.89 (the `rust-version` in Cargo.toml), clippy, the unit tests, the

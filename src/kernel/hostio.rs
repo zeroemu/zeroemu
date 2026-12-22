@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// A connect can't be cancelled, so a dropped SYN holds a thread for a minute or more,
 /// whether or not the socket's still open. Without these an app connecting to somewhere
@@ -67,6 +67,21 @@ impl Drop for QuotaPlace {
 /// bounds this too. A write timeout isn't an option: on Windows it leaves the socket
 /// undefined, and write_all would lose count anyway.
 const ORPHAN: Duration = Duration::from_secs(60);
+
+/// Those a writing thread was started for, while they last: what `flush` waits for.
+static WRITERS: Mutex<Vec<Weak<Io>>> = Mutex::new(Vec::new());
+
+/// Before zeroemu exits: gives the bytes that closed sockets still have queued that long
+/// to reach the host, as Linux goes on sending them once the program is gone.
+pub fn flush(limit: Duration) {
+    let until = Instant::now() + limit;
+    let writers = std::mem::take(&mut *WRITERS.lock().unwrap_or_else(|p| p.into_inner()));
+    for io in writers.iter().filter_map(Weak::upgrade) {
+        let st = io.st.lock().unwrap_or_else(|p| p.into_inner());
+        let left = until.saturating_duration_since(Instant::now());
+        let _ = io.pumps.wait_timeout_while(st, left, |st| st.closed && st.writing);
+    }
+}
 
 /// Bytes queued each way. Past this the guest gets EAGAIN or sleeps, and the host's
 /// sender finds the connection's window closed.
@@ -335,6 +350,9 @@ impl Io {
         match std::thread::Builder::new().name("hostio-write".into()).stack_size(STACK).spawn(move || io.pump_out(&stream)) {
             Ok(_) => {
                 st.writing = true;
+                let mut writers = WRITERS.lock().unwrap_or_else(|p| p.into_inner());
+                writers.retain(|w| w.strong_count() > 0);
+                writers.push(Arc::downgrade(self));
                 Ok(())
             }
             Err(_) => Err(ENOBUFS),
@@ -685,6 +703,39 @@ mod tests {
         while io.st.lock().unwrap().writing {
             assert!(start.elapsed() < Duration::from_secs(10), "the writer is still stuck");
             std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// What a program wrote just before it closed its socket and exited still arrives.
+    #[test]
+    fn what_closed_sockets_have_queued_goes_out_before_an_exit() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut peers = Vec::new();
+        for _ in 0..20 {
+            let io = Io::new();
+            io.attach(TcpStream::connect(listener.local_addr().unwrap()).unwrap()).unwrap();
+            peers.push(listener.accept().unwrap().0);
+            // More than the host takes at once, so that a peer has to read for it to go.
+            let mut left = 3 << 20;
+            let mut peer = peers.last().unwrap().try_clone().unwrap();
+            let reader = std::thread::spawn(move || {
+                let mut got = Vec::new();
+                peer.read_to_end(&mut got).unwrap();
+                got.len()
+            });
+            while left > 0 {
+                match io.write(&vec![7; left.min(CHUNK)], false) {
+                    Ok(n) => left -= n,
+                    Err(EAGAIN) => std::thread::sleep(Duration::from_millis(1)),
+                    Err(e) => panic!("write: {e}"),
+                }
+            }
+            io.close();
+            flush(Duration::from_secs(20));
+            let st = io.st.lock().unwrap();
+            assert!(!st.writing && st.tx.is_empty(), "flush returned with bytes still queued");
+            drop(st);
+            assert_eq!(reader.join().unwrap(), 3 << 20);
         }
     }
 

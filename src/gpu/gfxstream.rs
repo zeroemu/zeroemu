@@ -293,6 +293,8 @@ struct Stream {
     /// Its first write, the guest's connect, has been made.
     connected: bool,
     process: ProcessPipe,
+    /// A process pipe's confirmation, its one write after the connect, has been made.
+    confirmed: bool,
     /// A pipe resource `alone` has been attached to it, which may have connected its pipe,
     /// or may be pointed at the pipe its own connect makes, so zeroemu takes no part in its
     /// handshake and runs each of its pipe transfers with nothing else running, until it
@@ -321,7 +323,8 @@ enum ProcessPipe {
     /// library refuses a shorter one, and hands the id to the first longer one, in its
     /// first 8 bytes, once (VirtioGpuProcessPipe::TransferFromHost).
     Connected,
-    /// The id has been read, and -1 put in its place.
+    /// The id has been read, and -1 put in its place unless it was read in a way the guest's
+    /// library never does (`Miss`).
     Done,
 }
 
@@ -336,6 +339,15 @@ struct Pipes {
 
 /// The service a process pipe connects to.
 const PROCESS_PIPE: &[u8] = b"pipe:GLProcessPipe";
+
+/// The service a GL thread's stream connects to. The renderer knows no other than these two
+/// (VirtioGpuPipe::CreateUnderlyingPipe), and aborts, which would take zeroemu and the
+/// whole device with it, on any other name.
+const GL_PIPE: &[u8] = b"pipe:opengles";
+
+/// What the guest's GL library writes to a process pipe once it is connected
+/// (VirtioGpuProcessPipe::TransferToHost).
+const CONFIRMATION: i32 = 100;
 
 /// The id a process pipe hands out that rcSetPuid ignores (render_control.cpp, kInvalidPUID).
 const NO_PROCESS_ID: [u8; 8] = [0xff; 8];
@@ -449,73 +461,93 @@ impl Pipes {
         // renderer didn't.
         let plain = p.stock && t.bx.y == 0 && t.bx.z == 0 && t.bx.h == 1 && t.bx.d == 1 && t.level == 0;
         let (ctx, x, w) = (p.ctx, t.bx.x as usize, t.bx.w as usize);
-        if !s.connected && write {
-            // The connect is the service's name, NUL-terminated. A pipe is taken as
-            // connected by its first write, whatever the renderer made of the name: one it
-            // doesn't know connects nothing, and a later write could still connect the
-            // process pipe, whose id zeroemu would then miss. The guest's library never does
-            // that, the miss is only what happened before zeroemu replaced the id (that
-            // process's objects are not freed), and telling would take the renderer's list
-            // of services, where a mistake would keep every GL transfer off the calling
-            // thread.
-            //
-            // The guest's pages stay writable to its other threads meanwhile, so the bytes
-            // are read once, into a copy of zeroemu's, which the renderer is handed as the
-            // transfer's iovec (see `Window`): what zeroemu tells the stream by and what
-            // the renderer connects are the same bytes. Only up to the process pipe's name
-            // and its NUL: a longer write is no process pipe's connect whatever its bytes,
-            // so nothing turns on them. And only within WINDOW_END of the pages' start, as
-            // the copy is that long: one that ends further in is taken as a longer one is,
-            // as the guest's library connects at 0 (VirtioGpuPipeStream::connect).
-            if !plain {
-                return Some(Handshake::Connect { ctx, process: None, window: None });
+        // Whatever the renderer would abort on is refused here, so that an app that speaks
+        // the pipe's protocol wrong gets an error and the device goes on. Everything the
+        // guest wrote is judged by a copy of zeroemu's, which the renderer is handed as the
+        // transfer's iovec (see `Window`), as the guest's pages stay writable to its other
+        // threads meanwhile.
+        let copy = |max: usize| (plain && w <= max && x + w <= WINDOW_END).then(|| Window::copy(&p.iov, x, w)).flatten();
+        if !s.connected {
+            if !write {
+                return Some(Handshake::Refuse("a read before the pipe was connected"));
             }
-            let window = (w <= PROCESS_PIPE.len() + 1 && x + w <= WINDOW_END).then(|| Window::copy(&p.iov, x, w)).flatten();
-            let process = window.as_ref().is_some_and(|win| named_process(&win.0[x..]));
-            return Some(Handshake::Connect { ctx, process: Some(process), window });
+            // The connect is the service's name, NUL-terminated. A longer write names none,
+            // whatever its bytes, nor does one zeroemu can't read: the guest's library
+            // connects at 0 with nothing but the name (VirtioGpuPipeStream::connect).
+            let window = copy(PROCESS_PIPE.len() + 1);
+            return Some(match window.as_ref().and_then(|win| names_process(&win.0[x..])).zip(window) {
+                Some((process, window)) => Handshake::Connect { ctx, process, window },
+                None => Handshake::Refuse("a connect to a service it doesn't have"),
+            });
         }
-        (s.process == ProcessPipe::Connected && !write && w >= NO_PROCESS_ID.len()).then(|| Handshake::Id { ctx, iov: plain.then(|| p.iov.clone()), at: x })
+        if s.process == ProcessPipe::No {
+            return None;
+        }
+        if write {
+            let window = copy(WINDOW_END).filter(|win| !s.confirmed && win.0[x..].starts_with(&CONFIRMATION.to_le_bytes()));
+            return Some(match window {
+                Some(window) => Handshake::Confirm { ctx, window },
+                None => Handshake::Refuse("a process pipe's write that is not its one confirmation"),
+            });
+        }
+        if s.process == ProcessPipe::Done || w < NO_PROCESS_ID.len() {
+            return Some(Handshake::Refuse("a process pipe's read that is not its one id"));
+        }
+        Some(Handshake::Id { ctx, iov: plain.then(|| p.iov.clone()), at: x })
     }
 
     /// Records a transfer `handshake` asked for, once it has succeeded, giving the guest
     /// -1 for a process pipe's id in the first 8 bytes of the read and leaving the rest.
-    /// Err if a connect couldn't be read or an id couldn't be replaced.
+    /// Err if an id couldn't be replaced.
     fn handshook(&mut self, h: Handshake) -> Result<(), Miss> {
         match h {
             Handshake::Connect { ctx, process, .. } => {
                 if let Some(s) = self.streams.get_mut(&ctx) {
                     s.connected = true;
-                    if process == Some(true) {
+                    if process {
                         s.process = ProcessPipe::Connected;
                     }
                 }
-                process.map(|_| ()).ok_or(Miss::Connect)
+                Ok(())
+            }
+            Handshake::Confirm { ctx, .. } => {
+                if let Some(s) = self.streams.get_mut(&ctx) {
+                    s.confirmed = true;
+                }
+                Ok(())
             }
             Handshake::Id { ctx, iov, at } => {
                 let replaced = iov.is_some_and(|iov| scatter(&iov, at, &NO_PROCESS_ID));
                 if let Some(s) = self.streams.get_mut(&ctx) {
-                    s.process = if replaced { ProcessPipe::Done } else { ProcessPipe::No };
+                    s.process = ProcessPipe::Done;
                 }
-                if replaced { Ok(()) } else { Err(Miss::Id) }
+                if replaced { Ok(()) } else { Err(Miss) }
             }
+            // Never made, so nothing to record.
+            Handshake::Refuse(_) => Ok(()),
         }
     }
 
-    /// The iovec the renderer is handed for a transfer `handshake` asked for: a connect's
-    /// copy where zeroemu made one, else none, when the renderer gathers from the
+    /// The iovec the renderer is handed for a transfer `handshake` asked for: zeroemu's copy
+    /// of a connect or a confirmation, else none, when the renderer gathers from the
     /// resource's own pages.
     fn handed(h: Option<&Handshake>) -> Vec<Iovec> {
         match h {
-            Some(Handshake::Connect { window: Some(win), .. }) => win.iov(),
+            Some(Handshake::Connect { window, .. } | Handshake::Confirm { window, .. }) => window.iov(),
             _ => Vec::new(),
         }
     }
 }
 
-/// Whether a connect's bytes name the process pipe, as the renderer compares them: after
-/// at most one trailing NUL (VirtioGpuPipe::CreateUnderlyingPipe).
-fn named_process(b: &[u8]) -> bool {
-    b.strip_suffix(b"\0").unwrap_or(b) == PROCESS_PIPE
+/// Whether a connect's bytes name the process pipe or a GL thread's, as the renderer
+/// compares them: after at most one trailing NUL (VirtioGpuPipe::CreateUnderlyingPipe).
+/// None if neither.
+fn names_process(b: &[u8]) -> Option<bool> {
+    match b.strip_suffix(b"\0").unwrap_or(b) {
+        PROCESS_PIPE => Some(true),
+        GL_PIPE => Some(false),
+        _ => None,
+    }
 }
 
 /// How far into a pipe's pages a first write may end and still be copied (see `Window`).
@@ -542,22 +574,19 @@ impl Window {
 }
 
 /// A transfer zeroemu takes part in, on the pipe of context `ctx`: its connect, which says
-/// whether it is a process pipe (None if its bytes are not where zeroemu reads them), with
-/// the copy of them the renderer is handed if zeroemu made one, or a process pipe's id
-/// (`iov` None if not where zeroemu writes it).
+/// whether it is a process pipe, or a process pipe's confirmation, each with the copy of its
+/// bytes the renderer is handed; a process pipe's id (`iov` None if not where zeroemu writes
+/// it); or one the renderer would abort on, and why, which is not made.
 enum Handshake {
-    Connect { ctx: u32, process: Option<bool>, window: Option<Window> },
+    Connect { ctx: u32, process: bool, window: Window },
+    Confirm { ctx: u32, window: Window },
     Id { ctx: u32, iov: Option<Arc<[(*mut u8, usize)]>>, at: usize },
+    Refuse(&'static str),
 }
 
-/// A handshake zeroemu could not take part in.
+/// An id the guest got as the renderer gave it.
 #[derive(Debug, PartialEq)]
-enum Miss {
-    /// A connect it couldn't read: a process pipe's would not be recognised.
-    Connect,
-    /// An id the guest got as the renderer gave it.
-    Id,
-}
+struct Miss;
 
 struct FenceSlot {
     handler: Option<Arc<dyn Fn(Fence) + Send + Sync>>,
@@ -858,6 +887,11 @@ impl Gfxstream {
         let r = self.worker.run(|| unsafe { (self.api.init)(params.as_mut_ptr(), params.len() as u64) });
         if r != 0 {
             return Err(format!("stream_renderer_init returned {r}"));
+        }
+        // SAFETY: init has filled the table in, and nothing else calls the renderer yet.
+        #[cfg(target_os = "macos")]
+        if !lookup(self._lib, "_ZN9gfxstream4host2gl7s_gles2E").is_ok_and(|t| unsafe { super::reattach::install(t) }) {
+            eprintln!("zeroemu: this renderer isn't one zeroemu knows: a screenshot or recording of a video may show old frames");
         }
         *self.live.write().unwrap_or_else(|p| p.into_inner()) = true;
         #[cfg(target_os = "macos")]
@@ -1259,6 +1293,9 @@ impl Gfxstream {
             pipes.res.get(&handle).map(|p| (pipes.own(p, t.ctx_id), p.ctx))
         };
         let Some((own, ctx)) = found else {
+            #[cfg(target_os = "macos")]
+            return ck(self.worker.run(|| super::reattach::uploading(|| call(&[]))));
+            #[cfg(not(target_os = "macos"))]
             return ck(self.worker.run(|| call(&[])));
         };
         let run = || {
@@ -1302,6 +1339,11 @@ impl Gfxstream {
     /// runs, so that what it reads of the pipe is what the transfer itself sees, and the
     /// guest's bytes of a connect are those zeroemu read (see `Window`).
     fn pipe_transfer(&self, h: Option<Handshake>, call: impl FnOnce(&[Iovec]) -> i32) -> i32 {
+        if let Some(Handshake::Refuse(why)) = h {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| eprintln!("zeroemu: refused an app's transfer that the renderer would abort on: {why} (said once)"));
+            return -22; // EINVAL
+        }
         let r = call(&Pipes::handed(h.as_ref()));
         if r != 0 {
             return r;
@@ -1309,11 +1351,7 @@ impl Gfxstream {
         let Some(h) = h else { return r };
         match self.pipes.lock().unwrap_or_else(|p| p.into_inner()).handshook(h) {
             Ok(()) => {}
-            Err(Miss::Connect) => {
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| eprintln!("zeroemu: a pipe was connected through a transfer laid out as the guest's GL library never does, so a process stream could not be recognised: if it was one, what its process makes in the renderer is not freed when it goes"));
-            }
-            Err(Miss::Id) => {
+            Err(Miss) => {
                 static ONCE: std::sync::Once = std::sync::Once::new();
                 ONCE.call_once(|| eprintln!("zeroemu: a process pipe's id could not be replaced with -1: what its process makes in the renderer is not freed when it goes"));
             }
@@ -1897,6 +1935,11 @@ mod tests {
         Some(p.handshook(h))
     }
 
+    /// Whether the transfer is kept from the renderer.
+    fn refused(p: &Pipes, handle: u32, t: &Transfer, write: bool) -> bool {
+        matches!(p.handshake(handle, t, write), Some(Handshake::Refuse(_)))
+    }
+
     /// Connects resource `handle` to `name`, written at the start of its pages.
     fn connect(p: &mut Pipes, mem: &Pages, handle: u32, name: &[u8]) {
         mem.put(0, name);
@@ -1913,15 +1956,16 @@ mod tests {
         pipe(&mut p, 7, 1, 64, 1, &iov);
         connect(&mut p, &mem, 7, b"pipe:GLProcessPipe\0");
         assert!(p.streams[&1].connected && p.streams[&1].process == ProcessPipe::Connected);
-        // The confirmation is no business of zeroemu's.
-        assert!(p.handshake(7, &row(19, 4), true).is_none());
+        mem.put(19, &CONFIRMATION.to_le_bytes());
+        assert_eq!(done(&mut p, 7, &row(19, 4), true), Some(Ok(())));
+        assert!(p.streams[&1].confirmed);
         // The renderer's own id, from its counter.
         mem.put(0, &7u64.to_le_bytes());
         assert_eq!(done(&mut p, 7, &row(0, 8), false), Some(Ok(())));
         assert_eq!(mem.get(0, 8), NO_PROCESS_ID);
         assert!(p.streams[&1].process == ProcessPipe::Done);
-        // What the pipe carries after is left alone.
-        assert!(p.handshake(7, &row(0, 8), false).is_none());
+        // It has nothing more to give, nor to take.
+        assert!(refused(&p, 7, &row(0, 8), false) && refused(&p, 7, &row(19, 4), true));
     }
 
     /// The renderer hands the id to any first read of 8 bytes or more, in its first 8:
@@ -1953,16 +1997,48 @@ mod tests {
         assert!(p.handshake(7, &row(0, 8), false).is_none());
     }
 
-    /// An id that can't be replaced isn't taken for done.
+    /// What the renderer aborts on never reaches it: a read before the connect; a connect
+    /// to a service it doesn't have, or laid out so that its name can't be read; a process
+    /// pipe's id read short or twice; and its confirmation wrong, short or twice. Each
+    /// leaves the pipe as it was, so the right transfer after it still goes through.
     #[test]
-    fn an_id_past_the_pages_is_not_done() {
+    fn what_the_renderer_aborts_on_is_refused() {
+        let mem = Pages::new();
+        let iov = mem.iov();
+        let mut p = contexts(&[1]);
+        pipe(&mut p, 7, 1, 64, 1, &iov);
+        assert!(refused(&p, 7, &row(0, 8), false), "a read before the connect");
+        for name in [&b"pipe:qemud:sensors\0"[..], b"pipe:opengles2\0", b"pipe:opengles\0\0", b"opengles\0", b"\0", b"", b"pipe:GLProcessPipe\0\0"] {
+            mem.put(0, name);
+            assert!(refused(&p, 7, &row(0, name.len() as u32), true), "{name:?}");
+        }
+        mem.put(0, b"pipe:opengles\0");
+        let second = Transfer { bx: Box3 { x: 0, y: 1, z: 0, w: 14, h: 1, d: 1 }, ..Transfer::default() };
+        assert!(refused(&p, 7, &second, true), "a name zeroemu can't read");
+        assert!(!p.streams[&1].connected);
+        connect(&mut p, &mem, 7, b"pipe:GLProcessPipe");
+        assert!(refused(&p, 7, &row(0, 7), false), "a short id read");
+        mem.put(0, &99i32.to_le_bytes());
+        assert!(refused(&p, 7, &row(0, 4), true), "another confirmation");
+        mem.put(0, &CONFIRMATION.to_le_bytes());
+        assert!(refused(&p, 7, &row(0, 3), true), "a short confirmation");
+        assert_eq!(done(&mut p, 7, &row(0, 4), true), Some(Ok(())));
+        assert!(refused(&p, 7, &row(0, 4), true), "a second confirmation");
+        assert_eq!(done(&mut p, 7, &row(0, 8), false), Some(Ok(())));
+        assert!(refused(&p, 7, &row(0, 8), false), "a second id read");
+    }
+
+    /// An id that can't be replaced is the guest's as the renderer gave it, and was still
+    /// the one there is.
+    #[test]
+    fn an_id_past_the_pages_is_missed() {
         let mem = Pages::new();
         let iov = mem.iov();
         let mut p = contexts(&[1]);
         p.streams.insert(1, Stream { connected: true, process: ProcessPipe::Connected, ..Stream::default() });
         pipe(&mut p, 7, 1, 64, 1, &iov);
-        assert_eq!(done(&mut p, 7, &row(60, 8), false), Some(Err(Miss::Id)));
-        assert!(p.streams[&1].process == ProcessPipe::No);
+        assert_eq!(done(&mut p, 7, &row(60, 8), false), Some(Err(Miss)));
+        assert!(p.streams[&1].process == ProcessPipe::Done);
     }
 
     /// A context has one pipe, which every pipe resource attached to it last transfers
@@ -1977,7 +2053,8 @@ mod tests {
         pipe(&mut p, 8, 1, 64, 1, &iov2);
         connect(&mut p, &one, 7, b"pipe:GLProcessPipe\0");
         // Connected: the second resource's first write is no connect of its own.
-        assert!(p.handshake(8, &row(0, 4), true).is_none());
+        two.put(0, &CONFIRMATION.to_le_bytes());
+        assert_eq!(done(&mut p, 8, &row(0, 4), true), Some(Ok(())));
         two.put(0, &7u64.to_le_bytes());
         assert_eq!(done(&mut p, 8, &row(0, 8), false), Some(Ok(())));
         assert_eq!(two.get(0, 8), NO_PROCESS_ID);
@@ -2017,14 +2094,13 @@ mod tests {
         mem.put(0, b"row zero");
         mem.put(32, b"row one!");
         let t = Transfer { bx: Box3 { x: 0, y: 1, z: 0, w: 8, h: 1, d: 1 }, ..Transfer::default() };
-        assert_eq!(done(&mut p, 7, &t, false), Some(Err(Miss::Id)));
+        assert_eq!(done(&mut p, 7, &t, false), Some(Err(Miss)));
         assert_eq!((mem.get(0, 8), mem.get(32, 8)), (b"row zero".to_vec(), b"row one!".to_vec()));
-        // Nor is a connect read from there: it can't be told for a process pipe's.
+        // Nor is a connect read from there: it can't be told for a service's, so it is refused.
         let mut p = contexts(&[1]);
         pipe(&mut p, 7, 1, 32, 2, &iov);
         mem.put(0, b"pipe:GLProcessPipe\0");
-        assert_eq!(done(&mut p, 7, &row(0, 19), true), Some(Err(Miss::Connect)));
-        assert!(p.streams[&1].connected && p.streams[&1].process == ProcessPipe::No);
+        assert!(refused(&p, 7, &row(0, 19), true) && !p.streams[&1].connected);
     }
 
     /// A pipe resource attached to two contexts may transfer through either's pipe, and
@@ -2185,9 +2261,9 @@ mod tests {
 
     /// A connect is told from the bytes the renderer is handed, whatever another guest
     /// thread writes to the pages between zeroemu's read and the renderer's: a name put
-    /// there after zeroemu read zeros connects nothing it doesn't know of, and zeros put
-    /// over the name after zeroemu read it don't keep the renderer from the process pipe
-    /// zeroemu recorded. Off the start, across runs, as the renderer finds it by x, and
+    /// there after zeroemu read zeros connects nothing, as the transfer is refused, and zeros
+    /// put over the name after zeroemu read it don't make the renderer abort, nor keep it
+    /// from the process pipe zeroemu recorded. Off the start, across runs, as the renderer finds it by x, and
     /// further in than the name is long.
     #[test]
     fn a_connect_is_told_from_the_bytes_the_renderer_is_handed() {
@@ -2201,11 +2277,15 @@ mod tests {
                 *g.pipes.lock().unwrap() = p;
                 mem.put(x, before);
                 *FAKE_WRITE.lock().unwrap() = FakeWrite { pages: iov.iter().map(|&(at, n)| (at as usize, n)).collect(), after: after.to_vec(), read: None };
-                assert_eq!(g.xfer(fake_write, 7, &row(x as u32, 19), true), Ok(()), "at {x}");
-                assert_eq!(mem.get(x, 19), after, "the guest's other thread did not write");
-                assert_eq!(FAKE_WRITE.lock().unwrap().read.as_deref(), Some(before), "at {x}: the renderer was handed other bytes than zeroemu told by");
+                let made = g.xfer(fake_write, 7, &row(x as u32, 19), true);
+                assert_eq!(made, if process { Ok(()) } else { Err(22) }, "at {x}");
+                let read = FAKE_WRITE.lock().unwrap().read.take();
+                assert_eq!(read.as_deref(), process.then_some(before), "at {x}: the renderer was handed other bytes than zeroemu told by");
+                if process {
+                    assert_eq!(mem.get(x, 19), after, "the guest's other thread did not write");
+                }
                 let p = g.pipes.lock().unwrap();
-                assert!(p.streams[&1].connected && (p.streams[&1].process == ProcessPipe::Connected) == process);
+                assert!(p.streams[&1].connected == process && (p.streams[&1].process == ProcessPipe::Connected) == process);
             }
         }
     }

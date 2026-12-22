@@ -14,7 +14,7 @@ const INCOMPAT_EXTENTS: u32 = 0x40;
 const INCOMPAT_64BIT: u32 = 0x80;
 const INCOMPAT_FLEX_BG: u32 = 0x200;
 const INCOMPAT_SUPPORTED: u32 = INCOMPAT_FILETYPE | INCOMPAT_EXTENTS | INCOMPAT_64BIT | INCOMPAT_FLEX_BG
-    | 0x10 /* meta_bg */ | 0x1000 /* csum_seed */ | 0x4 /* recover: read-only, ignore journal */;
+    | 0x2000 /* csum_seed */;
 const EXTENTS_FL: u32 = 0x80000;
 const INLINE_DATA_FL: u32 = 0x1000_0000;
 const EXTENT_MAGIC: u16 = 0xf30a;
@@ -76,19 +76,30 @@ impl Ext4 {
                 incompat & !INCOMPAT_SUPPORTED
             )));
         }
+        // Blocks of up to 32 KiB: a directory entry's length has a form of its own in
+        // 64 KiB ones.
+        if le32(&sb, 24) > 5 {
+            return Err(invalid("ext4: bad superblock"));
+        }
         let bs = 1024u64 << le32(&sb, 24);
         let has_64bit = incompat & INCOMPAT_64BIT != 0;
-        let rev = le32(&sb, 76);
+        let inode_size = if le32(&sb, 76) >= 1 { le16(&sb, 88) as u64 } else { 128 };
+        let desc_size = if has_64bit { le16(&sb, 254) as u64 } else { 32 };
+        // As ext4_inode_info_init and __ext4_fill_super check them.
+        if !inode_size.is_power_of_two() || !(128..=bs).contains(&inode_size) || !desc_size.is_power_of_two() || has_64bit && !(64..=1024).contains(&desc_size) {
+            return Err(invalid("ext4: bad superblock"));
+        }
+        // A group's inodes fill a block of its table at least, and fit its bitmap's block.
+        if !(bs / inode_size..=bs * 8).contains(&(le32(&sb, 40) as u64)) {
+            return Err(invalid("ext4: bad superblock"));
+        }
         Ok(Arc::new(Ext4 {
             bs,
             inodes_per_group: le32(&sb, 40) as u64,
-            inode_size: if rev >= 1 { le16(&sb, 88) as u64 } else { 128 },
-            desc_size: if has_64bit {
-                (le16(&sb, 254) as u64).max(32)
-            } else {
-                32
-            },
-            desc_table: (le32(&sb, 20) as u64 + 1) * bs,
+            inode_size,
+            desc_size,
+            // The block after the superblock's (descriptor_loc).
+            desc_table: (1024 / bs + 1) * bs,
             has_64bit,
             dev,
             meta: Mutex::default(),
@@ -115,7 +126,8 @@ impl Ext4 {
         if self.has_64bit && self.desc_size >= 64 {
             table |= (le32(&desc, 0x28) as u64) << 32;
         }
-        self.dev.read_vec(table * self.bs + index * self.inode_size, len as usize)
+        let table = table.checked_mul(self.bs).ok_or_else(|| invalid("ext4: bad inode table"))?;
+        self.dev.read_vec(table.saturating_add(index * self.inode_size), len as usize)
     }
 
     pub fn inode(&self, ino: u64) -> io::Result<Inode> {
@@ -159,7 +171,8 @@ impl Ext4 {
     }
 
     /// struct ext4_xattr_entry records from `first` up to a zero word;
-    /// values sit at offsets into `area`, or in an EA inode.
+    /// values sit at offsets into `area`. One in an inode of its own is refused: only an
+    /// image with the ea_inode feature has those, which `open` refuses.
     fn parse_xattrs(&self, area: &[u8], first: usize, ino: u64, out: &mut Vec<(String, Vec<u8>)>) -> io::Result<()> {
         let bad = || invalid(format!("ext4: corrupt xattrs (inode {ino})"));
         let mut p = first;
@@ -168,7 +181,7 @@ impl Ext4 {
             let (nlen, index, voff, inum, vsize) = (e[0] as usize, e[1], le16(e, 2) as usize, le32(e, 4) as u64, le32(e, 8) as usize);
             let name = area.get(p + 16..p + 16 + nlen).ok_or_else(bad)?;
             let value = if inum != 0 {
-                self.read(&self.inode(inum)?)?.get(..vsize).ok_or_else(bad)?.to_vec()
+                return Err(bad());
             } else {
                 area.get(voff..voff + vsize).ok_or_else(bad)?.to_vec()
             };
@@ -186,6 +199,11 @@ impl Ext4 {
         let keep = matches!(ino.mode & 0o170000, 0o040000 | 0o120000);
         if keep && let Some(d) = self.meta.lock().unwrap().get(&ino.ino) {
             return Ok(d.clone());
+        }
+        // No directory is larger than its image, nor a symlink than a block: a damaged size.
+        let most = if ino.mode & 0o170000 == 0o120000 { self.bs } else { self.dev.len() };
+        if keep && ino.size > most {
+            return Err(invalid(format!("ext4: bad size (inode {})", ino.ino)));
         }
         let mut v = vec![0; ino.size as usize];
         let n = self.read_range(ino, 0, &mut v)?;
@@ -237,11 +255,15 @@ impl Ext4 {
         }
         let mut runs = Vec::new();
         if ino.flags & EXTENTS_FL != 0 {
-            self.extent_runs(&ino.block, &mut runs, 0)?;
+            self.extent_runs(&ino.block, &mut runs, None)?;
         } else {
             self.indirect_runs(&ino.block, ino.size.div_ceil(self.bs), &mut runs)?;
         }
         runs.sort_unstable();
+        // read_range finds where to start by where runs end, which must be in order too.
+        if runs.windows(2).any(|r| r[0].0 + r[0].2 > r[1].0) {
+            return Err(invalid(format!("ext4: overlapping extents (inode {})", ino.ino)));
+        }
         let runs: Arc<[Run]> = runs.into();
         let mut kept = self.maps.lock().unwrap();
         if kept.values().map(|r| r.len()).sum::<usize>() + runs.len() > RUNS_KEPT {
@@ -256,13 +278,15 @@ impl Ext4 {
         &self,
         node: &[u8],
         runs: &mut Vec<(u64, u64, u64)>,
-        depth_guard: u32,
+        // The depth its parent says it has; the root's own may be up to 5.
+        want: Option<u16>,
     ) -> io::Result<()> {
-        if le16(node, 0) != EXTENT_MAGIC || depth_guard > 8 {
-            return Err(invalid("ext4: bad extent header"));
-        }
         let entries = le16(node, 2) as usize;
         let depth = le16(node, 6);
+        // As __ext4_ext_check: entries that fit the node, each level one less deep.
+        if le16(node, 0) != EXTENT_MAGIC || 12 + entries * 12 > node.len() || want.map_or(depth > 5, |d| depth != d) {
+            return Err(invalid("ext4: bad extent header"));
+        }
         for i in 0..entries {
             let e = &node[12 + i * 12..24 + i * 12];
             if depth == 0 {
@@ -278,7 +302,7 @@ impl Ext4 {
             } else {
                 let leaf = (le16(e, 8) as u64) << 32 | le32(e, 4) as u64;
                 let child = self.dev.read_vec(leaf * self.bs, self.bs as usize)?;
-                self.extent_runs(&child, runs, depth_guard + 1)?;
+                self.extent_runs(&child, runs, Some(depth - 1))?;
             }
         }
         Ok(())
@@ -402,8 +426,8 @@ mod tests {
     }
 
     /// 1 KiB blocks, 256-byte inodes in a table at block 4. Inode 12 has an
-    /// in-inode label and an xattr block (block 9); 13 has none; 14 keeps its
-    /// value in EA inode 15, whose data is block 10.
+    /// in-inode label and an xattr block (block 9); 13 has none; 14 has one whose
+    /// value is said to be in inode 15, whose data is block 10.
     fn fixture() -> Arc<Ext4> {
         let mut img = vec![0u8; 12 * 1024];
         let sb = 1024;
@@ -435,7 +459,7 @@ mod tests {
         put(&mut img, blk + 32 + e1.len(), &entry(7, "data", 1012, 0, 0)); // system.data: hidden
         put(&mut img, blk + 1000, b"text/plain");
         inode(&mut img, 13);
-        // Inode 14: trusted.big lives in EA inode 15 (block map, one block).
+        // Inode 14: trusted.big names inode 15, a file (block map, one block).
         let at = inode(&mut img, 14);
         put(&mut img, at + 160, &XATTR_MAGIC.to_le_bytes());
         put(&mut img, at + 164, &entry(4, "big", 0, 15, 5));
@@ -447,7 +471,7 @@ mod tests {
     }
 
     #[test]
-    fn xattrs_in_inode_block_and_ea_inode() {
+    fn xattrs_in_inode_and_block() {
         let fs = fixture();
         let attrs = fs.xattrs(12).unwrap();
         let names: Vec<&str> = attrs.iter().map(|(n, _)| n.as_str()).collect();
@@ -456,7 +480,7 @@ mod tests {
         assert_eq!(fs.getxattr(12, "user.mime_type").unwrap(), b"text/plain");
         assert_eq!(fs.getxattr(12, "system.data"), Err(ENODATA));
         assert_eq!(fs.listxattr(13).unwrap(), Vec::<String>::new());
-        assert_eq!(fs.getxattr(14, "trusted.big").unwrap(), b"hello");
+        assert!(fs.xattrs(14).is_err(), "a file's contents are no attribute");
         assert_eq!(fs.setxattr(12, "user.x", b"", 0), Err(EROFS));
     }
 
@@ -467,6 +491,97 @@ mod tests {
         put(&mut img, 4096 + 11 * 256 + 164, &entry(6, "selinux", 200, 0, 24)); // runs past the inode
         let fs = Ext4::open(Arc::new(MemDev(img.into()))).unwrap();
         assert!(fs.xattrs(12).is_err());
+    }
+
+    /// Superblocks Linux refuses, or whose layout this reader would misread.
+    #[test]
+    fn open_refuses_what_it_would_misread() {
+        let good = fixture();
+        let open = |at: usize, v: &[u8]| {
+            let mut img = good.dev.read_vec(0, good.dev.len() as usize).unwrap();
+            put(&mut img, 1024 + at, v);
+            Ext4::open(Arc::new(MemDev(img.into())))
+        };
+        assert!(open(96, &0x2000u32.to_le_bytes()).is_ok(), "csum_seed");
+        for (what, bit) in [("meta_bg", 0x10u32), ("dirdata", 0x1000), ("needs recovery", 0x4)] {
+            assert!(open(96, &bit.to_le_bytes()).is_err(), "{what}");
+        }
+        assert!(open(24, &6u32.to_le_bytes()).is_err(), "64 KiB blocks");
+        for size in [0u16, 64, 200, 2048] {
+            assert!(open(88, &size.to_le_bytes()).is_err(), "inodes of {size} bytes in 1 KiB blocks");
+        }
+        for n in [0u32, 1, 3, 8193] {
+            assert!(open(40, &n.to_le_bytes()).is_err(), "{n} inodes a group");
+        }
+        assert!(open(96, &INCOMPAT_64BIT.to_le_bytes()).is_err(), "64bit, with descriptors of 0 bytes");
+    }
+
+    /// A damaged inode is an error, not a panic nor a huge allocation.
+    #[test]
+    fn damaged_extents_and_sizes_are_errors() {
+        let good = fixture();
+        let read = |entries: u16, depth: u16, size: u32| {
+            let mut img = good.dev.read_vec(0, good.dev.len() as usize).unwrap();
+            let at = 4096 + 12 * 256; // inode 13
+            put(&mut img, at, &0o040755u16.to_le_bytes());
+            put(&mut img, at + 4, &1024u32.to_le_bytes());
+            put(&mut img, at + 108, &size.to_le_bytes()); // i_size_high
+            put(&mut img, at + 32, &EXTENTS_FL.to_le_bytes());
+            put(&mut img, at + 40, &EXTENT_MAGIC.to_le_bytes());
+            put(&mut img, at + 42, &entries.to_le_bytes());
+            put(&mut img, at + 46, &depth.to_le_bytes());
+            // An index entry and an extent both: block 11, whose own header is at depth 1.
+            put(&mut img, at + 52, &[0, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0]);
+            put(&mut img, 11 * 1024, &EXTENT_MAGIC.to_le_bytes());
+            put(&mut img, 11 * 1024 + 2, &1u16.to_le_bytes());
+            put(&mut img, 11 * 1024 + 6, &1u16.to_le_bytes());
+            put(&mut img, 11 * 1024 + 16, &11u32.to_le_bytes()); // itself
+            let fs = Ext4::open(Arc::new(MemDev(img.into()))).unwrap();
+            fs.read(&fs.inode(13).unwrap()).map(|d| d.len())
+        };
+        assert_eq!(read(0, 0, 0).unwrap(), 1024, "no extents: a hole");
+        assert!(read(5, 0, 0).is_err(), "more entries than i_block holds");
+        assert!(read(1, 1, 0).is_err(), "a child no less deep than its parent");
+        assert!(read(0, 6, 0).is_err(), "deeper than ext4 goes");
+        assert!(read(0, 0, 0xffff).is_err(), "larger than the image");
+    }
+
+    /// A file may be larger than its image (it has holes), but a symlink no longer than a
+    /// block.
+    #[test]
+    fn sparse_files_read_and_long_symlinks_dont() {
+        let good = fixture();
+        let mut img = good.dev.read_vec(0, good.dev.len() as usize).unwrap();
+        put(&mut img, 4096 + 12 * 256 + 4, &(1u32 << 20).to_le_bytes()); // inode 13, no blocks
+        put(&mut img, 4096 + 13 * 256, &0o120777u16.to_le_bytes()); // inode 14, within the image
+        put(&mut img, 4096 + 13 * 256 + 4, &1025u32.to_le_bytes());
+        let fs = Ext4::open(Arc::new(MemDev(img.into()))).unwrap();
+        let data = fs.read(&fs.inode(13).unwrap()).unwrap();
+        assert!(data.len() == 1 << 20 && data.iter().all(|&b| b == 0));
+        assert!(fs.read(&fs.inode(14).unwrap()).is_err());
+    }
+
+    /// Extents that overlap are an error, not a panic: a read past the end of a short one
+    /// inside two longer ones started at the first of them.
+    #[test]
+    fn overlapping_extents_are_an_error() {
+        let good = fixture();
+        let read = |extents: &[(u32, u16)]| {
+            let mut img = good.dev.read_vec(0, good.dev.len() as usize).unwrap();
+            let at = 4096 + 12 * 256; // inode 13
+            put(&mut img, at + 4, &(8 * 1024u32).to_le_bytes());
+            put(&mut img, at + 32, &EXTENTS_FL.to_le_bytes());
+            put(&mut img, at + 40, &EXTENT_MAGIC.to_le_bytes());
+            put(&mut img, at + 42, &(extents.len() as u16).to_le_bytes());
+            for (i, (logical, len)) in extents.iter().enumerate() {
+                put(&mut img, at + 52 + i * 12, &logical.to_le_bytes());
+                put(&mut img, at + 56 + i * 12, &len.to_le_bytes());
+            }
+            let fs = Ext4::open(Arc::new(MemDev(img.into()))).unwrap();
+            fs.read_range(&fs.inode(13).unwrap(), 5 * 1024, &mut [0; 1024])
+        };
+        assert_eq!(read(&[(0, 2), (2, 1), (3, 5)]).unwrap(), 1024);
+        assert!(read(&[(0, 8), (1, 7), (2, 1)]).is_err());
     }
 
     /// APEX payloads in the SDK image are ext4; their labels come from the build.

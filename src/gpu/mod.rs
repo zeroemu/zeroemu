@@ -83,6 +83,14 @@ pub fn choose_device() -> Option<String> {
     None
 }
 
+/// Whether zeroemu's windows stay behind the user's (ZEROEMU_BACKGROUND).
+pub fn in_background() -> bool {
+    #[cfg(target_os = "macos")]
+    return window::background();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 pub fn activate_device_list(pid: u32) {
     #[cfg(target_os = "macos")]
     if !window::background() {

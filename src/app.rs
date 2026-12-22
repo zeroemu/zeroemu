@@ -173,6 +173,9 @@ pub fn open_list() -> Result<(), String> {
     let bundle = bundle().ok_or("zeroemu isn't running from zeroemu.app")?;
     let mut open = std::process::Command::new("/usr/bin/open");
     open.arg("-n");
+    if crate::gpu::in_background() {
+        open.arg("-g"); // or LaunchServices brings it forward
+    }
     for (k, v) in std::env::vars_os() {
         let name = k.to_string_lossy();
         if name.starts_with("ZEROEMU_") || ["HOME", "ANDROID_HOME", "ANDROID_SDK_ROOT"].contains(&&*name) {

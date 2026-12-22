@@ -40,8 +40,14 @@ send() { limit 10 sh -c 'printf "%s\n" "$1" > "$2"' - "$*" "$TMP/in"; }
 # Whether its window has come to the front, looked at all through the boot. A click on it
 # brings it there too, and fails the check.
 came_forward=
-watch_front() { lsappinfo info -only pid "$(lsappinfo front)" | grep -qx "\"pid\"=$pid" && came_forward=yes; }
-never_in_front() { watch_front; [ -z "$came_forward" ]; }
+looks=0
+watch_front() {
+    front=$(lsappinfo info -only pid "$(lsappinfo front)" | sed -n 's/^"pid"=//p')
+    [ -n "$front" ] && looks=$((looks + 1))
+    [ "$front" = "$pid" ] && came_forward=yes
+}
+# With no look having found any app in front, nothing is known: a failure too.
+never_in_front() { watch_front; [ "$looks" -gt 0 ] && [ -z "$came_forward" ]; }
 
 serial=
 n=0
@@ -196,7 +202,8 @@ touch_at() { # the shown U and V, then the panel's X and Y it must land on, as f
     kill $reader 2>/dev/null; wait $reader 2>/dev/null
     x=$(awk '/ABS_MT_POSITION_X/ {print $3; exit}' "$TMP/touch" | tr -d '\r')
     y=$(awk '/ABS_MT_POSITION_Y/ {print $3; exit}' "$TMP/touch" | tr -d '\r')
-    [ -n "$x" ] && [ -n "$y" ] && [ -n "$range" ] || { echo "     no touch reached Android (its range: ${range:-unknown})"; return 1; }
+    [ -n "$x" ] && [ -n "$y" ] || { echo "     no touch reached Android"; return 1; }
+    [ -n "$range" ] || { echo "     landed at $((0x$x)) $((0x$y)), but the panel's range is unknown"; return 1; }
     awk -v x="$(printf %d "0x$x")" -v y="$(printf %d "0x$y")" -v range="$range" -v want_x="$3" -v want_y="$4" \
         'BEGIN { split(range, m, " "); dx = x / m[1] - want_x; dy = y / m[2] - want_y; exit !(m[1] > 0 && dx * dx < 0.0004 && dy * dy < 0.0004) }'
     landed=$?

@@ -79,13 +79,15 @@ pub fn choose() -> Option<String> {
         Ok(lock) => lock,
         Err(pid) => {
             if let Some(pid) = pid {
-                super::activate_pid(pid);
+                crate::gpu::activate_device_list(pid);
             }
             return None;
         }
     };
     let Some(store) = Store::open() else {
-        super::alert("zeroemu can't keep devices", "HOME isn't set, so there's nowhere to keep them.", false);
+        let why = "HOME isn't set, so there's nowhere to keep them.";
+        eprintln!("zeroemu can't keep devices: {why}");
+        crate::gpu::alert_failure("zeroemu can't keep devices", why, None);
         return None;
     };
     let images = installed_images();
@@ -164,6 +166,7 @@ pub fn snapshot(dir: &std::path::Path) -> Result<(), String> {
     let images = installed_images();
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     with_pool(|| unsafe {
+        register_in_background();
         let app = msg0(cls("NSApplication"), sel("sharedApplication"));
         msg_i64(app, sel("setActivationPolicy:"), 2); // prohibited: no Dock icon
         set_app_icon(app);

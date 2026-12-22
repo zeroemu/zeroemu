@@ -1,8 +1,8 @@
 class Zeroemu < Formula
   desc "Run Android's system image on Apple Silicon with no guest kernel"
   homepage "https://github.com/zeroemu/zeroemu"
-  url "https://github.com/zeroemu/zeroemu/archive/refs/tags/v0.6.1.tar.gz"
-  sha256 "f0c96e70e8fb3e5f9c17d2bee73d26813748d8b674874697661d12670a6de2ea"
+  url "https://github.com/zeroemu/zeroemu/archive/refs/tags/v0.7.0.tar.gz"
+  sha256 "a290120f854dac4303d5d081e103565c55bd51080c2911785dcaac58c5082a47"
   license "Apache-2.0"
   head "https://github.com/zeroemu/zeroemu.git", branch: "main"
 

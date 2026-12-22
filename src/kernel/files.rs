@@ -3409,7 +3409,8 @@ impl super::drm::Io for DrmIo<'_> {
     fn add_sync(&mut self, sync: super::drm::SyncFile, cloexec: bool) -> Result<i64, i64> {
         self.t.files().alloc(File::new(Kind::Sync(sync), 0), cloexec, 0)
     }
-    fn add_dma(&mut self, dma: super::drm::DmaBuf, access: u32, cloexec: bool) -> Result<i64, i64> {
+    fn add_dma(&mut self, dma: super::drm::DmaBuf, cloexec: bool) -> Result<i64, i64> {
+        let access = dma.access();
         let file = File::new(Kind::DmaBuf(dma), access);
         let _ = file.opened_for.set(access);
         self.t.files().alloc(file, cloexec, 0)

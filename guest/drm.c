@@ -208,9 +208,14 @@ int cmain(void) {
     }
 
     memset(buf, 0, 12);
-    w32(buf, 0, hhandle);
-    check(xioctl(rd, ioc(3, 'd', 0x2d, 12), buf) == 0 && sys(NR_mmap, 0, 16384, PROT_RW, MAP_SHARED, (int)r32(buf, 8), 0) == -13,
+    w32(buf, 0, ghandle);
+    check(xioctl(rd, ioc(3, 'd', 0x2d, 12), buf) == 0 && sys(NR_mmap, 0, 4096, PROT_RW, MAP_SHARED, (int)r32(buf, 8), 0) == -13,
           "PRIME handle to fd without DRM_RDWR: no writable mapping, EACCES");
+    memset(buf, 0, 12);
+    w32(buf, 0, ghandle);
+    w32(buf, 4, 2 /* DRM_RDWR */);
+    check(xioctl(rd, ioc(3, 'd', 0x2d, 12), buf) == 0 && sys(NR_mmap, 0, 4096, PROT_RW, MAP_SHARED, (int)r32(buf, 8), 0) == -13,
+          "exporting it again with DRM_RDWR gives the same dma-buf, no more writable");
     memset(buf, 0, 12);
     w32(buf, 0, hhandle);
     w32(buf, 4, 2 /* DRM_RDWR */);
@@ -222,6 +227,27 @@ int cmain(void) {
     memset(buf, 0, 12);
     w32(buf, 8, (u32)dma);
     check(card >= 0 && xioctl(card, ioc(3, 'd', 0x2e, 12), buf) == 0 && r32(buf, 0) >= 1, "PRIME fd to handle");
+    {
+        // As minigbm does for the planes of a picture: each exported and imported by itself.
+        u32 first = r32(buf, 0);
+        memset(buf, 0, 12);
+        w32(buf, 0, hhandle);
+        w32(buf, 4, 2 /* DRM_RDWR */);
+        check(xioctl(rd, ioc(3, 'd', 0x2d, 12), buf) == 0, "PRIME handle to a second fd");
+        u32 dma2 = r32(buf, 8);
+        memset(buf, 0, 12);
+        w32(buf, 8, dma2);
+        check(xioctl(card, ioc(3, 'd', 0x2e, 12), buf) == 0 && r32(buf, 0) == first, "importing a buffer again gives the handle it has");
+        memset(buf, 0, 12);
+        w32(buf, 8, dma2);
+        check(xioctl(rd, ioc(3, 'd', 0x2e, 12), buf) == 0 && r32(buf, 0) == hhandle, "importing a buffer where it was made gives its own handle");
+        memset(buf, 0, 8);
+        w32(buf, 0, first);
+        check(xioctl(card, ioc(3, 'd', 0x09, 8), buf) == 0, "GEM_CLOSE an import");
+        memset(buf, 0, 12);
+        w32(buf, 0, first);
+        check(xioctl(card, ioc(3, 'd', 0x2d, 12), buf) == -2, "one close ends every import of it: ENOENT");
+    }
 
     memset(buf, 0, 40);
     w32(buf, 0, 2); // FENCE_FD_OUT

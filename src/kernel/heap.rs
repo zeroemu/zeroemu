@@ -91,7 +91,7 @@ impl Heap {
         }
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let pages = Pages { obj: SharedObject::new(phys.clone()), size: len, ino: NEXT.fetch_add(1, Ordering::Relaxed) };
-        let fd = io.add_dma(DmaBuf::of_heap(pages), fd_flags & O_ACCMODE_FLAGS, fd_flags & O_CLOEXEC_FLAG != 0)?;
+        let fd = io.add_dma(DmaBuf::of_heap(pages, fd_flags & O_ACCMODE_FLAGS), fd_flags & O_CLOEXEC_FLAG != 0)?;
         b[8..12].copy_from_slice(&(fd as u32).to_le_bytes());
         if cmd & IOC_READ != 0 {
             io.write_mem(arg, &b[..size])?;

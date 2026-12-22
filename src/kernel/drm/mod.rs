@@ -78,7 +78,7 @@ pub trait Io {
     fn write_mem(&mut self, addr: u64, data: &[u8]) -> Result<(), i64>;
     fn add_sync(&mut self, sync: SyncFile, cloexec: bool) -> Result<i64, i64>;
     /// `access` is the descriptor's O_ACCMODE bits, which its mappings are held to.
-    fn add_dma(&mut self, dma: DmaBuf, access: u32, cloexec: bool) -> Result<i64, i64>;
+    fn add_dma(&mut self, dma: DmaBuf, cloexec: bool) -> Result<i64, i64>;
     fn sync_of(&mut self, fd: i64) -> Result<SyncFile, i64>;
     fn dma_of(&mut self, fd: i64) -> Result<DmaBuf, i64>;
     fn comm(&self) -> String;
@@ -282,6 +282,9 @@ struct Resource {
     /// Behind an Arc of its own, so that `stats` can read it without holding the
     /// resource, and so never be the one that frees it.
     attached: Arc<Mutex<Attached>>,
+    /// The dma-buf it is exported as, while a descriptor, a mapping or a file's handle
+    /// holds that (see `Gems::export`).
+    dma: Mutex<Weak<Export>>,
     gpu: Arc<dyn GpuBackend>,
     phys: Arc<PhysMem>,
 }
@@ -424,6 +427,8 @@ pub struct DmaBuf(Arc<Export>);
 
 struct Export {
     mem: Exported,
+    /// The access mode (O_ACCMODE) of its descriptors, all of them one open file in Linux.
+    access: u32,
     /// DMA_BUF_SET_NAME's.
     name: Mutex<String>,
 }
@@ -435,17 +440,29 @@ enum Exported {
 }
 
 impl DmaBuf {
-    fn of_gem(gem: Arc<Gem>) -> DmaBuf {
-        DmaBuf::new(Exported::Gem(gem))
+    /// The dma-buf of a GPU buffer: the one it already has, whatever `access` that was
+    /// made with, or a new one (drm_gem_prime_handle_to_dmabuf, drivers/gpu/drm/drm_prime.c).
+    fn of_gem(gem: &Arc<Gem>, access: u32) -> DmaBuf {
+        let mut slot = gem.res.dma.lock().unwrap();
+        if let Some(e) = slot.upgrade() {
+            return DmaBuf(e);
+        }
+        let dma = DmaBuf::new(Exported::Gem(gem.clone()), access);
+        *slot = Arc::downgrade(&dma.0);
+        dma
     }
 
-    pub fn of_heap(pages: super::heap::Pages) -> DmaBuf {
-        DmaBuf::new(Exported::Heap(pages))
+    pub fn of_heap(pages: super::heap::Pages, access: u32) -> DmaBuf {
+        DmaBuf::new(Exported::Heap(pages), access)
     }
 
-    fn new(mem: Exported) -> DmaBuf {
+    fn new(mem: Exported, access: u32) -> DmaBuf {
         DMABUFS.fetch_add(1, Ordering::Relaxed);
-        DmaBuf(Arc::new(Export { mem, name: Mutex::new(String::new()) }))
+        DmaBuf(Arc::new(Export { mem, access, name: Mutex::new(String::new()) }))
+    }
+
+    pub fn access(&self) -> u32 {
+        self.0.access
     }
 
     pub fn mmap(&self, offset: u64, len: u64, shared: bool) -> Result<Backing, i64> {
@@ -462,8 +479,7 @@ impl DmaBuf {
         }
     }
 
-    /// Its inode number: the same for two exports of one GPU buffer, which Linux makes
-    /// one dma-buf of, and no other's.
+    /// Its inode number, no other dma-buf's.
     pub fn ino(&self) -> u64 {
         match &self.0.mem {
             Exported::Gem(gem) => gem.res.id as u64,
@@ -602,7 +618,7 @@ impl Device {
             dev: self.clone(),
             card: block::minor(rdev) == 0,
             st: Mutex::new(OpenSt { ctx: 0, capset: 0, poll_mask: 0, atomic_cap: false }),
-            gems: Mutex::new(Gems { next: 1, off: crate::mm::program_page_size(), map: HashMap::new(), count: HashMap::new() }),
+            gems: Mutex::new(Gems { next: 1, off: crate::mm::program_page_size(), map: HashMap::new(), by_res: HashMap::new(), prime: HashMap::new() }),
             attaching: Mutex::new(()),
             creating: Mutex::new(()),
             events: Arc::new(Evq { q: Mutex::new(VecDeque::new()) }),
@@ -738,8 +754,14 @@ struct Gems {
     next: u32,
     off: u64,
     map: HashMap<u32, Arc<Gem>>,
-    /// How many of `map`'s handles each resource has, by id.
-    count: HashMap<u32, u32>,
+    /// The handle each resource in `map` has here, by the resource's id. A file has one
+    /// handle to a buffer, however often it imports it (drm_gem_prime_fd_to_handle,
+    /// drivers/gpu/drm/drm_prime.c): minigbm imports each plane of a picture by itself
+    /// and refuses the picture unless every plane gave the same handle.
+    by_res: HashMap<u32, u32>,
+    /// The dma-bufs of the handles that were exported or imported, which keep them, with
+    /// their name and access mode, once their descriptors are closed.
+    prime: HashMap<u32, DmaBuf>,
 }
 
 impl Gems {
@@ -754,23 +776,24 @@ impl Gems {
         self.next = self.next.wrapping_add(1).max(1);
         let gem = Arc::new(Gem { mmap_off: self.alloc_off(res.size), res });
         self.map.insert(handle, gem.clone());
-        *self.count.entry(gem.res.id).or_default() += 1;
+        self.by_res.insert(gem.res.id, handle);
         HANDLES.fetch_add(1, Ordering::Relaxed);
         (handle, gem)
     }
 
-    /// The handle's object, and whether it was the file's last handle to its resource.
-    fn remove(&mut self, handle: u32) -> Option<(Arc<Gem>, bool)> {
+    /// The handle's dma-buf, made if its buffer has none.
+    fn export(&mut self, handle: u32, access: u32) -> Result<DmaBuf, i64> {
+        let gem = self.map.get(&handle).ok_or(ENOENT)?;
+        Ok(self.prime.entry(handle).or_insert_with(|| DmaBuf::of_gem(gem, access)).clone())
+    }
+
+    /// The handle's object and dma-buf, for the caller to drop without this locked: the
+    /// last hold on a buffer waits for the renderer.
+    fn remove(&mut self, handle: u32) -> Option<(Arc<Gem>, Option<DmaBuf>)> {
         let gem = self.map.remove(&handle)?;
         HANDLES.fetch_sub(1, Ordering::Relaxed);
-        let n = self.count.get_mut(&gem.res.id).map(|n| {
-            *n -= 1;
-            *n
-        });
-        if n == Some(0) {
-            self.count.remove(&gem.res.id);
-        }
-        Some((gem, n == Some(0)))
+        self.by_res.remove(&gem.res.id);
+        Some((gem, self.prime.remove(&handle)))
     }
 }
 
@@ -841,15 +864,13 @@ impl Drop for Open {
         drop(gone);
         // As Linux closes a file (drm_release): its handles first, each detaching its
         // object from the file's context (see Resource::detach), then the context.
-        let gems = std::mem::take(&mut self.gems.get_mut().unwrap_or_else(|p| p.into_inner()).map);
-        HANDLES.fetch_sub(gems.len() as u64, Ordering::Relaxed);
-        let mut done = std::collections::HashSet::new();
-        for g in gems.values() {
-            if done.insert(g.res.id) {
-                g.res.detach(ctx);
-            }
+        let gems = self.gems.get_mut().unwrap_or_else(|p| p.into_inner());
+        let (map, prime) = (std::mem::take(&mut gems.map), std::mem::take(&mut gems.prime));
+        HANDLES.fetch_sub(map.len() as u64, Ordering::Relaxed);
+        for g in map.values() {
+            g.res.detach(ctx);
         }
-        drop(gems);
+        drop((map, prime));
         if ctx != 0 {
             self.dev.gpu.context_destroy(ctx);
             self.dev.inner.lock().unwrap().made.remove(&ctx);
@@ -1137,10 +1158,8 @@ fn gem_close(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     // Read under `attaching`: one read before could be 0 for a buffer made before
     // CONTEXT_INIT that an execbuffer then attached to the new context, and detach nothing.
     let ctx = o.st.lock().unwrap().ctx;
-    // Linux gives a file one handle per object, where zeroemu makes one for each
-    // import: the object is the file's until its last.
-    let gem = o.gems.lock().unwrap().remove(ru32(&b, 0));
-    if let Some((gem, true)) = gem {
+    let gone = o.gems.lock().unwrap().remove(ru32(&b, 0));
+    if let Some((gem, _)) = &gone {
         gem.res.detach(ctx);
     }
     Ok(0)
@@ -1148,9 +1167,9 @@ fn gem_close(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
 
 fn prime_handle_to_fd(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     let mut b = io.read_mem(arg, 12)?;
-    let gem = o.gem(ru32(&b, 0))?;
     let flags = ru32(&b, 4);
-    let fd = io.add_dma(DmaBuf::of_gem(gem), flags & O_ACCMODE_FLAGS, flags & O_CLOEXEC_FLAG != 0)?;
+    let dma = o.gems.lock().unwrap().export(ru32(&b, 0), flags & O_ACCMODE_FLAGS)?;
+    let fd = io.add_dma(dma, flags & O_CLOEXEC_FLAG != 0)?;
     wu32(&mut b, 8, fd as u32);
     store(io, arg, &b)?;
     Ok(0)
@@ -1162,9 +1181,18 @@ fn prime_fd_to_handle(o: &Open, arg: u64, io: &mut dyn Io) -> Result<i64, i64> {
     // Another exporter's memory: virtio-gpu takes none (virtgpu_gem_prime_import_sg_table).
     let Exported::Gem(gem) = &dma.0.mem else { return Err(ENODEV) };
     let attaching = o.attaching.lock().unwrap();
-    let ctx = o.st.lock().unwrap().ctx;
-    gem.res.attach(ctx);
-    let (handle, _) = o.gems.lock().unwrap().insert(gem.res.clone());
+    let known = o.gems.lock().unwrap().by_res.get(&gem.res.id).copied();
+    let handle = match known {
+        Some(handle) => handle,
+        None => {
+            let ctx = o.st.lock().unwrap().ctx;
+            gem.res.attach(ctx);
+            let mut gems = o.gems.lock().unwrap();
+            let (handle, _) = gems.insert(gem.res.clone());
+            gems.prime.insert(handle, dma.clone());
+            handle
+        }
+    };
     drop(attaching);
     wu32(&mut b, 0, handle);
     store(io, arg, &b)?;
@@ -1314,6 +1342,7 @@ fn new_res(dev: &Device, id: u32, size: u64, blob_mem: u32, guest: Option<Arc<cr
         mapped: Mutex::new(Weak::new()),
         mapped_once: AtomicBool::new(false),
         attached: Arc::new(Mutex::new(if ctx == 0 { Attached::default() } else { Attached { ctxs: vec![ctx], last: ctx } })),
+        dma: Mutex::new(Weak::new()),
         gpu: dev.gpu.clone(),
         phys: dev.phys.clone(),
     })
@@ -2346,7 +2375,7 @@ mod tests {
             self.syncs.push(sync);
             Ok(self.syncs.len() as i64)
         }
-        fn add_dma(&mut self, dma: DmaBuf, _: u32, _: bool) -> Result<i64, i64> {
+        fn add_dma(&mut self, dma: DmaBuf, _: bool) -> Result<i64, i64> {
             self.dmas.push(dma);
             Ok(100 + self.dmas.len() as i64)
         }
@@ -2716,6 +2745,43 @@ mod tests {
         ioctl(f, ioc(3, 0x09, 8), 0, &mut m).unwrap();
     }
 
+    /// A file has one handle to a buffer, its own or an import's, until it closes that, and
+    /// a buffer one dma-buf, which its handles keep, with the first export's access mode.
+    #[test]
+    fn a_file_has_one_handle_to_a_buffer() {
+        let fake = gpu::fake::Fake::new();
+        let dev = Device::new(fake.clone(), PhysMem::new(Arc::new(NoHv)));
+        let mut m = Mem { buf: vec![0u8; 1 << 16], syncs: Vec::new(), dmas: Vec::new() };
+        let (maker, _) = render_with_context(&dev, &mut m);
+        let (user, ctx) = render_with_context(&dev, &mut m);
+        let (made, id) = res_create(&maker, &mut m, 67, 0, 64, 64, 0);
+        let (other, _) = res_create(&maker, &mut m, 67, 0, 64, 64, 0);
+        // A picture's planes, each exported and imported by itself.
+        let planes: Vec<DmaBuf> = (0..3).map(|_| export(&maker, &mut m, made)).collect();
+        assert!(planes.iter().all(|p| Arc::ptr_eq(&p.0, &planes[0].0)));
+        assert_eq!(import(&maker, &planes[0]), made);
+        let handle = import(&user, &planes[0]);
+        assert!(planes.iter().all(|p| import(&user, p) == handle));
+        let second = export(&maker, &mut m, other);
+        assert_ne!(import(&user, &second), handle);
+        assert!(fake.on_pipe_of(ctx).contains(&id));
+        // The importer's own export is the same dma-buf, and so it is with no descriptor left.
+        *planes[0].0.name.lock().unwrap() = "picture".into();
+        drop(planes);
+        m.dmas.clear();
+        let again = export(&user, &mut m, handle);
+        assert_eq!(again.file_name(), "/dmabuf:picture");
+        // One close lets go of it, however many imports there were.
+        gem_close(&user, handle);
+        assert!(!fake.on_pipe_of(ctx).contains(&id));
+        assert_ne!(import(&user, &again), handle);
+        assert!(fake.on_pipe_of(ctx).contains(&id));
+        drop((again, second));
+        m.dmas.clear();
+        drop((maker, user));
+        assert!(!fake.has_resource(id), "the buffer outlived all that held it");
+    }
+
     /// Two threads of one process, released together as often as it takes. A failed
     /// check stops them both.
     fn race(rounds: usize, mut before: impl FnMut(), a: impl Fn() + Sync, b: impl Fn() + Sync, mut after: impl FnMut(usize)) {
@@ -2761,8 +2827,9 @@ mod tests {
 
     /// A close of a file's last handle to a buffer and an import of the same buffer on
     /// another thread leave the renderer with the buffer attached to the file's context,
-    /// which has a handle to it: whichever goes first, the close's detach never lands
-    /// after the import's handle.
+    /// if that has a handle to it: an import that goes first gets the handle being closed,
+    /// and leaves none, and one that goes second gets a new one, which the close's detach
+    /// never lands after.
     #[test]
     fn a_close_racing_an_import_leaves_the_buffer_attached() {
         let fake = gpu::fake::Fake::new();
@@ -2779,9 +2846,11 @@ mod tests {
             || gem_close(&f, closing.load(Ordering::Relaxed) as u32),
             || imported.store(import(&f, &dma) as u64, Ordering::Relaxed),
             |i| {
-                assert_eq!(f.gems.lock().unwrap().map.len(), 1);
-                assert!(fake.on_pipe_of(ctx).contains(&id), "round {i}: the file has a handle, the renderer no attachment");
-                closing.store(imported.load(Ordering::Relaxed), Ordering::Relaxed);
+                let (was, new) = (closing.load(Ordering::Relaxed), imported.load(Ordering::Relaxed));
+                let left: Vec<u64> = f.gems.lock().unwrap().map.keys().map(|&h| h as u64).collect();
+                assert_eq!(left, if new == was { vec![] } else { vec![new] }, "round {i}");
+                assert_eq!(fake.on_pipe_of(ctx).contains(&id), new != was, "round {i}: the renderer's attachment isn't the file's handle");
+                closing.store(if new == was { import(&f, &dma) as u64 } else { new }, Ordering::Relaxed);
             },
         );
     }
@@ -2958,8 +3027,8 @@ mod tests {
         fn add_sync(&mut self, sync: SyncFile, cloexec: bool) -> Result<i64, i64> {
             self.mem.add_sync(sync, cloexec)
         }
-        fn add_dma(&mut self, dma: DmaBuf, access: u32, cloexec: bool) -> Result<i64, i64> {
-            self.mem.add_dma(dma, access, cloexec)
+        fn add_dma(&mut self, dma: DmaBuf, cloexec: bool) -> Result<i64, i64> {
+            self.mem.add_dma(dma, cloexec)
         }
         fn sync_of(&mut self, fd: i64) -> Result<SyncFile, i64> {
             self.mem.sync_of(fd)

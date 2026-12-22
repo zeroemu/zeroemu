@@ -2,8 +2,9 @@ Developer preview. zeroemu runs on Apple Silicon Macs only, and one system image
 tested, in its 4 KB and 16 KB page-size builds:
 `system-images;android-36.1;google_apis_playstore;arm64-v8a` and
 `system-images;android-36.1;google_apis_playstore_ps16k;arm64-v8a` (Android 16 QPR2
-with Google Play), with Android Emulator 37.1.11 and 37.2.13. The README says what works
-and what doesn't.
+with Google Play), with Android Emulator 37.1.11 and 37.2.13. Android 17's
+(`system-images;android-37.2;google_apis_playstore_ps16k;arm64-v8a`) boots too, with less
+testing. The README says what works and what doesn't.
 
 Install the Mac app with Homebrew, then open `zeroemu.app` from Applications:
 

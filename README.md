@@ -10,7 +10,7 @@ Android's own `init`, system services, ART and apps run unmodified. They draw th
 the Android Emulator's GPU renderer, which zeroemu loads from the emulator package in
 your SDK, into a window on your Mac.
 
-> **Developer preview (v0.6.1).** zeroemu runs on Apple Silicon Macs only. One system
+> **Developer preview (v0.7.0).** zeroemu runs on Apple Silicon Macs only. One system
 > image is tested, in its 4 KB and 16 KB page-size builds: Android 16 QPR2 with Google
 > Play (`system-images;android-36.1;google_apis_playstore;arm64-v8a` and
 > `system-images;android-36.1;google_apis_playstore_ps16k;arm64-v8a`), with Android
@@ -38,7 +38,7 @@ about both.
 # 1. Install zeroemu, in a new folder. This short form checks nothing; see Install
 #    for a checked download, Homebrew and source builds.
 mkdir zeroemu && cd zeroemu
-curl -L https://github.com/zeroemu/zeroemu/releases/download/v0.6.1/zeroemu-0.6.1-aarch64-apple-darwin.tar.gz | tar xz
+curl -L https://github.com/zeroemu/zeroemu/releases/download/v0.7.0/zeroemu-0.7.0-aarch64-apple-darwin.tar.gz | tar xz
 
 # 2. Install the Android SDK pieces (or use Android Studio's SDK Manager; see below).
 #    If you installed the Command-line Tools from Android Studio (SDK Tools tab),
@@ -65,13 +65,13 @@ an M1 Pro. Older versions of macOS are untested.
 
 ### From GitHub Releases
 
-For the GUI, download the app ZIP from [the release](https://github.com/zeroemu/zeroemu/releases/tag/v0.6.1).
+For the GUI, download the app ZIP from [the release](https://github.com/zeroemu/zeroemu/releases/tag/v0.7.0).
 For the command-line program, this short form downloads and unpacks in one step and
 checks nothing:
 
 ```sh
 mkdir zeroemu && cd zeroemu
-curl -L https://github.com/zeroemu/zeroemu/releases/download/v0.6.1/zeroemu-0.6.1-aarch64-apple-darwin.tar.gz | tar xz
+curl -L https://github.com/zeroemu/zeroemu/releases/download/v0.7.0/zeroemu-0.7.0-aarch64-apple-darwin.tar.gz | tar xz
 ./zeroemu --version
 ```
 
@@ -80,11 +80,11 @@ To check the download before you unpack it, keep the archive and the release's
 
 ```sh
 mkdir zeroemu && cd zeroemu
-curl -LO https://github.com/zeroemu/zeroemu/releases/download/v0.6.1/zeroemu-0.6.1-aarch64-apple-darwin.tar.gz
-curl -LO https://github.com/zeroemu/zeroemu/releases/download/v0.6.1/SHA256SUMS
+curl -LO https://github.com/zeroemu/zeroemu/releases/download/v0.7.0/zeroemu-0.7.0-aarch64-apple-darwin.tar.gz
+curl -LO https://github.com/zeroemu/zeroemu/releases/download/v0.7.0/SHA256SUMS
 shasum -a 256 -c SHA256SUMS
-gh attestation verify zeroemu-0.6.1-aarch64-apple-darwin.tar.gz --repo zeroemu/zeroemu
-tar xzf zeroemu-0.6.1-aarch64-apple-darwin.tar.gz
+gh attestation verify zeroemu-0.7.0-aarch64-apple-darwin.tar.gz --repo zeroemu/zeroemu
+tar xzf zeroemu-0.7.0-aarch64-apple-darwin.tar.gz
 ./zeroemu --version
 ```
 
@@ -152,8 +152,8 @@ each build. `cargo run` signs it for you, through the runner in `.cargo/config.t
 binary yourself:
 
 ```sh
-cargo install --git https://github.com/zeroemu/zeroemu --tag v0.6.1 --locked
-curl -LO https://raw.githubusercontent.com/zeroemu/zeroemu/v0.6.1/entitlements.plist
+cargo install --git https://github.com/zeroemu/zeroemu --tag v0.7.0 --locked
+curl -LO https://raw.githubusercontent.com/zeroemu/zeroemu/v0.7.0/entitlements.plist
 codesign -s - -f --entitlements entitlements.plist "${CARGO_HOME:-$HOME/.cargo}/bin/zeroemu"
 ```
 
@@ -390,7 +390,7 @@ What you see:
 |---|---|
 | `android-36.1` `google_apis_playstore` `arm64-v8a` (Android 16 QPR2 with Google Play) | **Tested**, with emulator 37.1.11 and 37.2.13 |
 | `android-36.1` `google_apis_playstore_ps16k` `arm64-v8a` (the same, with 16 KB pages) | **Tested**: Android and apps see 16 KB pages, as on a device built for them |
-| `android-37.2` `google_apis_playstore_ps16k` `arm64-v8a` (Android 17 with Google Play, 16 KB pages) | **Boots:** it reaches the home screen and passes `scripts/test-android.sh` and `scripts/test-adb.sh`, but gets less testing than the two above, so `zeroemu images` calls it untested |
+| `android-37.2` `google_apis_playstore_ps16k` `arm64-v8a` (Android 17 with Google Play, 16 KB pages) | **Boots:** it reaches the home screen and passes `scripts/test-android.sh`, `scripts/test-adb.sh` and `scripts/test-video.sh`, but gets less testing than the two above, so `zeroemu images` calls it untested |
 | Other `arm64-v8a` images: Google Play, Google APIs (`google_apis`), AOSP (`default`), ATD, Wear OS, Android TV and Google TV, with 4 KB or 16 KB pages | **Untested:** `zeroemu images` says whether zeroemu can read each. One boot of `android-36` (Android 16) brought adb up, but its system services never started |
 | Images older than Android 10 | **Not supported:** they have no `super` partition |
 | `x86_64` images | **Can't run on Apple Silicon:** zeroemu runs guest code on the host CPU, so the image's instruction set must be the host's |
@@ -447,6 +447,7 @@ How this compares:
 On Apple Silicon Macs, Android 16's Pixel launcher, Chrome and the Play Store run in the
 window. The network works: Chrome loads sites over HTTP, HTTPS and QUIC. adb works,
 including `forward`, `reverse`, `push` and `pull`, and so does shared storage (`/sdcard`).
+H.264, HEVC and VP9 video plays.
 On an M1 Pro, a device uses about 3.3 GB of memory five minutes after a first boot,
 and 16% of one core when it sits idle at the home screen. Smoothness is being worked on;
 see [docs/PERFORMANCE.md](docs/PERFORMANCE.md).

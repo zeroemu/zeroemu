@@ -1,8 +1,13 @@
 name: CI
 
+# A pull request's commits are checked once, by the pull_request run. Pushes run
+# only on main: a branch filter also leaves out tags, whose commit main's run
+# already checked. To check a branch that has no pull request, start a run by hand.
 on:
   push:
+    branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

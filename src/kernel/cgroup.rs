@@ -202,7 +202,9 @@ fn cpus() -> String {
 }
 
 impl CgroupFs {
-    pub fn new(kernel: Weak<Kernel>, v2: bool, controllers: Vec<&'static str>, noprefix: bool) -> Arc<CgroupFs> {
+    /// A new hierarchy. Its root directory is root's and the control files there `owner`'s:
+    /// cgroup_setup_root, which gives them to who mounts it.
+    pub fn new(kernel: Weak<Kernel>, v2: bool, controllers: Vec<&'static str>, noprefix: bool, owner: (u32, u32)) -> Arc<CgroupFs> {
         let fs = Arc::new(CgroupFs {
             kernel,
             v2,
@@ -212,7 +214,7 @@ impl CgroupFs {
         });
         let mut st = fs.st.lock().unwrap();
         st.nodes.insert(ROOT, Node { mode: S_IFDIR | 0o755, uid: 0, gid: 0, mtime: now(), kind: Kind::Dir { entries: BTreeMap::new(), parent: ROOT } });
-        fs.populate(&mut st, ROOT, true, (0, 0));
+        fs.populate(&mut st, ROOT, true, owner);
         drop(st);
         let mut all = HIERARCHIES.lock().unwrap();
         all.retain(|h| h.strong_count() > 0);

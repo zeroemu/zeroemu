@@ -42,6 +42,8 @@ static const char *DIR="/data/local/tmp/made", *IN_DIR[NT]={"/data/local/tmp/mad
 static volatile long dir_ok, dir_bad, last_dir, made;
 // Rounds that began with what the one before had made still there.
 static long uncleared;
+// Rounds in which not exactly one mkdir made the directory.
+static long uneven;
 static volatile int round_no, ready, finished;
 static volatile long eexist_total, ok_total, other_total, last_other;
 static int tids[NT];
@@ -90,14 +92,16 @@ int cmain(void){
   for(int i=0;i<NT;i++)left|=sys(NR_unlinkat,-100,IN_DIR[i],0);
   left|=sys(NR_unlinkat,-100,DIR,0x200);
   if(left&&r>ROUNDS+1)uncleared++;
+  long before=made;
   __atomic_store_n(&round_no,r,__ATOMIC_RELEASE);
   until(&finished,NT*r);
+  if(made!=before+1)uneven++;
  }
  for(int i=0;i<NT;i++)join(&tids[i]);
  puts_("rounds=");putn(ROUNDS);puts_(" threads=");putn(NT);
  puts_(" ok=");putn(ok_total);puts_(" EEXIST=");putn(eexist_total);puts_(" other=");putn(other_total);puts_(" lastother=");putn(last_other);puts_("\n");
- puts_("in a new directory: ok=");putn(dir_ok);puts_(" failed=");putn(dir_bad);puts_(" last=");putn(last_dir);puts_(" made=");putn(made);puts_(" uncleared=");putn(uncleared);puts_(" as a user=");putn(user);puts_("\n");
- int bad=user||eexist_total||other_total||dir_bad||dir_ok!=(long)NT*DIR_ROUNDS||made!=DIR_ROUNDS||uncleared;
+ puts_("in a new directory: ok=");putn(dir_ok);puts_(" failed=");putn(dir_bad);puts_(" last=");putn(last_dir);puts_(" made=");putn(made);puts_(" uneven=");putn(uneven);puts_(" uncleared=");putn(uncleared);puts_(" as a user=");putn(user);puts_("\n");
+ int bad=user||eexist_total||other_total||dir_bad||dir_ok!=(long)NT*DIR_ROUNDS||uneven||uncleared;
  puts_(bad?"SOME CHECKS FAILED\n":"all checks passed\n");
  return bad;
 }

@@ -60,6 +60,7 @@ typedef unsigned short u16;
 #define NR_setresgid 149
 #define NR_getresgid 150
 #define NR_setfsuid 151
+#define NR_setfsgid 152
 #define NR_setpgid 154
 #define NR_getpgid 155
 #define NR_getsid 156
@@ -872,6 +873,13 @@ static void file_access(void) {
     int fd = (int)sys(NR_openat, -100, "/tmp/acc/g", 0101, 0644);
     sys(NR_close, fd);
     check(sys(NR_newfstatat, -100, "/tmp/acc/g", st, 0) == 0 && ST_GID == 777 && !(*(unsigned *)(st + 16) & 02000), "and its group alone to a file");
+    // The control files at the top of a new hierarchy are those of who mounts it.
+    sys(NR_setfsgid, 500);
+    check(sys(NR_mkdirat, -100, "/tmp/cg", 0755) == 0 && sys(NR_mount, "none", "/tmp/cg", "cgroup", 0, "none,name=ownercheck") == 0, "a cgroup hierarchy of its own");
+    sys(NR_setfsgid, 0);
+    check(sys(NR_newfstatat, -100, "/tmp/cg/cgroup.procs", st, 0) == 0 && ST_UID == 0 && ST_GID == 500, "its control files are who mounted it's");
+    check(sys(NR_newfstatat, -100, "/tmp/cg", st, 0) == 0 && ST_UID == 0 && ST_GID == 0, "but its directory is root's");
+    check(sys(NR_umount2, "/tmp/cg", 2) == 0 && sys(NR_unlinkat, -100, "/tmp/cg", 0x200) == 0, "put away");
     // A cgroup is its maker's whatever directory it is in, and so are its control files.
     static const char *const CG[2] = { "cgroup", "cgroup2" };
     for (int i = 0; i < 2; i++) {

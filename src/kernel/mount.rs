@@ -551,7 +551,8 @@ impl Kernel {
                 if let Some(sb) = vfs.find_super(|sb| sb.fs_type() == "cgroup" && *sb.options.lock().unwrap() == key) {
                     return Ok(sb);
                 }
-                (CgroupFs::new(Arc::downgrade(self), false, ctl, noprefix) as Arc<dyn FileSystem>, key)
+                let c = self.creds(t);
+                (CgroupFs::new(Arc::downgrade(self), false, ctl, noprefix, (c.fsuid, c.fsgid)) as Arc<dyn FileSystem>, key)
             }
             "cgroup2" => {
                 const KNOWN: [&str; 6] = ["nsdelegate", "favordynmods", "memory_localevents", "memory_recursiveprot", "memory_hugetlb_accounting", "pids_localevents"];
@@ -565,7 +566,8 @@ impl Kernel {
                     return Ok(sb);
                 }
                 let o: Vec<&str> = opts.iter().map(|(k, _)| *k).collect();
-                (CgroupFs::new(Arc::downgrade(self), true, Vec::new(), false) as Arc<dyn FileSystem>, o.join(","))
+                // The one hierarchy of version 2 is the kernel's own, made at boot.
+                (CgroupFs::new(Arc::downgrade(self), true, Vec::new(), false, (0, 0)) as Arc<dyn FileSystem>, o.join(","))
             }
             "sysfs" | "selinuxfs" => return Err(ENODEV), // single instances, always mounted at boot
             // bpffs: a sticky, world-writable root unless mode= says otherwise (bpf_fill_super).

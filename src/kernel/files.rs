@@ -1824,14 +1824,16 @@ impl Kernel {
     /// The (uid, gid) of what is about to be made in `dir`, and the mode bits a new
     /// subdirectory gets besides its own. A new node belongs to its creator; a set-gid
     /// directory passes on its group, and to subdirectories the bit itself
-    /// (inode_init_owner). On a fuse mount the creator is the daemon, which makes the
+    /// (inode_init_owner). Not in a cgroup, whose directories are always their maker's
+    /// (cgroup_kn_set_ugid). On a fuse mount the creator is the daemon, which makes the
     /// file on the lower filesystem.
     pub(super) fn new_owner(&self, t: &Thread, dir: &Node) -> Result<((u32, u32), u32), i64> {
         const S_ISGID: u32 = 0o2000;
-        let parent = self.vfs()?.stat(dir)?;
+        let vfs = self.vfs()?;
+        let parent = vfs.stat(dir)?;
         let c = self.creds(t);
         let (fsuid, fsgid) = super::fuse::conn_of(dir).and_then(|c| c.daemon()).unwrap_or((c.fsuid, c.fsgid));
-        let inherited = parent.mode & S_ISGID;
+        let inherited = if vfs.fs_type(dir).starts_with("cgroup") { 0 } else { parent.mode & S_ISGID };
         Ok(((fsuid, if inherited != 0 { parent.gid } else { fsgid }), inherited))
     }
 
@@ -2044,7 +2046,8 @@ impl Kernel {
                 let mask = t.proc.umask.load(Ordering::Relaxed);
                 let (owner, inherited) = self.new_owner(t, &dir)?;
                 if no == mkdirat {
-                    vfs.mkdir_as(&dir, &name, a[2] as u32 & !mask | inherited, owner)?;
+                    // vfs_mkdir: only the permission bits and the sticky one can be asked for.
+                    vfs.mkdir_as(&dir, &name, a[2] as u32 & 0o1777 & !mask | inherited, owner)?;
                 } else {
                     vfs.create_as(&dir, &name, self.strip_sgid(t, &dir, a[2] as u32) & !mask, a[3], owner)?;
                 }

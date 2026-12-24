@@ -212,7 +212,7 @@ impl CgroupFs {
         });
         let mut st = fs.st.lock().unwrap();
         st.nodes.insert(ROOT, Node { mode: S_IFDIR | 0o755, uid: 0, gid: 0, mtime: now(), kind: Kind::Dir { entries: BTreeMap::new(), parent: ROOT } });
-        fs.populate(&mut st, ROOT, true);
+        fs.populate(&mut st, ROOT, true, (0, 0));
         drop(st);
         let mut all = HIERARCHIES.lock().unwrap();
         all.retain(|h| h.strong_count() > 0);
@@ -236,8 +236,8 @@ impl CgroupFs {
         format!("/{}", parts.join("/"))
     }
 
-    /// The control files of a new cgroup `dir`.
-    fn populate(&self, st: &mut State, dir: u64, root: bool) {
+    /// The control files of a new cgroup `dir`, which belong to who made it.
+    fn populate(&self, st: &mut State, dir: u64, root: bool, (uid, gid): (u32, u32)) {
         // The root cgroup has only the files marked so; children have all.
         let keep = |s: &&Spec| !root || s.3;
         let mut specs: Vec<(String, Spec)> = Vec::new();
@@ -277,7 +277,7 @@ impl CgroupFs {
             };
             let ino = st.next;
             st.next += 1;
-            st.nodes.insert(ino, Node { mode: S_IFREG | mode, uid: 0, gid: 0, mtime: now(), kind: Kind::File { ctl, value, dir } });
+            st.nodes.insert(ino, Node { mode: S_IFREG | mode, uid, gid, mtime: now(), kind: Kind::File { ctl, value, dir } });
             if let Some(Kind::Dir { entries, .. }) = st.nodes.get_mut(&dir).map(|n| &mut n.kind) {
                 entries.insert(name, ino);
             }
@@ -578,7 +578,7 @@ impl FileSystem for CgroupFs {
             None => return Err(ENOENT),
         }
         st.nodes.insert(ino, Node { mode: S_IFDIR | (mode & 0o7777), uid, gid, mtime: now(), kind: Kind::Dir { entries: BTreeMap::new(), parent: dir } });
-        self.populate(&mut st, ino, false);
+        self.populate(&mut st, ino, false, (uid, gid));
         Ok(ino)
     }
 

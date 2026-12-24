@@ -30,7 +30,7 @@ static i64 spawn(void*st,void(*fn)(void*),void*arg,int*ctid){
  register void*x19 __asm__("x19")=(void*)fn; register void*x20 __asm__("x20")=arg;
  __asm__ volatile("svc #0\ncbnz x0,1f\nmov x0,x20\nblr x19\nmov x0,#0\nmov x8,#93\nsvc #0\n1:\n":"+r"(x0):"r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x8),"r"(x19),"r"(x20):"memory","x30");
  return x0;}
-static void join(volatile int*c){while(*c!=0)sys(NR_futex,c,0,*c,0);}
+static void join(volatile int*c){for(int v;(v=__atomic_load_n(c,__ATOMIC_ACQUIRE))!=0;)sys(NR_futex,c,0,v,0);}
 #define NT 4
 #define ROUNDS 5000
 #define DIR_ROUNDS 2000
@@ -39,7 +39,9 @@ static void join(volatile int*c){while(*c!=0)sys(NR_futex,c,0,*c,0);}
 static const char *PATH="/data/local/tmp/persistent.sqlite";
 // Then all make this directory, and each a file in it.
 static const char *DIR="/data/local/tmp/made", *IN_DIR[NT]={"/data/local/tmp/made/0","/data/local/tmp/made/1","/data/local/tmp/made/2","/data/local/tmp/made/3"};
-static volatile long dir_ok, dir_bad, last_dir;
+static volatile long dir_ok, dir_bad, last_dir, made;
+// Rounds that began with what the one before had made still there.
+static long uncleared;
 static volatile int round_no, ready, finished;
 static volatile long eexist_total, ok_total, other_total, last_other;
 static int tids[NT];
@@ -62,6 +64,7 @@ static void worker(void*arg){
   __atomic_fetch_add(&ready,1,__ATOMIC_SEQ_CST);
   until(&round_no,r);
   long d=sys(NR_mkdirat,-100,DIR,0700);
+  if(d==0)__atomic_fetch_add(&made,1,__ATOMIC_SEQ_CST);
   long fd=d==0||d==-17?sys(NR_openat,-100,IN_DIR[(long)arg],fl,0600):d;
   if(fd>=0){__atomic_fetch_add(&dir_ok,1,__ATOMIC_SEQ_CST);sys(NR_close,fd);}
   else {__atomic_fetch_add(&dir_bad,1,__ATOMIC_SEQ_CST);last_dir=fd;}
@@ -73,26 +76,30 @@ int cmain(void){
  long user=sys(NR_fchownat,-100,"/data/local/tmp",1017,1017,0);
  if(user==0)user=sys(NR_setresuid,1017,1017,1017);
  char*st=(char*)sys(NR_mmap,0,(u64)STACK*NT,3,0x22,-1,0);
- for(int i=0;i<NT;i++){tids[i]=1;spawn(st+(u64)STACK*(i+1),worker,(void*)(long)i,&tids[i]);}
+ if((i64)st<0&&(i64)st>-4096){puts_("SOME CHECKS FAILED: no stacks\n");return 1;}
+ for(int i=0;i<NT;i++){tids[i]=1;if(spawn(st+(u64)STACK*(i+1),worker,(void*)(long)i,&tids[i])<0){puts_("SOME CHECKS FAILED: no thread\n");return 1;}}
  for(int r=1;r<=ROUNDS;r++){
   until(&ready,NT*r);
-  sys(NR_unlinkat,-100,PATH,0);
+  if(sys(NR_unlinkat,-100,PATH,0)!=0&&r>1)uncleared++;
   __atomic_store_n(&round_no,r,__ATOMIC_RELEASE);
   until(&finished,NT*r);
  }
  for(int r=ROUNDS+1;r<=ROUNDS+DIR_ROUNDS;r++){
   until(&ready,NT*r);
-  for(int i=0;i<NT;i++)sys(NR_unlinkat,-100,IN_DIR[i],0);
-  sys(NR_unlinkat,-100,DIR,0x200);
+  long left=0;
+  for(int i=0;i<NT;i++)left|=sys(NR_unlinkat,-100,IN_DIR[i],0);
+  left|=sys(NR_unlinkat,-100,DIR,0x200);
+  if(left&&r>ROUNDS+1)uncleared++;
   __atomic_store_n(&round_no,r,__ATOMIC_RELEASE);
   until(&finished,NT*r);
  }
  for(int i=0;i<NT;i++)join(&tids[i]);
  puts_("rounds=");putn(ROUNDS);puts_(" threads=");putn(NT);
  puts_(" ok=");putn(ok_total);puts_(" EEXIST=");putn(eexist_total);puts_(" other=");putn(other_total);puts_(" lastother=");putn(last_other);puts_("\n");
- puts_("in a new directory: ok=");putn(dir_ok);puts_(" failed=");putn(dir_bad);puts_(" last=");putn(last_dir);puts_(" as a user=");putn(user);puts_("\n");
- puts_(user||eexist_total||other_total||dir_bad||dir_ok!=(long)NT*DIR_ROUNDS?"SOME CHECKS FAILED\n":"all checks passed\n");
- return eexist_total||other_total||dir_bad||user?1:0;
+ puts_("in a new directory: ok=");putn(dir_ok);puts_(" failed=");putn(dir_bad);puts_(" last=");putn(last_dir);puts_(" made=");putn(made);puts_(" uncleared=");putn(uncleared);puts_(" as a user=");putn(user);puts_("\n");
+ int bad=user||eexist_total||other_total||dir_bad||dir_ok!=(long)NT*DIR_ROUNDS||made!=DIR_ROUNDS||uncleared;
+ puts_(bad?"SOME CHECKS FAILED\n":"all checks passed\n");
+ return bad;
 }
 void __attribute__((noreturn)) cstart(void){sys(NR_exit_group,cmain());__builtin_unreachable();}
 __asm__(".global _start\n_start:\n bl cstart\n");

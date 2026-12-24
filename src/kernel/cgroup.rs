@@ -560,7 +560,7 @@ impl FileSystem for CgroupFs {
         Ok(data.len())
     }
 
-    fn mkdir(&self, dir: u64, name: &str, mode: u32) -> Result<u64, i64> {
+    fn mkdir_as(&self, dir: u64, name: &str, mode: u32, (uid, gid): (u32, u32)) -> Result<u64, i64> {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             return Err(EINVAL);
         }
@@ -577,16 +577,16 @@ impl FileSystem for CgroupFs {
             Some(_) => return Err(ENOTDIR),
             None => return Err(ENOENT),
         }
-        st.nodes.insert(ino, Node { mode: S_IFDIR | (mode & 0o7777), uid: 0, gid: 0, mtime: now(), kind: Kind::Dir { entries: BTreeMap::new(), parent: dir } });
+        st.nodes.insert(ino, Node { mode: S_IFDIR | (mode & 0o7777), uid, gid, mtime: now(), kind: Kind::Dir { entries: BTreeMap::new(), parent: dir } });
         self.populate(&mut st, ino, false);
         Ok(ino)
     }
 
-    fn create(&self, _dir: u64, _name: &str, _mode: u32, _rdev: u64) -> Result<u64, i64> {
+    fn create_as(&self, _dir: u64, _name: &str, _mode: u32, _rdev: u64, _owner: (u32, u32)) -> Result<u64, i64> {
         Err(EPERM)
     }
 
-    fn symlink(&self, _dir: u64, _name: &str, _target: &str) -> Result<u64, i64> {
+    fn symlink_as(&self, _dir: u64, _name: &str, _target: &str, _owner: (u32, u32)) -> Result<u64, i64> {
         Err(EPERM)
     }
 

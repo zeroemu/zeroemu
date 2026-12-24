@@ -1,6 +1,7 @@
 // Freestanding arm64: N threads race openat(O_RDWR|O_CREAT|O_NOFOLLOW|O_CLOEXEC,0644)
 // on a file that does not exist yet (flags = SQLite's unixOpen for a main db).
 // On Linux this can never return EEXIST: O_CREAT without O_EXCL is atomic open-or-create.
+// Nor EACCES, though they aren't root: a file or directory is its maker's from the start.
 typedef unsigned long u64; typedef long i64;
 #define NR_futex 98
 #define NR_mmap 222
@@ -10,6 +11,10 @@ typedef unsigned long u64; typedef long i64;
 #define NR_openat 56
 #define NR_close 57
 #define NR_unlinkat 35
+#define NR_mkdirat 34
+#define NR_fchownat 54
+#define NR_setresuid 147
+#define NR_sched_yield 124
 static i64 sys6(i64 n,i64 a,i64 b,i64 c,i64 d,i64 e,i64 f){
  register i64 x8 __asm__("x8")=n,x0 __asm__("x0")=a,x1 __asm__("x1")=b,x2 __asm__("x2")=c,x3 __asm__("x3")=d,x4 __asm__("x4")=e,x5 __asm__("x5")=f;
  __asm__ volatile("svc #0":"+r"(x0):"r"(x8),"r"(x1),"r"(x2),"r"(x3),"r"(x4),"r"(x5):"memory"); return x0;}
@@ -27,41 +32,67 @@ static i64 spawn(void*st,void(*fn)(void*),void*arg,int*ctid){
  return x0;}
 static void join(volatile int*c){while(*c!=0)sys(NR_futex,c,0,*c,0);}
 #define NT 4
-#define ROUNDS 20000
+#define ROUNDS 5000
+#define DIR_ROUNDS 2000
 #define STACK 65536
 #define O_FLAGS (02|0100|0400000|02000000) /* O_RDWR|O_CREAT|O_NOFOLLOW(aarch64=0100000)... set below */
 static const char *PATH="/data/local/tmp/persistent.sqlite";
+// Then all make this directory, and each a file in it.
+static const char *DIR="/data/local/tmp/made", *IN_DIR[NT]={"/data/local/tmp/made/0","/data/local/tmp/made/1","/data/local/tmp/made/2","/data/local/tmp/made/3"};
+static volatile long dir_ok, dir_bad, last_dir;
 static volatile int round_no, ready, finished;
 static volatile long eexist_total, ok_total, other_total, last_other;
 static int tids[NT];
+// Waits for `v` to reach `n`: spinning, so that all start together, but not for long
+// where there are fewer cores free than threads.
+static void until(volatile int*v,int n){for(int i=0;__atomic_load_n(v,__ATOMIC_ACQUIRE)<n;i++)if(i>2000)sys(NR_sched_yield,0);}
 static void worker(void*arg){
- (void)arg;
  // aarch64 asm-generic overrides: O_NOFOLLOW=0100000, O_DIRECTORY=040000; O_CLOEXEC=02000000; O_LARGEFILE=0400000
  long fl=02|0100|0100000|0400000|02000000;
  for(int r=1;r<=ROUNDS;r++){
   __atomic_fetch_add(&ready,1,__ATOMIC_SEQ_CST);
-  while(__atomic_load_n(&round_no,__ATOMIC_ACQUIRE)<r){}
+  until(&round_no,r);
   long fd=sys(NR_openat,-100,PATH,fl,0644);
   if(fd>=0){__atomic_fetch_add(&ok_total,1,__ATOMIC_SEQ_CST);sys(NR_close,fd);}
   else if(fd==-17)__atomic_fetch_add(&eexist_total,1,__ATOMIC_SEQ_CST);
   else {__atomic_fetch_add(&other_total,1,__ATOMIC_SEQ_CST);last_other=fd;}
   __atomic_fetch_add(&finished,1,__ATOMIC_SEQ_CST);
  }
+ for(int r=ROUNDS+1;r<=ROUNDS+DIR_ROUNDS;r++){
+  __atomic_fetch_add(&ready,1,__ATOMIC_SEQ_CST);
+  until(&round_no,r);
+  long d=sys(NR_mkdirat,-100,DIR,0700);
+  long fd=d==0||d==-17?sys(NR_openat,-100,IN_DIR[(long)arg],fl,0600):d;
+  if(fd>=0){__atomic_fetch_add(&dir_ok,1,__ATOMIC_SEQ_CST);sys(NR_close,fd);}
+  else {__atomic_fetch_add(&dir_bad,1,__ATOMIC_SEQ_CST);last_dir=fd;}
+  __atomic_fetch_add(&finished,1,__ATOMIC_SEQ_CST);
+ }
 }
 int cmain(void){
+ // An ordinary user's, as keystore2 is (1017), in a directory of its own.
+ long user=sys(NR_fchownat,-100,"/data/local/tmp",1017,1017,0);
+ if(user==0)user=sys(NR_setresuid,1017,1017,1017);
  char*st=(char*)sys(NR_mmap,0,(u64)STACK*NT,3,0x22,-1,0);
- for(int i=0;i<NT;i++){tids[i]=1;spawn(st+(u64)STACK*(i+1),worker,0,&tids[i]);}
+ for(int i=0;i<NT;i++){tids[i]=1;spawn(st+(u64)STACK*(i+1),worker,(void*)(long)i,&tids[i]);}
  for(int r=1;r<=ROUNDS;r++){
-  while(__atomic_load_n(&ready,__ATOMIC_ACQUIRE)<NT*r){}
+  until(&ready,NT*r);
   sys(NR_unlinkat,-100,PATH,0);
   __atomic_store_n(&round_no,r,__ATOMIC_RELEASE);
-  while(__atomic_load_n(&finished,__ATOMIC_ACQUIRE)<NT*r){}
+  until(&finished,NT*r);
+ }
+ for(int r=ROUNDS+1;r<=ROUNDS+DIR_ROUNDS;r++){
+  until(&ready,NT*r);
+  for(int i=0;i<NT;i++)sys(NR_unlinkat,-100,IN_DIR[i],0);
+  sys(NR_unlinkat,-100,DIR,0x200);
+  __atomic_store_n(&round_no,r,__ATOMIC_RELEASE);
+  until(&finished,NT*r);
  }
  for(int i=0;i<NT;i++)join(&tids[i]);
  puts_("rounds=");putn(ROUNDS);puts_(" threads=");putn(NT);
  puts_(" ok=");putn(ok_total);puts_(" EEXIST=");putn(eexist_total);puts_(" other=");putn(other_total);puts_(" lastother=");putn(last_other);puts_("\n");
- puts_(eexist_total||other_total?"SOME CHECKS FAILED\n":"all checks passed\n");
- return eexist_total?1:0;
+ puts_("in a new directory: ok=");putn(dir_ok);puts_(" failed=");putn(dir_bad);puts_(" last=");putn(last_dir);puts_(" as a user=");putn(user);puts_("\n");
+ puts_(user||eexist_total||other_total||dir_bad||dir_ok!=(long)NT*DIR_ROUNDS?"SOME CHECKS FAILED\n":"all checks passed\n");
+ return eexist_total||other_total||dir_bad||user?1:0;
 }
 void __attribute__((noreturn)) cstart(void){sys(NR_exit_group,cmain());__builtin_unreachable();}
 __asm__(".global _start\n_start:\n bl cstart\n");

@@ -884,7 +884,7 @@ mod tests {
         vfs.mount("/", Tmpfs::new(phys.clone(), 0o755));
         let root = vfs.resolve("/", "/", true).unwrap();
         vfs.mkdir(&root, "d", 0o755).unwrap();
-        vfs.symlink(&root, "l", "/d").unwrap();
+        vfs.symlink_as(&root, "l", "/d", (0, 0)).unwrap();
         vfs.create(&root, "f", 0o644, 0).unwrap();
         assert_eq!(vfs.resolve("/", "/l", false).unwrap().path, "/l");
         assert_eq!(vfs.resolve("/", "/l/", false).unwrap().path, "/d");

@@ -472,7 +472,7 @@ impl Tmpfs {
         MemFile::with_quota(self.phys.clone(), self.quota.clone(), self.pager.get().cloned())
     }
 
-    fn add(&self, dir: u64, name: &str, mode: u32, kind: Kind) -> Result<u64, i64> {
+    fn add(&self, dir: u64, name: &str, mode: u32, kind: Kind, (uid, gid): (u32, u32)) -> Result<u64, i64> {
         valid_name(name)?;
         let mut nodes = self.nodes.lock().unwrap();
         let ino = self.next.fetch_add(1, Ordering::Relaxed);
@@ -494,7 +494,7 @@ impl Tmpfs {
         }
         // New nodes take their directory's label, until policy-driven labeling exists.
         let xattrs = parent.xattrs.inherited(is_dir);
-        let node = Node { mode, uid: 0, gid: 0, nlink: if is_dir { 2 } else { 1 }, mtime: now(), kind, xattrs };
+        let node = Node { mode, uid, gid, nlink: if is_dir { 2 } else { 1 }, mtime: now(), kind, xattrs };
         node.note_privs();
         nodes.insert(ino, node);
         Ok(ino)
@@ -506,7 +506,7 @@ impl Tmpfs {
         for part in path.split('/').filter(|p| !p.is_empty()) {
             dir = match self.lookup_ino(dir, part) {
                 Some(i) => i,
-                None => self.add(dir, part, S_IFDIR | mode, Kind::Dir { entries: BTreeMap::new(), parent: dir }).expect("tmpfs mkdir_p"),
+                None => self.add(dir, part, S_IFDIR | mode, Kind::Dir { entries: BTreeMap::new(), parent: dir }, (0, 0)).expect("tmpfs mkdir_p"),
             };
         }
         dir
@@ -516,14 +516,14 @@ impl Tmpfs {
     pub fn add_file(&self, path: &str, mode: u32, file: Arc<MemFile>) {
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
         let d = self.mkdir_p(dir, 0o755);
-        self.add(d, name, S_IFREG | mode, Kind::File(file)).expect("tmpfs add_file");
+        self.add(d, name, S_IFREG | mode, Kind::File(file), (0, 0)).expect("tmpfs add_file");
     }
 
     /// Convenience for populating a fresh tree: a file with `content`.
     pub fn write_file(&self, path: &str, mode: u32, content: &str) {
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
         let d = self.mkdir_p(dir, 0o755);
-        let ino = self.add(d, name, S_IFREG | mode, Kind::File(self.new_file())).expect("tmpfs write_file");
+        let ino = self.add(d, name, S_IFREG | mode, Kind::File(self.new_file()), (0, 0)).expect("tmpfs write_file");
         if let Some(Kind::File(f)) = self.nodes.lock().unwrap().get(&ino).map(|n| &n.kind) {
             f.write_at(0, content.as_bytes()).expect("tmpfs write_file");
         }
@@ -620,22 +620,22 @@ impl FileSystem for Tmpfs {
         }
     }
 
-    fn create(&self, dir: u64, name: &str, mode: u32, rdev: u64) -> Result<u64, i64> {
+    fn create_as(&self, dir: u64, name: &str, mode: u32, rdev: u64, owner: (u32, u32)) -> Result<u64, i64> {
         let kind = match mode & S_IFMT {
             0 | S_IFREG => Kind::File(self.new_file()),
             S_IFDIR => return Err(EINVAL),
             _ => Kind::Special { rdev },
         };
         let mode = if mode & S_IFMT == 0 { mode | S_IFREG } else { mode };
-        self.add(dir, name, mode, kind)
+        self.add(dir, name, mode, kind, owner)
     }
 
-    fn mkdir(&self, dir: u64, name: &str, mode: u32) -> Result<u64, i64> {
-        self.add(dir, name, S_IFDIR | (mode & 0o7777), Kind::Dir { entries: BTreeMap::new(), parent: dir })
+    fn mkdir_as(&self, dir: u64, name: &str, mode: u32, owner: (u32, u32)) -> Result<u64, i64> {
+        self.add(dir, name, S_IFDIR | (mode & 0o7777), Kind::Dir { entries: BTreeMap::new(), parent: dir }, owner)
     }
 
-    fn symlink(&self, dir: u64, name: &str, target: &str) -> Result<u64, i64> {
-        self.add(dir, name, S_IFLNK | 0o777, Kind::Symlink(target.to_string()))
+    fn symlink_as(&self, dir: u64, name: &str, target: &str, owner: (u32, u32)) -> Result<u64, i64> {
+        self.add(dir, name, S_IFLNK | 0o777, Kind::Symlink(target.to_string()), owner)
     }
 
     fn link(&self, ino: u64, dir: u64, name: &str) -> Result<(), i64> {

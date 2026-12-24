@@ -2,9 +2,13 @@
 //! and writes (array, hash, LRU, per-CPU, LPM-trie and map-of-maps kinds);
 //! programs are accepted and kept but never run, so socket filters, cgroup
 //! hooks and tracepoints do not fire; both can be pinned in bpffs and looked
-//! up by id. That is what Android's netbpfload and netd need to boot.
+//! up by id. That is what Android's netbpfload and netd need to boot. What Android
+//! needs a program to do is done in its place: `may_use_internet`, and netd's socket
+//! options (inet.rs).
 
+use super::creds::{CAP_NET_ADMIN, CAP_SYS_ADMIN};
 use super::files::{File, Kind};
+use super::perm::{MAY_READ, MAY_WRITE};
 use super::{Kernel, Thread};
 use crate::errno::*;
 use crate::mm::{Backing, SharedObject};
@@ -56,6 +60,8 @@ const RINGBUF: u32 = 27;
 
 const BPF_NOEXIST: u64 = 1;
 const BPF_EXIST: u64 = 2;
+const BPF_F_RDONLY: u32 = 8;
+const BPF_F_WRONLY: u32 = 16;
 const BPF_F_RDONLY_PROG: u32 = 128;
 /// The kernel's own "not supported" (524), which bpf(2) gives for what a map kind lacks.
 const ENOTSUPP: i64 = 524;
@@ -106,6 +112,23 @@ struct Registry {
     /// Programs attached to a cgroup (by path) for an attach type, with
     /// their attach flags. Attaching keeps a program alive.
     attached: HashMap<(String, u32), Vec<Attached>>,
+    /// netd's permission maps, for `may_use_internet`: found when its program was
+    /// attached, in netd's own mount namespace. One set, as netd attaches one such
+    /// program, to the root cgroup (BpfHandler.cpp); the last attached has its way.
+    permissions: Permissions,
+}
+
+/// The maps netd's programs read apps' permissions from (netd.h). Which there are
+/// depends on the version of Android's networking module.
+#[derive(Default, Clone)]
+struct Permissions {
+    /// uid_permission_map, up to Android 17: BPF_PERMISSION_* bits by app id, for apps
+    /// with anything but just the INTERNET permission.
+    by_app: Option<Arc<BpfObj>>,
+    /// uid_permission_chunk_map, from Android 17: PERMISSION_BIT_* for 1152 uids at a time.
+    by_uid: Option<Arc<BpfObj>>,
+    /// uid_migration_enabled_map: whether by_uid is the one to use, where both exist.
+    migrated: Option<Arc<BpfObj>>,
 }
 
 /// An attached program and its attach flags.
@@ -333,6 +356,29 @@ impl Kernel {
             return Err(E2BIG);
         }
         attr.resize(ATTR, 0);
+        // Handing out any object by its id, and changing what is attached, isn't for
+        // everyone: an app that could would give itself the permissions netd keeps in a
+        // map. Linux since 5.8 asks less of an attach or a detach, having asked for the
+        // capability at the program's load; SELinux keeps apps from bpf(2) altogether.
+        // What each checks of its request comes before that (kernel/bpf/syscall.c).
+        match cmd {
+            PROG_GET_NEXT_ID | MAP_GET_NEXT_ID | BTF_GET_NEXT_ID if u32_at(&attr, 0) >= i32::MAX as u32 => return Err(EINVAL),
+            MAP_GET_FD_BY_ID if u32_at(&attr, 8) & !(BPF_F_RDONLY | BPF_F_WRONLY) != 0 => return Err(EINVAL),
+            _ => {}
+        }
+        let c = self.creds(t);
+        let may = match cmd {
+            PROG_GET_NEXT_ID | MAP_GET_NEXT_ID | BTF_GET_NEXT_ID | PROG_GET_FD_BY_ID | MAP_GET_FD_BY_ID | BTF_GET_FD_BY_ID => c.capable(CAP_SYS_ADMIN),
+            PROG_ATTACH | PROG_DETACH => c.capable(CAP_NET_ADMIN) || c.capable(CAP_SYS_ADMIN),
+            PROG_QUERY => c.capable(CAP_NET_ADMIN),
+            _ => true,
+        };
+        if !may {
+            return Err(EPERM);
+        }
+        if cmd == MAP_GET_FD_BY_ID && u32_at(&attr, 8) == BPF_F_RDONLY | BPF_F_WRONLY {
+            return Err(EINVAL); // bpf_get_file_flag
+        }
         let mm = || t.proc.mm();
         match cmd {
             MAP_CREATE => {
@@ -431,23 +477,42 @@ impl Kernel {
                 self.bpf_fd(t, obj)
             }
             OBJ_PIN => {
+                // file_flags and path_fd: BPF_F_PATH_FD, a directory to start from (Linux
+                // 6.5), isn't supported here or in OBJ_GET.
+                if u32_at(&attr, 12) != 0 || u32_at(&attr, 16) != 0 {
+                    return Err(EINVAL);
+                }
                 let obj = self.bpf_obj(t, u32_at(&attr, 8))?;
                 let path = self.bpf_path(t, &attr)?;
                 let vfs = self.vfs.as_deref().ok_or(ENOENT)?;
                 let cwd = t.proc.cwd.lock().unwrap().clone();
-                let (dir, name) = vfs.resolve_parent(&cwd, &path)?;
+                let (dir, name) = self.walk_parent(t, &cwd, &path)?;
                 if vfs.fs_type(&dir) != "bpf" {
                     return Err(EPERM);
                 }
-                let node = vfs.create(&dir, &name, 0o100600, 0)?;
+                vfs.creatable(&dir, &name)?; // EEXIST goes before EACCES (filename_create)
+                self.may_create(t, &c, &dir)?;
+                let node = vfs.create(&dir, &name, 0o100600 & !t.proc.umask.load(Ordering::Relaxed), 0)?;
+                self.init_owner(t, &dir, &node);
                 REG.lock().unwrap().pins.insert((Arc::as_ptr(&vfs.fs_arc(&node)) as *const () as usize, node.ino), obj);
                 Ok(0)
             }
             OBJ_GET => {
+                // file_flags: open for reading or for writing, or for both with neither.
+                let mask = match u32_at(&attr, 12) {
+                    0 => MAY_READ | MAY_WRITE,
+                    BPF_F_RDONLY => MAY_READ,
+                    BPF_F_WRONLY => MAY_WRITE,
+                    _ => return Err(EINVAL),
+                };
+                if u32_at(&attr, 8) != 0 || u32_at(&attr, 16) != 0 {
+                    return Err(EINVAL); // bpf_fd, which is for OBJ_PIN, and path_fd
+                }
                 let path = self.bpf_path(t, &attr)?;
                 let vfs = self.vfs.as_deref().ok_or(ENOENT)?;
                 let cwd = t.proc.cwd.lock().unwrap().clone();
-                let node = vfs.resolve(&cwd, &path, true)?;
+                let node = self.walk(t, &cwd, &path, true)?;
+                self.node_permission(t, &c, &node, mask)?;
                 let key = (Arc::as_ptr(&vfs.fs_arc(&node)) as *const () as usize, node.ino);
                 let obj = REG.lock().unwrap().pins.get(&key).cloned().ok_or(if vfs.fs_type(&node) == "bpf" { EINVAL } else { EPERM })?;
                 self.bpf_fd(t, obj)
@@ -459,6 +524,7 @@ impl Kernel {
                     return Err(EINVAL);
                 }
                 let (ty, flags) = (u32_at(&attr, 8), u32_at(&attr, 12));
+                let permissions = (ty == CGROUP_SOCK_CREATE).then(|| self.netd_permissions());
                 let mut reg = REG.lock().unwrap();
                 let list = reg.attached.entry((target, ty)).or_default();
                 if flags & ALLOW_MULTI == 0 {
@@ -467,6 +533,12 @@ impl Kernel {
                     return Err(EEXIST);
                 }
                 list.push((prog, flags));
+                if let Some(p) = permissions {
+                    if p.by_app.is_none() && p.by_uid.is_none() {
+                        eprintln!("[zeroemu] none of netd's permission maps is where it should be: apps without the INTERNET permission can use the network");
+                    }
+                    reg.permissions = p;
+                }
                 Ok(0)
             }
             PROG_DETACH => {
@@ -602,21 +674,103 @@ impl Kernel {
 /// see getsockopt's answers and setsockopt's requests.
 pub const CGROUP_GETSOCKOPT: u32 = 21;
 pub const CGROUP_SETSOCKOPT: u32 = 22;
+/// BPF_CGROUP_INET_SOCK_CREATE, whose programs may refuse an AF_INET or AF_INET6 socket.
+const CGROUP_SOCK_CREATE: u32 = 2;
+
+// netd.h: a permission in uid_permission_map, and the lack of one in the chunk map, where
+// each uid has 7 bits, 9 uids a u64 and 128 of those a chunk.
+const BPF_PERMISSION_INTERNET: u8 = 1 << 2;
+const PERMISSION_BIT_NO_INTERNET: u64 = 1 << 2;
+const PERMISSION_COUNT: u32 = 7;
+const UIDS_PER_INT64: u32 = 64 / PERMISSION_COUNT;
+const CHUNK_INT64_COUNT: u32 = 128;
+/// Uids Android runs isolated services under (AID_APP_ZYGOTE_ISOLATED_START to
+/// AID_ISOLATED_END), in each user's range of ids.
+const ISOLATED: std::ops::RangeInclusive<u32> = 90000..=99999;
+/// AID_USER_OFFSET: how many ids each Android user has.
+const PER_USER: u32 = 100000;
 
 /// Whether a program of `attach_type` is attached to some cgroup: programs never run
 /// here, so what one would have done is done in its place where Android needs it.
 pub fn cgroup_hooked(attach_type: u32) -> bool {
-    REG.lock().unwrap().attached.iter().any(|((_, ty), list)| *ty == attach_type && !list.is_empty())
+    REG.lock().unwrap().hooked(attach_type)
+}
+
+impl Registry {
+    fn hooked(&self, attach_type: u32) -> bool {
+        self.attached.iter().any(|((_, ty), list)| *ty == attach_type && !list.is_empty())
+    }
+}
+
+/// Whether `uid` is an isolated process's. They aren't in netd's maps: on a device SELinux
+/// keeps them from any socket but a unix one (isolated_app_all.te), and nothing here
+/// enforces its policy, so an app could otherwise reach the network through an isolated
+/// service.
+pub fn isolated(uid: u32) -> bool {
+    ISOLATED.contains(&(uid % PER_USER))
+}
+
+/// Whether a process with real uid `uid` may make an AF_INET or AF_INET6 socket: what
+/// netd's inet_create program (Connectivity's bpf/progs/netd.c) decides from its
+/// permission maps while it is attached, EPERM if the app lacks the INTERNET permission.
+/// An app that isn't in them has it.
+pub fn may_use_internet(uid: u32) -> Result<(), i64> {
+    let maps = {
+        let reg = REG.lock().unwrap();
+        if !reg.hooked(CGROUP_SOCK_CREATE) {
+            return Ok(());
+        }
+        reg.permissions.clone()
+    };
+    if maps.internet(uid) { Ok(()) } else { Err(EPERM) }
+}
+
+impl Permissions {
+    fn internet(&self, uid: u32) -> bool {
+        let get = |m: &Option<Arc<BpfObj>>, key: u32| m.as_ref()?.map().ok()?.lookup(&key.to_le_bytes()).ok();
+        let migrated = self.migrated.is_none() || get(&self.migrated, 0).is_some_and(|v| v[0] != 0);
+        if self.by_uid.is_some() && migrated {
+            // get_chunk_permissions
+            let (word, place) = (uid / UIDS_PER_INT64, uid % UIDS_PER_INT64);
+            let Some(chunk) = get(&self.by_uid, word / CHUNK_INT64_COUNT) else { return true };
+            let bits = u64_at(&chunk, (word % CHUNK_INT64_COUNT) as usize * 8) >> (place * PERMISSION_COUNT);
+            return bits & PERMISSION_BIT_NO_INTERNET == 0;
+        }
+        // get_app_permissions: an app has the same app id for every user.
+        get(&self.by_app, uid % PER_USER).is_none_or(|v| v[0] & BPF_PERMISSION_INTERNET != 0)
+    }
 }
 
 impl Kernel {
-    /// Element 0 of the map pinned at `path`, as a u32: what a program reads from a
-    /// one-entry array. None if nothing is pinned there.
-    pub(super) fn pinned_u32(&self, path: &str) -> Option<u32> {
+    fn netd_permissions(&self) -> Permissions {
+        // `internet` counts on these kinds and sizes (netd.c).
+        let map = |name: &str, ty: u32, value: u32| {
+            let found = self.pinned(&format!("/sys/fs/bpf/netd_shared/map_netd_{name}"))?;
+            let known = found.map().is_ok_and(|m| (m.ty, m.key_size, m.value_size) == (ty, 4, value));
+            if !known {
+                eprintln!("[zeroemu] netd's {name} isn't as zeroemu knows it, and isn't used");
+            }
+            known.then_some(found)
+        };
+        Permissions {
+            by_app: map("uid_permission_map", HASH, 1),
+            by_uid: map("uid_permission_chunk_map", HASH, CHUNK_INT64_COUNT * 8),
+            migrated: map("uid_migration_enabled_map", ARRAY, 1),
+        }
+    }
+
+    /// The object pinned at `path`, in the caller's mount namespace.
+    fn pinned(&self, path: &str) -> Option<Arc<BpfObj>> {
         let vfs = self.vfs.as_deref()?;
         let node = vfs.resolve("/", path, true).ok()?;
         let key = (Arc::as_ptr(&vfs.fs_arc(&node)) as *const () as usize, node.ino);
-        let obj = REG.lock().unwrap().pins.get(&key).cloned()?;
+        REG.lock().unwrap().pins.get(&key).cloned()
+    }
+
+    /// Element 0 of the map pinned at `path`, as a u32: what a program reads from a
+    /// one-entry array. None if nothing is pinned there.
+    pub(super) fn pinned_u32(&self, path: &str) -> Option<u32> {
+        let obj = self.pinned(path)?;
         let m = obj.map().ok().filter(|m| m.key_size == 4)?;
         let v = m.lookup(&0u32.to_le_bytes()).ok()?;
         (v.len() >= 4).then(|| u32_at(&v, 0))

@@ -1,19 +1,24 @@
 // Freestanding arm64 test of zeroemu's bpf(2): hash, array, per-CPU and
 // LPM-trie maps; update flags; key iteration; batch lookups; ring buffers
 // mapped into memory; program loading and info; pinning in bpffs and getting
-// the object back; ids. And what netd's socket option programs do in their
-// place, programs never running.
+// the object back; ids. And what netd's socket option programs and its INTERNET
+// permission program do in their place, programs never running.
 
 typedef unsigned long u64;
 typedef long i64;
 typedef unsigned int u32;
 
 #define NR_mkdirat 34
+#define NR_unlinkat 35
+#define NR_fchmodat 53
 #define NR_openat 56
 #define NR_mount 40
 #define NR_close 57
 #define NR_write 64
 #define NR_exit_group 94
+#define NR_setresuid 147
+#define NR_clone 220
+#define NR_wait4 260
 #define NR_bpf 280
 #define NR_getpid 172
 #define NR_socket 198
@@ -29,10 +34,13 @@ typedef unsigned int u32;
 #define EPERM 1
 #define ENOENT 2
 #define E2BIG 7
+#define EACCES 13
 #define EFAULT 14
 #define EEXIST 17
 #define EINVAL 22
 #define ENOPROTOOPT 92
+#define EPROTONOSUPPORT 93
+#define EAFNOSUPPORT 97
 #define EISCONN 106
 #define ENOTSUPP 524
 
@@ -88,6 +96,86 @@ static i64 batch(int cmd, int fd, void *in, void *out, void *keys, void *values,
     i64 r = bpf(cmd);
     *count = a[8];
     return r;
+}
+
+// What a child process exited with, or -1 if there was none or it didn't end by itself.
+static int exit_code(i64 pid) {
+    int st = 0;
+    return pid > 0 && sys(NR_wait4, pid, &st, 0, 0) == pid && (st & 127) == 0 ? st >> 8 & 255 : -1;
+}
+
+// A socket made by a process with these real and effective uids: its errno, or 0.
+static int socket_as(i64 uid, i64 euid, int family, int type, int proto) {
+    i64 pid = sys(NR_clone, 17 /* SIGCHLD */);
+    if (pid == 0) {
+        if (sys(NR_setresuid, uid, euid, -1) != 0) sys(NR_exit_group, 255);
+        i64 s = sys(NR_socket, family, type, proto);
+        sys(NR_exit_group, s < 0 ? -s : 0);
+    }
+    return exit_code(pid);
+}
+static int tcp_as(i64 uid) { return socket_as(uid, uid, 2 /* AF_INET */, 1 /* SOCK_STREAM */, 0); }
+
+// What an app may not do to netd's map and program: the bit of each it could, from a
+// process with uid 10001. `cg` has a program attached for `type`, and the map is `path`.
+static int app_could(int cg, int prog, u32 type, const char *path) {
+    i64 pid = sys(NR_clone, 17);
+    if (pid == 0) {
+        if (sys(NR_setresuid, 10001, 10001, 10001) != 0) sys(NR_exit_group, 255);
+        u32 *a = (u32 *)attr;
+        int could = 0;
+        clear();
+        if (bpf(12 /* MAP_GET_NEXT_ID */) != -EPERM) could |= 1;
+        clear();
+        a[0] = 1;
+        if (bpf(14 /* MAP_GET_FD_BY_ID */) != -EPERM) could |= 2;
+        clear();
+        attr[0] = (u64)path;
+        if (bpf(7 /* OBJ_GET */) != -EACCES) could |= 4;
+        a[3] = 8; // BPF_F_RDONLY
+        if (bpf(7) != -EACCES) could |= 8;
+        if (sys(NR_fchmodat, -100, path, 0666) != -EPERM) could |= 16;
+        if (sys(NR_unlinkat, -100, path, 0) >= 0) could |= 32;
+        clear();
+        a[0] = (u32)cg, a[1] = (u32)prog, a[2] = type;
+        if (bpf(9 /* PROG_DETACH */) != -EPERM) could |= 64;
+        if (bpf(8 /* PROG_ATTACH */) != -EPERM) could |= 128;
+        sys(NR_exit_group, could);
+    }
+    return exit_code(pid);
+}
+
+// The request itself is checked before the caller's privileges and before the path.
+static int bad_requests(const char *path) {
+    i64 pid = sys(NR_clone, 17);
+    if (pid == 0) {
+        if (sys(NR_setresuid, 10001, 10001, 10001) != 0) sys(NR_exit_group, 255);
+        u32 *a = (u32 *)attr;
+        int bad = 0;
+        clear();
+        a[0] = 0x7fffffff;
+        if (bpf(12 /* MAP_GET_NEXT_ID */) != -EINVAL) bad |= 1;
+        a[0] = 0x7ffffffe;
+        if (bpf(12) != -EPERM) bad |= 2;
+        clear();
+        a[0] = 1, a[2] = 1; // open_flags
+        if (bpf(14 /* MAP_GET_FD_BY_ID */) != -EINVAL) bad |= 4;
+        a[2] = 24; // BPF_F_RDONLY | BPF_F_WRONLY, which is only looked at after the privilege
+        if (bpf(14) != -EPERM) bad |= 4;
+        clear();
+        attr[0] = (u64)"", a[3] = 24; // BPF_F_RDONLY | BPF_F_WRONLY
+        if (bpf(7 /* OBJ_GET */) != -EINVAL) bad |= 8;
+        a[3] = 1;
+        if (bpf(7) != -EINVAL) bad |= 16;
+        a[3] = 0;
+        if (bpf(7) != -ENOENT) bad |= 32;
+        int own = map_create(1, 4, 4, 1);
+        clear();
+        attr[0] = (u64)path, attr[1] = (u32)own;
+        if (own < 0 || bpf(6 /* OBJ_PIN */) != -EEXIST) bad |= 64; // though the directory isn't its to write
+        sys(NR_exit_group, bad);
+    }
+    return exit_code(pid);
 }
 
 static int failed_map(void *p) { return (u64)p >= (u64)-4095; }
@@ -276,6 +364,106 @@ int cmain(void) {
     elem(2, pm, &zero, &other, 0);
     len = 1;
     check(sys(NR_getsockopt, s, 6, NETD, &flag, &len) == -EPERM, "only netd's own process may ask");
+
+    // netd's inet_create program: no AF_INET or AF_INET6 socket for an app whose entry in
+    // the permission map lacks BPF_PERMISSION_INTERNET (4), by its real uid's app id.
+    const char *perms = "/sys/fs/bpf/netd_shared/map_netd_uid_permission_map";
+    int um = map_create(1 /* HASH */, 4, 1, 16);
+    u32 none = 10001, stats = 10002, both = 10003;
+    unsigned char bits = 0;
+    int filled = elem(2, um, &none, &bits, 0) == 0;
+    bits = 8; // BPF_PERMISSION_UPDATE_DEVICE_STATS
+    filled &= elem(2, um, &stats, &bits, 0) == 0;
+    bits = 12;
+    filled &= elem(2, um, &both, &bits, 0) == 0;
+    clear();
+    attr[0] = (u64)perms;
+    attr[1] = (u32)um;
+    check(filled && bpf(6) == 0, "fill and pin netd's permission map");
+    check(tcp_as(10001) == 0 && tcp_as(99001) == EACCES, "with no program attached, any app but an isolated one may open a network socket");
+    clear();
+    pa[0] = (u32)cg, pa[1] = (u32)prog, pa[2] = 2 /* CGROUP_INET_SOCK_CREATE */;
+    check(bpf(8) == 0, "attach netd's inet_create program");
+    check(tcp_as(10001) == EPERM && tcp_as(10002) == EPERM, "then an app without the INTERNET permission gets EPERM");
+    check(tcp_as(10003) == 0 && tcp_as(10004) == 0 && tcp_as(0) == 0, "... one with it, one not in the map and root don't");
+    check(socket_as(10001, 10001, 2, 2 /* SOCK_DGRAM */, 0) == EPERM && socket_as(10001, 10001, 10 /* AF_INET6 */, 1, 0) == EPERM &&
+          socket_as(10001, 10001, 10, 2, 0) == EPERM && socket_as(10001, 10001, 2, 2, 1 /* IPPROTO_ICMP */) == EPERM, "UDP, IPv6 and ping sockets too");
+    check(tcp_as(1010001) == EPERM && tcp_as(1010003) == 0, "the same app in another Android user is treated the same");
+    check(socket_as(10001, 10001, 1 /* AF_UNIX */, 1, 0) == 0, "unix sockets are left alone");
+    check(socket_as(10001, 10001, 2, 1, 17 /* UDP on a stream */) == EPROTONOSUPPORT, "a protocol that doesn't exist is that error first");
+    check(socket_as(0, 10001, 2, 1, 0) == 0 && socket_as(10001, 0, 2, 1, 0) == EPERM, "the real uid counts, not the effective one");
+    check(tcp_as(99001) == EACCES && tcp_as(90001) == EACCES && tcp_as(1099001) == EACCES, "an isolated process gets EACCES");
+    check(socket_as(99001, 99001, 2, 1, 17) == EACCES && socket_as(99001, 99001, 2, 3 /* SOCK_RAW */, 1) == EACCES, "... whatever kind it asks for");
+    check(socket_as(99001, 99001, 2, 0x101, 0) == EINVAL && socket_as(99001, 99001, 2, 11, 0) == EINVAL && socket_as(99001, 99001, 99, 1, 0) == EAFNOSUPPORT, "... after flags, types and families that don't exist");
+    bits = 12;
+    check(elem(2, um, &none, &bits, 0) == 0 && tcp_as(10001) == 0, "a permission given counts at once");
+    bits = 0;
+    check(elem(2, um, &none, &bits, 0) == 0 && tcp_as(10001) == EPERM, "... and one taken away");
+    int gone = elem(3, um, &none, 0, 0) == 0 && tcp_as(10001) == 0;
+    check(gone && elem(2, um, &none, &bits, 0) == 0 && tcp_as(10001) == EPERM, "... and an app leaving the map or coming into it");
+    check(app_could(cg, prog, 2, perms) == 0 && tcp_as(10001) == EPERM, "an app can't reach the map or detach the program");
+    clear();
+    pa[0] = info[1], pa[2] = 24;
+    check(bpf(14) == -EINVAL, "a map can't be opened both read-only and write-only");
+    check(bad_requests(perms) == 0, "a malformed request is EINVAL first, and a name that's taken EEXIST");
+    clear();
+    pa[0] = (u32)cg, pa[1] = (u32)prog, pa[2] = 2;
+    check(bpf(9) == 0 && tcp_as(10001) == 0, "root can, and then nothing is refused");
+
+    // Android 17's map: 7 bits a uid, 9 uids a u64, 128 of those an entry, with a bit (4)
+    // for not having the permission; and a flag for whether it or the other map is used.
+    int cm = map_create(1, 4, 1024, 16), fm = map_create(2 /* ARRAY */, 4, 1, 1);
+    // Written out rather than worked out: uids 1151 (the last of its entry), 10003 and 20003
+    // (an SDK sandbox), then 1152, the first of the next.
+    static u64 chunk[128];
+    static const struct { u32 id, word, bit; } denied[] = { { 0, 127, 58 }, { 8, 87, 30 }, { 17, 46, 37 }, { 1, 0, 2 } };
+    filled = 1;
+    for (int i = 0; i < 4; i++) {
+        u32 id = denied[i].id;
+        memset(chunk, 0, sizeof chunk);
+        chunk[denied[i].word] = 1ul << denied[i].bit;
+        filled &= elem(2, cm, &id, chunk, 0) == 0;
+    }
+    clear();
+    attr[0] = (u64)"/sys/fs/bpf/netd_shared/map_netd_uid_permission_chunk_map";
+    attr[1] = (u32)cm;
+    check(filled && bpf(6) == 0, "fill and pin Android 17's permission map");
+    clear();
+    pa[0] = (u32)cg, pa[1] = (u32)prog, pa[2] = 2;
+    check(bpf(8) == 0 && tcp_as(10003) == EPERM && tcp_as(10002) == 0 && tcp_as(10004) == 0 && tcp_as(10001) == 0, "Android 17's permission map is used where there is one");
+    check(tcp_as(1010003) == 0 && tcp_as(99001) == EACCES, "... by the whole uid, and isolated processes still get EACCES");
+    check(tcp_as(1150) == 0 && tcp_as(1151) == EPERM && tcp_as(1152) == EPERM && tcp_as(1153) == 0 && tcp_as(20003) == EPERM && tcp_as(20002) == 0, "... on both sides of an entry's end, and for an SDK sandbox");
+    clear();
+    pa[0] = (u32)cg, pa[1] = (u32)prog, pa[2] = 2;
+    int flagged = bpf(9) == 0;
+    clear();
+    attr[0] = (u64)"/sys/fs/bpf/netd_shared/map_netd_uid_migration_enabled_map";
+    attr[1] = (u32)fm;
+    flagged &= bpf(6) == 0;
+    clear();
+    pa[0] = (u32)cg, pa[1] = (u32)prog, pa[2] = 2;
+    check(flagged && bpf(8) == 0 && tcp_as(10001) == EPERM && tcp_as(10003) == 0, "... not while its flag is clear");
+    unsigned char yes = 1;
+    check(elem(2, fm, &zero, &yes, 0) == 0 && tcp_as(10001) == 0 && tcp_as(10003) == EPERM, "... and at once when it's set");
+
+    // Later Android 17s have only the new map.
+    int again = sys(NR_unlinkat, -100, perms, 0) == 0 && sys(NR_unlinkat, -100, "/sys/fs/bpf/netd_shared/map_netd_uid_migration_enabled_map", 0) == 0;
+    clear();
+    pa[0] = (u32)cg, pa[1] = (u32)prog, pa[2] = 2;
+    again &= bpf(9) == 0;
+    check(again && bpf(8) == 0 && tcp_as(10003) == EPERM && tcp_as(10001) == 0, "Android 17's map on its own");
+    // One of another size isn't taken for it.
+    int wrong = map_create(1, 4, 8, 16);
+    u32 id = 8;
+    u64 all = ~0ul;
+    int pinned = sys(NR_unlinkat, -100, "/sys/fs/bpf/netd_shared/map_netd_uid_permission_chunk_map", 0) == 0;
+    clear();
+    attr[0] = (u64)"/sys/fs/bpf/netd_shared/map_netd_uid_permission_chunk_map";
+    attr[1] = (u32)wrong;
+    pinned &= bpf(6) == 0 && elem(2, wrong, &id, &all, 0) == 0;
+    clear();
+    pa[0] = (u32)cg, pa[1] = (u32)prog, pa[2] = 2;
+    check(pinned && bpf(9) == 0 && bpf(8) == 0 && tcp_as(10003) == 0 && tcp_as(9216) == 0, "a map that isn't as netd's is left alone");
 
     if (failures) {
         puts_("SOME CHECKS FAILED\n");

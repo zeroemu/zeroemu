@@ -1169,6 +1169,10 @@ impl Kernel {
     pub(super) fn inet_socket(&self, t: &Arc<Thread>, a: [u64; 6]) -> Result<i64, i64> {
         let ty = (a[1] & 0xf) as u32;
         let proto = a[2] as u32;
+        // Where Linux asks SELinux (security_socket_create), before the family's own checks.
+        if bpf::isolated(self.creds(t).uid) {
+            return Err(EACCES);
+        }
         let proto = match (a[0], ty, proto) {
             (AF_KEY, _, _) => proto,
             (_, SOCK_RAW, _) if !self.creds(t).capable(CAP_NET_RAW) => return Err(EPERM),
@@ -1179,6 +1183,10 @@ impl Kernel {
             (_, SOCK_STREAM | SOCK_DGRAM, _) => return Err(EPROTONOSUPPORT),
             _ => return Err(ESOCKTNOSUPPORT),
         };
+        // Last, as inet_create runs its cgroup's programs.
+        if a[0] != AF_KEY {
+            bpf::may_use_internet(self.creds(t).uid)?;
+        }
         let st = State { netd_flag: ty == SOCK_STREAM && proto == IPPROTO_TCP, ..State::default() };
         let sock = Inet { family: a[0], ty, proto, key: hostio::fresh_key(), st: Mutex::new(st) };
         let file = File::new(Kind::Inet(Arc::new(sock)), (a[1] & SOCK_NONBLOCK) as u32);

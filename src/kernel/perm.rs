@@ -6,10 +6,10 @@
 //!
 //! Only files whose owner and mode are real are checked: tmpfs (init and its
 //! daemons chown and chmod it as on a device, and zeroemu makes its device nodes
-//! with ueventd's modes), binderfs, and the read-only images. procfs, sysfs, the
-//! cgroup hierarchies, selinuxfs, devpts, tracefs, bpffs and the stand-in
-//! filesystems have modes zeroemu made up and owners nobody set, so they stay
-//! permissive, as their directories do for path walks. A fuse mount (the
+//! with ueventd's modes), binderfs, bpffs (netbpfload and bpfloader set its files up),
+//! and the read-only images. procfs, sysfs, the cgroup hierarchies, selinuxfs,
+//! devpts, tracefs and the stand-in filesystems have modes zeroemu made up and owners
+//! nobody set, so they stay permissive, as their directories do for path walks. A fuse mount (the
 //! shared-storage volume, fuse.rs) shows /data's files with their real owners, and
 //! still nothing is checked there: vold mounts it without default_permissions, so
 //! on Linux the kernel leaves every decision to the daemon.
@@ -69,7 +69,7 @@ fn logging() -> bool {
 
 /// Whether `node`'s owner and mode mean something (see the module comment).
 pub fn applies(vfs: &Vfs, node: &Node) -> bool {
-    enforcing() && matches!(vfs.fs_type(node), "tmpfs" | "ramfs" | "ext4" | "erofs" | "binder")
+    enforcing() && matches!(vfs.fs_type(node), "tmpfs" | "ramfs" | "ext4" | "erofs" | "binder" | "bpf")
 }
 
 fn mask_name(mask: u32) -> String {

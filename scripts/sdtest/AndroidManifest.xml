@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.zeroemu.sdtest">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
+    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />
     <application android:label="sdtest" android:debuggable="true">
-        <activity android:name=".Main" android:exported="true" />
+        <activity android:name="dev.zeroemu.sdtest.Main" android:exported="true" />
+        <service android:name="dev.zeroemu.sdtest.Isolated" android:isolatedProcess="true" />
     </application>
 </manifest>

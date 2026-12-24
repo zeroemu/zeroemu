@@ -40,6 +40,7 @@ typedef unsigned int u32;
 #define NR_recvmsg 212
 #define NR_clone 220
 #define NR_wait4 260
+#define NR_prlimit64 261
 
 static i64 sys6(i64 n, i64 a, i64 b, i64 c, i64 d, i64 e, i64 f) {
     register i64 x8 __asm__("x8") = n;
@@ -203,6 +204,27 @@ int cmain(void) {
     check(sys(NR_read, sv[1], buf, 64) == 5 && seq(buf, "hello", 5), "socketpair carries bytes");
     sys(NR_close, sv[0]);
     check(sys(NR_read, sv[1], buf, 64) == 0, "peer close gives EOF");
+
+    // Linux looks at the flags, takes two descriptors, writes them out, and only then looks
+    // at the family and type; whatever is wrong, the descriptors are free again.
+    int free_fd = (int)sys(NR_socket, 1, SOCK_STREAM, 0), next_fd = (int)sys(NR_socket, 1, SOCK_STREAM, 0);
+    sys(NR_close, free_fd);
+    sys(NR_close, next_fd);
+    check(sys(NR_socketpair, 1, 0x101, 0, 8) == -22, "socketpair: an unknown flag is EINVAL, before a bad address");
+    check(sys(NR_socketpair, 1, 11, 0, 8) == -14, "a bad address is EFAULT, before a type that doesn't exist");
+    check(sys(NR_socketpair, 1, SOCK_STREAM, 0, 8) == -14, "and with a good type");
+    check(sys(NR_socketpair, 1, 11, 0, sv) == -22, "such a type is EINVAL");
+    check(sys(NR_socketpair, 99, 11, 0, sv) == -97, "of a family that doesn't exist, EAFNOSUPPORT");
+    u64 old_limit[2], limit[2];
+    sys(NR_prlimit64, 0, 7 /* RLIMIT_NOFILE */, 0, old_limit);
+    limit[0] = (u64)free_fd + 1, limit[1] = old_limit[1];
+    sys(NR_prlimit64, 0, 7, limit, 0);
+    check(sys(NR_socketpair, 1, 11, 0, 8) == -24, "with room for one descriptor, EMFILE before either");
+    sys(NR_prlimit64, 0, 7, old_limit, 0);
+    int after = (int)sys(NR_socket, 1, SOCK_STREAM, 0), after2 = (int)sys(NR_socket, 1, SOCK_STREAM, 0);
+    check(free_fd >= 0 && next_fd >= 0 && after == free_fd && after2 == next_fd, "none of them kept either descriptor");
+    sys(NR_close, after);
+    sys(NR_close, after2);
 
     // ---- SCM_RIGHTS: send a pipe's write end to a child ----
     int pp[2], ss[2];

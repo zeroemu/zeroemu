@@ -1618,6 +1618,11 @@ impl Kernel {
                 st.peer = Some(addr);
                 st.err = 0;
                 st.phase = Phase::Connecting;
+                // Even if the host's answer is here already: Linux holds the socket's lock
+                // from sending the SYN until it has decided this, so it never sees one.
+                if f.nonblock() {
+                    return Err(EINPROGRESS);
+                }
                 EINPROGRESS
             }
         };

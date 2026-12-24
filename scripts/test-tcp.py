@@ -5,7 +5,7 @@ Runs guest/tcp.c with the ports of servers that echo, say nothing, say goodbye, 
 count what arrives or send in pieces, and of a port nobody's on. An ANDROID_ADB_SERVER_PORT
 that's really open checks the guest can't reach the adb server. Exits non-zero on failure.
 """
-import os, socket, struct, subprocess, sys, threading, time
+import errno, os, socket, struct, subprocess, sys, threading, time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sink_count = [0]
@@ -30,6 +30,8 @@ def closes(c):
 
 
 def resets(c):
+    # The guest's byte says its connect has returned: a reset before that is connect's error.
+    c.recv(1)
     c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
 
 
@@ -43,7 +45,8 @@ def sink(c):
 
 
 def half_resets(c):
-    # Some bytes, time for them to arrive, then a reset.
+    # Once the guest is there: some bytes, time for them to arrive, then a reset.
+    c.recv(1)
     c.sendall(b"x" * 100)
     time.sleep(0.2)
     c.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
@@ -89,14 +92,27 @@ def server(handler):
     return s, s.getsockname()[1]
 
 
-def free_port():
-    with socket.socket() as probe:
-        probe.bind(("127.0.0.1", 0))
-        return probe.getsockname()[1]
+def refused_port(elsewhere):
+    # Held, so nobody else gets it, by sockets connected elsewhere: macOS refuses others
+    # then, where it leaves a TCP connect to a port that's only bound unanswered.
+    for tries in range(20):
+        tcp = socket.socket()
+        tcp.bind(("127.0.0.1", 0))
+        udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            udp.bind(tcp.getsockname())
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE or tries == 19:
+                raise
+            continue  # someone else's UDP port
+        tcp.connect(("127.0.0.1", elsewhere))
+        udp.connect(("127.0.0.1", elsewhere))
+        return (tcp, udp), udp.getsockname()[1]
 
 
 servers = [server(h) for h in (echo, silent, closes, resets)]
-ports = [p for _, p in servers] + [free_port()]
+keep_refused = refused_port(servers[1][1])
+ports = [p for _, p in servers] + [keep_refused[1]]
 keep_sink = server(sink)
 keep_pieces = server(pieces)
 keep_adb = server(echo)

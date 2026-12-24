@@ -117,6 +117,9 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
   owners nobody set, so any process may read and write what they let root.
   fs.protected_symlinks isn't applied, and `access()` walks the path with the effective
   ids rather than the real ones.
+- Mounting a version 1 cgroup hierarchy finds the one already there only by the same
+  controllers and name. Asking for it by name alone makes a second one, and so can two
+  mounts at once; Linux gives them the same one.
 - Shared storage has no scoped storage: MediaProvider's daemon is never asked anything
   after FUSE_INIT (see [INTERNALS.md](INTERNALS.md#shared-storage)), so any app with the
   volume in its mount namespace may read and write anything there, MediaProvider only

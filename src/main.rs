@@ -81,9 +81,9 @@ Boot options:
   --density <dpi>         the screen's density (default 420)
   --frame <phone>         the phone drawn around the screen, or none (default:
                           one with a screen of that shape, if there is one).
-                          It brings the phone's own screen; a --screen given
-                          too must have the phone's shape, and gets a density
-                          to match:
+                          Without --device it brings the phone's own screen,
+                          and a --screen given too gets a density to match. A
+                          --screen must have the phone's shape:
 {frames}
   --no-punch-hole         the frame without its camera's hole
   --cpus <n>              the cores Android sees and uses, 2 to 64 (default:

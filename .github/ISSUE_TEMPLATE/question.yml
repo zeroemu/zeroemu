@@ -1,0 +1,11 @@
+name: Question
+description: Something the README and the docs don't answer
+labels: [question]
+body:
+  - type: textarea
+    id: question
+    attributes:
+      label: Your question
+      description: Say what you're trying to do. If it's about something that went wrong, use the bug report instead.
+    validations:
+      required: true

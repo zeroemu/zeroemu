@@ -19,9 +19,73 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
+# .github/rulesets/main.json requires the macOS, Windows and sign-off checks by name:
+# rename one there too, and in the repository's settings. A required check may skip its
+# job with `if`, which counts as passing. It may not be left out with `paths-ignore`,
+# which leaves the pull request waiting for it for ever.
 jobs:
+  changes:
+    name: What changed
+    # So that a pull request that only edits documentation doesn't wait for a Mac.
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    outputs:
+      code: ${{ steps.files.outputs.code }}
+    steps:
+      - name: Look for files that aren't documentation
+        id: files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          files=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files" \
+            --jq '.[] | .filename, (.previous_filename // empty)')
+          code=true
+          if [ -n "$files" ] && ! grep -Evq '\.md$|^\.github/ISSUE_TEMPLATE/' <<< "$files"; then
+            code=false
+          fi
+          echo "code=$code" | tee -a "$GITHUB_OUTPUT"
+
+  sign-off:
+    name: Sign-off (DCO)
+    # Only for pull requests from forks: the maintainers' own commits don't carry the
+    # line. It reads the commits from GitHub's API and runs nothing from them.
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name != github.repository
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: read
+    steps:
+      - name: Look for each commit's Signed-off-by line
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          # shellcheck disable=SC2016  # $email is jq's
+          # Merge commits are left out. The line must have the commit author's address.
+          unsigned=$(gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/commits" --jq '
+            .[] | select((.parents | length) < 2)
+            | (.commit.author.email | ascii_downcase) as $email
+            | select([.commit.message | ascii_downcase | split("\n")[]
+                | select(startswith("signed-off-by: ") and contains("<" + $email + ">"))]
+                | length == 0)
+            | .sha')
+          if [ -n "$unsigned" ]; then
+            echo "These commits have no Signed-off-by line with their author's address:"
+            echo "$unsigned"
+            echo "::error::Sign off every commit: git rebase --signoff origin/main, then git push --force-with-lease. CONTRIBUTING.md says what the line means."
+            exit 1
+          fi
+
   macos:
     name: macOS (Apple Silicon)
+    needs: changes
+    # Runs unless `changes` found only documentation: also when that job failed, and
+    # when it was skipped because this isn't a pull request.
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v7
@@ -58,6 +122,8 @@ jobs:
     name: Windows compile check
     # The Windows backend has never run; this only keeps it compiling. cargo check
     # doesn't link, so any host can check the Windows target.
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

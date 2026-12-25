@@ -396,7 +396,7 @@ What you see:
 | `x86_64` images | **Can't run on Apple Silicon:** zeroemu runs guest code on the host CPU, so the image's instruction set must be the host's |
 
 `zeroemu images` shows what it thinks of each image you have installed. If you try an
-untested image, please open an issue with what happened.
+untested image, please [say what happened](https://github.com/zeroemu/zeroemu/issues/new?template=image_report.yml).
 
 ## How it works
 

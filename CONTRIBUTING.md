@@ -1,8 +1,19 @@
 # Contributing to zeroemu
 
 Thanks for helping. Bug reports, reports about images nobody has tried, fixes and
-documentation are all welcome. For anything large, open an issue first, so we can
-agree on the approach before you spend time on it.
+documentation are all welcome.
+
+## Issues
+
+- Pick the form that fits: a bug, a system image you tried, a feature or a question.
+  Look through [docs/KNOWN-GAPS.md](docs/KNOWN-GAPS.md) and the open issues first.
+- One problem per issue. Say what Linux, a phone or the Android Emulator does instead.
+- Report security problems [privately](SECURITY.md#reporting-a-vulnerability).
+- To work on an issue, say so in a comment, so that two people don't write the same fix.
+  [`good first issue`](https://github.com/zeroemu/zeroemu/labels/good%20first%20issue)
+  marks the small ones.
+- For anything large, or that has no issue yet, open one before you write it, so we can
+  agree on the approach before you spend time on it. A typo or a small fix needs none.
 
 ## What you need
 
@@ -53,6 +64,32 @@ runners have no nested virtualization, so CI can't run anything that creates a V
 Before you open a pull request, run the tests your change can affect on your own Mac,
 and say in the pull request which ones you ran.
 
+## Pull requests
+
+`main` takes changes only through pull requests, the maintainers' own included.
+
+- **One change in each.** Leave unrelated fixes and reformatting for another one.
+- **Branch from `main`,** and open the pull request against `main`.
+- **The title is a plain sentence** that says what is different now, like the commit
+  messages: "A new file is its maker's from the start", not "fix(vfs): ownership". The
+  release notes list pull requests by title.
+- **Fill in the template.** Link the issue with `Fixes #123`, and say which tests you ran.
+  If you couldn't run one, for example because you have no Apple Silicon Mac, say that
+  too, and a maintainer will run it.
+- **Open it as a draft** while you're still working on it.
+- **The checks must pass:** the macOS and Windows jobs, and the sign-off below. A
+  maintainer has to approve the run of a first-time contributor's pull request, so
+  yours may wait at first. One that only changes `.md` files or issue forms skips the
+  macOS and Windows jobs.
+- **A maintainer reviews it and merges it.** Every review conversation has to be resolved
+  first. Answer with new commits rather than rewriting the ones already reviewed, except
+  to sign them off.
+- **It's merged with a merge commit,** or squashed when its commits don't stand on their own.
+
+A pull request can build on another one that is still open, with that one's branch as its
+base. Merge the lower one first and delete its branch: GitHub then moves the upper one to
+`main`. If the branch stays, merging the upper one puts it there and not in `main`.
+
 ## How the code is written
 
 - Comments explain why, not what. Say what Linux or Android does and why zeroemu does
@@ -81,9 +118,10 @@ Signed-off-by: Your Name <you@example.com>
 ```
 
 Use your real name, or the name you are known by, and an email address you can be
-reached at. To sign off commits you already made, use `git rebase --signoff main`.
-Nothing checks for the line automatically yet; maintainers look for it in review.
-The maintainers' own commits don't carry it.
+reached at. The address must be the commit author's, as it is with `git commit -s`. To
+sign off commits you already made, use `git rebase --signoff origin/main`, then
+`git push --force-with-lease`. CI checks for the line in pull requests from forks. The
+maintainers' own commits don't carry it.
 
 ## Releases
 

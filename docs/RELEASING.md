@@ -47,6 +47,26 @@ The Homebrew formula and cask are updated by hand in the tap.
    mkdir -p homebrew-tap/Formula homebrew-tap/Casks
    ```
 
+5. **Protect `main` and the release tags,** once the repository has the CI workflow.
+   [`main.json`](../.github/rulesets/main.json) lets changes into `main` only through a
+   pull request whose checks passed, and refuses force pushes and deletion. An admin can
+   merge a pull request whose checks didn't pass, for when GitHub has no Mac free, but
+   can't push to `main` directly. [`release-tags.json`](../.github/rulesets/release-tags.json)
+   keeps a pushed `v*` tag from being moved or deleted.
+
+   ```sh
+   gh api -X POST repos/zeroemu/zeroemu/rulesets --input .github/rulesets/main.json
+   gh api -X POST repos/zeroemu/zeroemu/rulesets --input .github/rulesets/release-tags.json
+   gh api -X PATCH repos/zeroemu/zeroemu -F delete_branch_on_merge=true \
+     -F allow_auto_merge=true -F allow_rebase_merge=false
+   gh label create "image report" -R zeroemu/zeroemu --color c5def5 \
+     --description "How an untested system image or emulator release did"
+   ```
+
+   GitHub doesn't read these files again: after changing one, send it with
+   `gh api -X PUT repos/zeroemu/zeroemu/rulesets/<id> --input <file>`
+   (`gh api repos/zeroemu/zeroemu/rulesets` lists the ids).
+
 The release workflow's build provenance attestation needs a public repository (a
 private one needs GitHub Enterprise Cloud), so push the first tag only after the
 repository is public.
@@ -75,10 +95,11 @@ the README already say 0.1.0, so start at step 3.
    including `scripts/test-adb.sh`, which boots the tested image. CI can't create a VM,
    so it doesn't run them.
 
-4. **Commit and push to `main`,** and wait for CI to pass.
+4. **Commit on a branch, open a pull request and merge it** once CI passes. Then
+   `git switch main && git pull`: the tag goes on `main`'s merge commit.
 
 5. **Tag the release and push the tag.** The tag must match the version in Cargo.toml;
-   the workflow checks.
+   the workflow checks. A pushed tag can't be moved: a mistake needs a new version.
 
    ```sh
    git tag -a vX.Y.Z -m "zeroemu X.Y.Z"
@@ -144,4 +165,4 @@ the README already say 0.1.0, so start at step 3.
     check that the Applications copy has the new version and still lists your devices.
 
 11. **Commit the formula in this repository too,** so `packaging/homebrew/zeroemu.rb`
-    stays the same as the tap's copy.
+    stays the same as the tap's copy. This is a pull request too.

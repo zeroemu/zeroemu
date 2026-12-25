@@ -1,0 +1,69 @@
+name: Bug report
+description: Something doesn't work, or works differently from a phone or the Android Emulator
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Look through [the known gaps](https://github.com/zeroemu/zeroemu/blob/main/docs/KNOWN-GAPS.md)
+        and the [open issues](https://github.com/zeroemu/zeroemu/issues) first. Report
+        security problems [privately](https://github.com/zeroemu/zeroemu/security/advisories/new), not here.
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what happened instead.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Include the command line you used, or say that you opened zeroemu.app.
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `zeroemu --version` prints. If you built it yourself, add the commit.
+      placeholder: zeroemu 0.7.0
+    validations:
+      required: true
+  - type: input
+    id: image
+    attributes:
+      label: System image
+      description: The image you booted. `zeroemu images` lists yours.
+      placeholder: system-images;android-36.1;google_apis_playstore;arm64-v8a
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Mac and macOS version
+      description: The model and chip (Apple menu > About This Mac), and what `sw_vers -productVersion` prints.
+      placeholder: MacBook Pro, M3 Pro, macOS 26.1
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: zeroemu doctor
+      description: The whole output. It shows your home folder's path (`/Users/<your name>`); edit that out if you like.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Terminal output
+      description: |
+        zeroemu's output from start to the problem. If the window stays black, or the problem is in what's drawn, run it again with `ZEROEMU_LOG=I ZEROEMU_GPU_LOG=I zeroemu` and paste that output: it shows more of Android's log and of the renderer's.
+
+        Look through it first for anything you don't want to make public: Android's log can hold account names, network names and app data. If it's long, attach it as a file to the first box instead.
+      render: text

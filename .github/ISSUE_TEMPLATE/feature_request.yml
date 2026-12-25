@@ -1,0 +1,29 @@
+name: Feature request
+description: Something zeroemu should do and doesn't
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        [The known gaps](https://github.com/zeroemu/zeroemu/blob/main/docs/KNOWN-GAPS.md) and the
+        [open issues](https://github.com/zeroemu/zeroemu/issues) may have it already.
+  - type: textarea
+    id: need
+    attributes:
+      label: What you're trying to do
+      description: What you need, and what stops you today. Name the app or tool if there is one.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What zeroemu should do
+      description: If Linux, a phone or the Android Emulator does it already, say how it behaves there.
+    validations:
+      required: true
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Working on it
+      options:
+        - label: I'd like to write this change myself

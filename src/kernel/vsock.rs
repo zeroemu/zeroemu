@@ -111,10 +111,13 @@ enum Service {
     /// The GNSS HAL's: where the device is, four times a second (feed_gps). What the
     /// HAL says on it is dropped.
     Gps,
-    /// Answers a list request with an empty list.
+    /// qemu-props': it asks for a list of properties and sets each it is sent, until a
+    /// lone NUL ends the list. That never comes, so that a property can be set later too
+    /// (set_cutout). Its heartbeats and virtio ports would come after the list, and
+    /// nothing here needs them.
     BootProperties,
     /// QemuMiscPipe: each message, a length and then its bytes, gets "OK" the same way.
-    /// qemu-props says "heartbeat" every few seconds, and waits for the answer.
+    /// `qemu-props bootcomplete` says so on it once Android is up, and waits for the answer.
     Misc,
     /// Stays open and says nothing: a client reads until it gets what it came for,
     /// and hammers a connection that's closed. These only speak when the host has news,
@@ -199,6 +202,45 @@ pub fn set_posture(turns: u8) {
         report(out, s.enabled & TURNING, posture());
         drop(st);
         EVENTS.bump_key(Arc::as_ptr(&pipe) as usize);
+    }
+}
+
+/// The open boot-properties pipes, and what the property for the camera's hole was last
+/// set to: None if Android has never been told of one.
+static PROPERTY_PIPES: Mutex<Vec<Weak<Vsock>>> = Mutex::new(Vec::new());
+static CUTOUT: Mutex<Option<String>> = Mutex::new(None);
+
+/// Tells Android of the hole and corners of the phone it now looks like, as
+/// vendor.zeroemu.cutout, which init runs cutout.sh for: at once if qemu-props is up, else
+/// when it starts. Also for a device with none: it may have had one the last time, and
+/// remember the part of its screen that it used.
+pub fn set_cutout(value: String) {
+    {
+        let mut last = CUTOUT.lock().unwrap();
+        if last.as_ref() == Some(&value) {
+            return;
+        }
+        *last = Some(value);
+    }
+    let pipes: Vec<Arc<Vsock>> = PROPERTY_PIPES.lock().unwrap().iter().filter_map(Weak::upgrade).collect();
+    for pipe in pipes {
+        let mut st = pipe.st.lock().unwrap();
+        if st.closed || st.out.len() > MAX_MESSAGE {
+            continue;
+        }
+        // Read again under the pipe's lock, as an asked-for list reads it, so that the last
+        // one is what Android ends up with whichever goes first.
+        send_cutout(&mut st.out);
+        drop(st);
+        EVENTS.bump_key(Arc::as_ptr(&pipe) as usize);
+    }
+}
+
+/// The property as qemud frames it: the length in four hex digits, then name=value.
+fn send_cutout(out: &mut VecDeque<u8>) {
+    if let Some(value) = CUTOUT.lock().unwrap().as_deref() {
+        let set = format!("vendor.zeroemu.cutout={value}");
+        out.extend(format!("{:04x}{set}", set.len()).as_bytes());
     }
 }
 
@@ -419,6 +461,11 @@ impl Vsock {
         if let Some(io) = self.io() {
             return write_stream(&io, t, data, nonblock);
         }
+        self.tell(data)
+    }
+
+    /// Bytes for the host service at the other end, which its name comes before.
+    fn tell(self: &Arc<Self>, data: &[u8]) -> Result<usize, i64> {
         let mut st = self.st.lock().unwrap();
         if !st.connected {
             return Err(ENOTCONN);
@@ -447,7 +494,12 @@ impl Vsock {
                     st.service = Some(Service::Gps);
                     listen_gps(self);
                 }
-                "pipe:qemud:boot-properties" => st.service = Some(Service::BootProperties),
+                "pipe:qemud:boot-properties" => {
+                    st.service = Some(Service::BootProperties);
+                    let mut pipes = PROPERTY_PIPES.lock().unwrap();
+                    pipes.retain(|w| w.strong_count() > 0);
+                    pipes.push(Arc::downgrade(self));
+                }
                 "pipe:QemuMiscPipe" => st.service = Some(Service::Misc),
                 // The emulator's multidisplay pipe says nothing until displays are added,
                 // which they never are here. Android 17's MultiDisplayProvider crashes
@@ -508,8 +560,7 @@ impl Vsock {
             let State { service, out, .. } = &mut *st;
             match service {
                 Some(Service::Sensors(s)) => sensors_message(s, out, &msg, posture()),
-                // A lone NUL ends the list of properties, and there are none to add.
-                Some(Service::BootProperties) => out.extend(b"0001\0"),
+                Some(Service::BootProperties) => send_cutout(out),
                 _ => {}
             }
         }
@@ -953,6 +1004,34 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!GPS.lock().unwrap().feeding);
+    }
+
+    /// qemu-props asks once, and is sent each change after that, while it reads on: never
+    /// the lone NUL it would stop at.
+    #[test]
+    fn the_cutout_reaches_android_at_boot_and_later() {
+        let read = |v: &Vsock| {
+            let out: Vec<u8> = v.st.lock().unwrap().out.drain(..).collect();
+            String::from_utf8(out).unwrap()
+        };
+        let ask = || {
+            let v = Vsock::new();
+            v.st.lock().unwrap().connected = true;
+            v.tell(b"pipe:qemud:boot-properties\0").unwrap();
+            assert_eq!(v.tell(b"0004list"), Ok(8));
+            v
+        };
+        let early = ask();
+        assert_eq!(read(&early), "", "nothing yet, and no end");
+        set_cutout("0 0 0 0 0 0 0 0 0".into());
+        assert_eq!(read(&early), "0027vendor.zeroemu.cutout=0 0 0 0 0 0 0 0 0", "no hole");
+        set_cutout("0 59 31 119 116 74 105 1080 2340".into());
+        assert_eq!(read(&early), "0036vendor.zeroemu.cutout=0 59 31 119 116 74 105 1080 2340");
+        assert_eq!(read(&ask()), "0036vendor.zeroemu.cutout=0 59 31 119 116 74 105 1080 2340", "one that asks later");
+        set_cutout("0 59 31 119 116 74 105 1080 2340".into());
+        assert_eq!(read(&early), "", "no change");
+        // Longer than its buffer, qemu-props would stop.
+        assert!("vendor.zeroemu.cutout=-9999 9999 9999 9999 9999 9999 9999 4096 4096".len() < 32 + 92);
     }
 
     #[test]

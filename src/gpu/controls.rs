@@ -359,6 +359,18 @@ pub fn rotate_pixels(w: u32, h: u32, px: &[u8], turns: u8) -> (u32, u32, Vec<u8>
     (ow as u32, oh as u32, out)
 }
 
+/// The middle `part` of a picture of w by h 4-byte pixels: (width, height, its pixels).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn middle(w: u32, h: u32, px: Vec<u8>, part: (u32, u32)) -> (u32, u32, Vec<u8>) {
+    let (pw, ph) = (part.0.min(w), part.1.min(h));
+    if (pw, ph) == (w, h) {
+        return (w, h, px);
+    }
+    let (left, top) = ((w - pw) as usize / 2, (h - ph) as usize / 2);
+    let rows = px.chunks_exact(w as usize * 4).skip(top).take(ph as usize);
+    (pw, ph, rows.flat_map(|row| &row[left * 4..][..pw as usize * 4]).copied().collect())
+}
+
 /// Saves the screen as the Mac shows it, upright, as a PNG where the Mac saves its
 /// own screenshots. Off the UI thread: reading the frame back waits for the GPU's
 /// thread, which may be waiting for the UI thread.
@@ -373,6 +385,18 @@ fn save_screenshot() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_middle_of_a_picture() {
+        // Each pixel says where it is.
+        let all: Vec<u8> = (0..6u8).flat_map(|y| (0..4u8).flat_map(move |x| [x, y, 0, 255])).collect();
+        assert_eq!(middle(4, 6, all.clone(), (4, 6)), (4, 6, all.clone()));
+        let (w, h, px) = middle(4, 6, all.clone(), (2, 6));
+        assert_eq!((w, h, px.len(), &px[..2], &px[px.len() - 4..][..2]), (2, 6, 48, &[1, 0][..], &[2, 5][..]));
+        let (w, h, px) = middle(4, 6, all.clone(), (4, 2));
+        assert_eq!((w, h, px.len(), &px[..2], &px[px.len() - 4..][..2]), (4, 2, 32, &[0, 2][..], &[3, 3][..]));
+        assert_eq!(middle(4, 6, all.clone(), (9, 9)), (4, 6, all), "no more than there is");
+    }
 
     #[test]
     fn names_tags_and_shortcuts_are_each_used_once() {

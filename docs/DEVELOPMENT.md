@@ -54,7 +54,9 @@ cargo run --release                                      # boot the tested image
 ```
 
 `--display` gives a program run the GPU and a window, as a boot has. `zeroemu
---gpu-selftest` checks the renderer and window alone.
+--gpu-selftest` checks the renderer and window alone, in the frame `--frame` and
+`--no-punch-hole` say. With `ZEROEMU_INPUT_FIFO` set, its window stays open until it is
+closed, and takes the FIFO's lines, so that frames and sizes can be looked at without a boot.
 
 For a boot, `--push <host file>:<guest path>` copies a file into the booted device
 (e.g. into `/data/local/tmp`) and `--run "<cmd>"` runs a shell command once
@@ -71,7 +73,7 @@ behind other windows without taking focus, which the boot tests use.
 | `scripts/test-android.sh [system.img]` | End-to-end checks against a real image: runs bionic's dynamic linker, toybox and mksh from it | Apple Silicon and an SDK image: by default the tested one, in the SDK found as zeroemu finds it (`ANDROID_HOME`, `ANDROID_SDK_ROOT`, then `~/Library/Android/sdk`). Its expected outputs are the tested image's |
 | `scripts/test-net.py` | zeroemu's host connections, which adb uses, from the host side | Apple Silicon, a signed `target/release/zeroemu` and the guests |
 | `scripts/test-tcp.py` | Guest sockets against real servers on the host, reached through 10.0.2.2 | Apple Silicon, a signed `target/release/zeroemu` and the guests |
-| `scripts/test-controls.sh` | Boots the tested image (its window behind others, `/data` in a scratch file), does each of the window's device controls through `ZEROEMU_INPUT_FIFO`, and checks with adb what Android did. Some go the way a user's would, as Device menu items, toolbar items, shortcuts and a click on a turned screen. Screenshots are compared with Android's own `screencap`. Ends with Quit, which must save `/data` and exit 0 | The same as `test-adb.sh` |
+| `scripts/test-controls.sh` | Boots the tested image (its window behind others, `/data` in a scratch file), does each of the window's device controls through `ZEROEMU_INPUT_FIFO`, and checks with adb what Android did. Some go the way a user's would, as Device menu items, toolbar items, shortcuts and a click on a turned screen. The frames, the punch hole and the window's sizes are checked by what the window says it shows, and by the hole, corners and status bar Android has. Screenshots are compared with Android's own `screencap`. Ends with Quit, which must save `/data` and exit 0 | The same as `test-adb.sh` |
 | `scripts/test-video.sh` | Boots the tested image and plays the numbered clips in `scripts/video` (H.264, HEVC, VP9) in Google Photos. The frame numbers read off the buffer the window shows, and off Android's `screencap` running beside it, must only go up: an old buffer shown again or a clip that doesn't play fails it | The same as `test-adb.sh`; Photos, which the Google Play images have |
 | `scripts/test-devices.sh` | Boots two named devices of the same image in a scratch store and uses adb to check that each keeps its own `/data` across boots, and that a wipe clears it; and that a place chosen in the window is saved in device.ini and reaches Android's GPS (Maps asks for it), that one saved there while the device runs moves it, and that it starts there next time | The same as `test-adb.sh`; Maps, which the Google Play images have |
 | `scripts/test-checkpoints.sh` | Boots the tested image with `/data` in a scratch file and a checkpoint every 10 seconds, writes to `/data` over adb, and kills zeroemu with SIGKILL once a checkpoint has been taken since; the next boot must have what was written. Then a clean exit must save the file and delete the log, and a kill on top of that saved file must leave the next boot the log's checkpoint | The same as `test-adb.sh` |
@@ -170,7 +172,9 @@ Behaviour:
   apps 580, volume up 115 and down 114, mute 113, Power 116, sleep 142, notifications
   204, screenshot 99), `usage USAGE CODE 1|0` (a button sent with a HID usage in hex:
   `usage 0x0c019f 579 1` presses Settings), `resize W H` (the window's content, in
-  points), and `shot PATH`, which writes the frame on show as a BMP. For the window's
+  points), `shot PATH`, which writes the frame on show as a BMP, and `window`, which
+  prints the window's number (for `screencapture -l`) and what it shows: its size and
+  place, the screen's in it, the scale, and the size, frame and hole chosen. For the window's
   device controls (src/gpu/controls.rs): `action NAME` does what the control does
   (`back`, `home`, `recents`, `notifications`, `settings`, `volume-up`, `volume-down`,
   `mute`, `power`, `lock`, `power-menu`, `rotate-left`, `rotate-right`, `screenshot`,

@@ -16,6 +16,7 @@
 //! in the app, and `zeroemu` and the device share that /data.
 
 use crate::gpu::Display;
+use crate::gpu::frames::{self, FrameChoice};
 use crate::location::{self, Source};
 use crate::sdk::{self, Image};
 use std::path::{Path, PathBuf};
@@ -55,14 +56,22 @@ pub struct Settings {
     pub time_zone: Option<String>,
     /// location=, as location::Source::parse reads it; else the time zone's city.
     pub location: Option<Source>,
+    /// frame=, a frame's id (gpu::frames) or none; else the one its screen has.
+    pub frame: Option<FrameChoice>,
+    /// punch-hole=on|off: whether the frame has its camera's hole; else it has.
+    pub punch_hole: Option<bool>,
+    /// size=, the window's, as its Window menu names them (gpu::frames::Size); else one
+    /// that suits the Mac's screen.
+    pub size: Option<frames::Size>,
     /// Lines this zeroemu doesn't know, from a newer one: kept as they were, so a rename
     /// or an edit here neither loses them nor reads an escape in one (`\n`) as the end
-    /// of a line, which would make what follows a setting of its own.
+    /// of a line, which would make what follows a setting of its own. Only lines of keys it
+    /// doesn't know: a value it doesn't, such as the frame of a later phone, is the default.
     pub(crate) others: Vec<String>,
 }
 
 /// The keys device.ini has.
-const KEYS: [&str; 10] = ["name", "image", "data", "screen", "density", "ram", "cpus", "network", "timezone", "location"];
+const KEYS: [&str; 13] = ["name", "image", "data", "screen", "density", "ram", "cpus", "network", "timezone", "location", "frame", "punch-hole", "size"];
 
 impl Settings {
     /// From device.ini's keys. A value that isn't valid reads as the default.
@@ -85,16 +94,15 @@ impl Settings {
             display,
             ram_mb: get("ram").and_then(|v| v.parse().ok()).filter(|mb| check_ram(*mb).is_ok()),
             cpus: get("cpus").and_then(|v| v.parse().ok()).filter(|n| (1..=64).contains(n)).map(|n: usize| n.max(crate::kernel::MIN_CPUS)),
-            network: match get("network") {
-                Some("on") => Some(true),
-                Some("off") => Some(false),
-                _ => None,
-            },
+            network: on_off(get("network")),
             // As written, if it looks like one: a zone this host's database hasn't (a
             // newer one, from a newer Mac) is checked when it is used, at boot, and
             // isn't lost when the device is edited here.
             time_zone: get("timezone").filter(|z| zone_name_shape(z)).map(str::to_string),
             location: get("location").and_then(|l| Source::parse(l).ok()),
+            frame: get("frame").and_then(|f| FrameChoice::parse(f).ok()),
+            punch_hole: on_off(get("punch-hole")),
+            size: get("size").and_then(frames::Size::by_id),
             others,
         }
     }
@@ -120,11 +128,28 @@ impl Settings {
         if let Some(l) = &self.location {
             out += &format!("location={}\n", escape(&l.to_ini()));
         }
+        if let Some(f) = &self.frame {
+            out += &format!("frame={}\n", f.id());
+        }
+        if let Some(on) = self.punch_hole {
+            out += &format!("punch-hole={}\n", if on { "on" } else { "off" });
+        }
+        if let Some(s) = self.size {
+            out += &format!("size={}\n", s.id());
+        }
         for line in &self.others {
             out += line;
             out.push('\n');
         }
         out
+    }
+}
+
+fn on_off(value: Option<&str>) -> Option<bool> {
+    match value {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
     }
 }
 
@@ -330,13 +355,19 @@ static FOLLOWED: Mutex<Option<Followed>> = Mutex::new(None);
 /// /data is this zeroemu's.
 static WATCH: OnceLock<Watch> = OnceLock::new();
 
+/// What the window's menus chose before there was a device to save it in: the window is
+/// up a moment before zeroemu has the /data.
+static UNSAVED: Mutex<Vec<Change>> = Mutex::new(Vec::new());
+
+type Change = Box<dyn FnOnce(&mut Settings) + Send>;
+
 struct Watch {
     /// The device booted (--device); else the one whose /data is `data`, which
     /// zeroemu.app's list may make of a terminal boot's /data at any time (Store::adopt).
     device: Option<Device>,
     data: PathBuf,
     /// Whether this zeroemu keeps that /data (kernel::keeps_data): a second zeroemu
-    /// booted on it keeps nothing, and leaves the device's location alone.
+    /// booted on it keeps nothing, and leaves the device's settings alone.
     keeps: fn() -> bool,
 }
 
@@ -366,17 +397,21 @@ impl Followed {
         Some(now)
     }
 
-    /// Saves `source` as the device's location, under devices/.lock, if it is still
-    /// the device: the rest of device.ini stays as it is now.
-    fn save(&mut self, source: &Source) -> Result<(), String> {
+    /// Saves what `change` does to the device's settings, under devices/.lock, if it is
+    /// still the device: the rest of device.ini stays as it is now.
+    fn save(&mut self, change: impl FnOnce(&mut Settings)) -> Result<(), String> {
         let store = Store { dir: self.device.dir.parent().ok_or("a device's folder has no parent")?.to_path_buf() };
         let _lock = store.lock()?;
         let mut now = store.current(&self.device)?;
-        now.settings.location = Some(source.clone());
+        let was = now.settings.location.clone();
+        change(&mut now.settings);
         write(&now)?;
         // As it reads back: coordinates are kept to six decimals (Source::to_ini), and
-        // ones typed with more would otherwise read as another's change.
-        self.seen = read(&self.device.dir).map_or(now.settings.location, |d| d.settings.location);
+        // ones typed with more would otherwise read as another's change. One this didn't
+        // change may be another's, still to be followed.
+        if now.settings.location != was {
+            self.seen = read(&self.device.dir).map_or(now.settings.location, |d| d.settings.location);
+        }
         Ok(())
     }
 }
@@ -392,8 +427,28 @@ fn followed() -> MutexGuard<'static, Option<Followed>> {
         && (w.keeps)()
     {
         *f = w.find().map(|device| Followed { seen: device.settings.location.clone(), device });
+        if let Some(f) = f.as_mut() {
+            for change in UNSAVED.lock().unwrap_or_else(|p| p.into_inner()).drain(..) {
+                if let Err(e) = f.save(change) {
+                    eprintln!("zeroemu: what was chosen in the window as the device started wasn't saved: {e}");
+                }
+            }
+        }
     }
     f
+}
+
+/// Saves `change` in the settings of the device followed, or as soon as there is one.
+fn save_or_wait(f: &mut Option<Followed>, change: impl FnOnce(&mut Settings) + Send + 'static) -> Result<(), String> {
+    match f {
+        Some(f) => f.save(change),
+        None => {
+            if WATCH.get().is_some() {
+                UNSAVED.lock().unwrap_or_else(|p| p.into_inner()).push(Box::new(change));
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Has the device this zeroemu boots keep its location with its device.ini both ways:
@@ -433,10 +488,17 @@ pub fn follow_location(device: Option<Device>, data: PathBuf, zone: Option<Strin
 pub fn choose_location(source: Source) -> Result<(), String> {
     let mut f = followed();
     location::set(source.clone());
-    match f.as_mut() {
-        Some(f) => f.save(&source),
-        None => Ok(()),
-    }
+    save_or_wait(&mut f, |s| s.location = Some(source))
+}
+
+/// Saves what the window's menus chose, `change`, in the settings of the device this
+/// zeroemu follows, once it follows one: its frame, the hole and the window's size, which
+/// it has from its next start on. Not followed the other way, as its location is: a frame
+/// changed with Edit… in zeroemu.app's list waits for the next start, as all there but the
+/// location does.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub fn save_chosen(change: impl FnOnce(&mut Settings) + Send + 'static) -> Result<(), String> {
+    save_or_wait(&mut followed(), change)
 }
 
 /// What a request about a device that is no longer there, or no longer the same, says.
@@ -637,6 +699,9 @@ impl Store {
             network: pick(&settings.network, &was.network, &now_s.network),
             time_zone: pick(&settings.time_zone, &was.time_zone, &now_s.time_zone),
             location: pick(&settings.location, &was.location, &now_s.location),
+            frame: pick(&settings.frame, &was.frame, &now_s.frame),
+            punch_hole: pick(&settings.punch_hole, &was.punch_hole, &now_s.punch_hole),
+            size: pick(&settings.size, &was.size, &now_s.size),
             others: now_s.others.clone(),
         };
         let changed = Device { name, settings, ..now };
@@ -1078,17 +1143,48 @@ mod tests {
         let more = Settings { ram_mb: Some(2048), ..d.settings.clone() };
         store.edit(&d, "Renamed", &more).unwrap();
         let point = Source::Point { lat: 12.9716, lon: 77.5946 };
-        f.save(&point).unwrap();
+        f.save(|s| s.location = Some(point.clone())).unwrap();
         let now = store.find("Renamed").unwrap();
         assert_eq!((now.settings.location.clone(), now.settings.ram_mb), (Some(point), Some(2048)));
         assert_eq!(f.changed(), None);
         // Typed to more decimals than device.ini keeps: what it keeps is no change either.
-        f.save(&Source::Point { lat: 12.971612345, lon: 77.594612345 }).unwrap();
+        f.save(|s| s.location = Some(Source::Point { lat: 12.971612345, lon: 77.594612345 })).unwrap();
         assert_eq!(f.changed(), None);
+        // A frame chosen in the window after the list saved another place: both hold, and
+        // the place is still to be followed.
+        let place = Settings { location: Some(Source::Off), ..now.settings.clone() };
+        store.edit(&now, "Renamed", &place).unwrap();
+        f.save(|s| (s.frame, s.size) = (Some(FrameChoice::None), Some(frames::Size::Pixel))).unwrap();
+        let now = store.find("Renamed").unwrap();
+        assert_eq!((now.settings.location.clone(), now.settings.frame, now.settings.size), (Some(Source::Off), Some(FrameChoice::None), Some(frames::Size::Pixel)));
+        assert_eq!(f.changed(), Some(Some(Source::Off)));
         // Deleted: nothing is saved, nor its folder made again.
         store.delete(&now).unwrap();
-        assert!(f.save(&Source::Off).is_err() && !now.dir.exists());
+        assert!(f.save(|s| s.location = None).is_err() && !now.dir.exists());
         assert_eq!(f.changed(), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The window is up before zeroemu has the device's /data: what its menus chose until
+    /// then is saved once it has.
+    #[test]
+    fn what_is_chosen_as_the_device_starts_is_saved_once_it_is_followed() {
+        static KEEPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let root = scratch("early");
+        let img = image(&root.join("sdk"), "android-36.1", "google_apis_playstore");
+        let store = Store::at(&root.join("devices"));
+        let d = store.create("Phone", &img).unwrap();
+        let keeps = || KEEPS.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(WATCH.set(Watch { device: Some(d.clone()), data: d.data.clone(), keeps }).is_ok());
+        save_chosen(|s| s.size = Some(frames::Size::Pixel)).unwrap();
+        save_chosen(|s| s.frame = Some(FrameChoice::None)).unwrap();
+        save_chosen(|s| s.size = Some(frames::Size::Fit)).unwrap();
+        assert_eq!(store.find("Phone").unwrap().settings, d.settings, "not this zeroemu's yet");
+        KEEPS.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(followed().is_some());
+        let now = store.find("Phone").unwrap().settings;
+        assert_eq!((now.size, now.frame), (Some(frames::Size::Fit), Some(FrameChoice::None)), "in the order chosen");
+        assert!(UNSAVED.lock().unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1204,6 +1300,9 @@ mod tests {
             network: Some(false),
             time_zone: Some("Asia/Kolkata".into()),
             location: Some(Source::Point { lat: 12.97, lon: 77.59 }),
+            frame: FrameChoice::parse("pixel-10").ok(),
+            punch_hole: Some(false),
+            size: Some(frames::Size::Physical),
             others: Vec::new(),
         };
         let d = store.create_with("Small", &img, &settings).unwrap();
@@ -1218,11 +1317,12 @@ mod tests {
         assert!(store.edit(&old, &old.name, &fewer).is_err());
         // Nonsense reads as the default; keys from a newer zeroemu survive a rename.
         let ini = d.ini();
-        let text = std::fs::read_to_string(&ini).unwrap() + "screen=7x9\nram=12\ncpus=0\nnetwork=maybe\nlocation=north\nfuture=yes\n";
+        let text = std::fs::read_to_string(&ini).unwrap() + "screen=7x9\nram=12\ncpus=0\nnetwork=maybe\nlocation=north\nframe=brick\npunch-hole=oval\nsize=huge\nfuture=yes\n";
         let text = text.replace("timezone=Asia/Kolkata", "timezone=Mars/Olympus");
         std::fs::write(&ini, text).unwrap();
         let now = store.find("Small phone").unwrap();
         assert_eq!((now.settings.ram_mb, now.settings.network), (None, None));
+        assert_eq!((now.settings.frame, now.settings.punch_hole, now.settings.size), (None, None, None));
         // A zone this host's database hasn't is kept as written, for a host that has it.
         assert_eq!(now.settings.time_zone.as_deref(), Some("Mars/Olympus"));
         let renamed = store.edit(&now, "Again", &now.settings).unwrap();

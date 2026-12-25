@@ -192,7 +192,7 @@ check "and the screenshot is landscape, the right way up" settle 10 saves landsc
 # A click where the user sees the top left part of the turned screen lands on the
 # panel where that is: turned left, the shown picture's (0.25, 0.1) is the panel's
 # (0.9, 0.25), its top edge now on the left.
-touch_at() { # the shown U and V, then the panel's X and Y it must land on, as fractions
+touch_at() { # the shown U and V, the panel's X and Y it must land on, as fractions, and how near
     range=$(A shell getevent -lp /dev/input/event0 | tr -d '\r' | awk '/ABS_MT_POSITION_[XY]/ {for (i = 1; i <= NF; i++) if ($i == "max") printf "%d ", $(i + 1)}')
     limit 15 "$ADB" -s "$serial" shell getevent -l -c 8 /dev/input/event0 > "$TMP/touch" 2>/dev/null &
     reader=$!
@@ -204,8 +204,8 @@ touch_at() { # the shown U and V, then the panel's X and Y it must land on, as f
     y=$(awk '/ABS_MT_POSITION_Y/ {print $3; exit}' "$TMP/touch" | tr -d '\r')
     [ -n "$x" ] && [ -n "$y" ] || { echo "     no touch reached Android"; return 1; }
     [ -n "$range" ] || { echo "     landed at $((0x$x)) $((0x$y)), but the panel's range is unknown"; return 1; }
-    awk -v x="$(printf %d "0x$x")" -v y="$(printf %d "0x$y")" -v range="$range" -v want_x="$3" -v want_y="$4" \
-        'BEGIN { split(range, m, " "); dx = x / m[1] - want_x; dy = y / m[2] - want_y; exit !(m[1] > 0 && dx * dx < 0.0004 && dy * dy < 0.0004) }'
+    awk -v x="$(printf %d "0x$x")" -v y="$(printf %d "0x$y")" -v range="$range" -v want_x="$3" -v want_y="$4" -v near="${5:-0.02}" \
+        'BEGIN { split(range, m, " "); dx = x / m[1] - want_x; dy = y / m[2] - want_y; exit !(m[1] > 0 && dx * dx < near * near && dy * dy < near * near) }'
     landed=$?
     [ $landed = 0 ] || echo "     landed at $((0x$x)) $((0x$y)) of $range"
     return $landed
@@ -265,6 +265,85 @@ check "File > Save Screenshot" settle 10 saves matches_screencap send menu "File
 send action settings; settle 10 focus_is com.android.settings
 send keyeq none 53 x
 check "Escape, without Command, still reaches Android as Back" settle 10 focus_is nexuslauncher
+
+# Device > Frame and the Window menu's sizes. The window says what it shows (the FIFO's
+# `window`), and Android what it was told of the camera's hole and the round corners.
+# The device has a Pixel 8's screen, and so its frame.
+window_says() { # what its line must have
+    before=$(grep -c '^zeroemu: window [0-9]* content' "$TMP/boot.log")
+    send window
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [ "$(grep -c '^zeroemu: window [0-9]* content' "$TMP/boot.log")" -gt "$before" ] && break
+        sleep 0.2
+    done
+    says=$(grep '^zeroemu: window [0-9]* content' "$TMP/boot.log" | tail -1)
+    for want in "$@"; do
+        case "$says " in *" $want "*) ;; *) echo "     no \"$want\" in: $says"; return 1 ;; esac
+    done
+}
+dimen() { A shell cmd overlay lookup "$1" "$1:dimen/$2" | tr -d '\r' | sed 's/.*-> //'; }
+# The hole's inset, or none; the corners' radius; the status bar's height as apps read it,
+# and as Android has it where the hole isn't in it; and where in it the clock starts.
+android_has() {
+    has="$(A shell dumpsys display | grep -m1 -o 'DisplayCutout{insets=Rect(0, [0-9]*' | grep -o '[0-9]*$') $(dimen android rounded_corner_radius) $(dimen android status_bar_height) $(dimen android status_bar_height_default) $(dimen com.android.systemui status_bar_padding_start)"
+    [ "$has" = "$1" ]
+}
+check "the window has a Pixel 8's frame" window_says "frame pixel-8" "hole shown"
+check "and Android its hole and corners" settle 15 android_has "131 89.0px 131.0px 74.0px 16.0dip"
+running=$(A shell pidof system_server com.android.systemui)
+send menu "Device/Frame/Show Punch Hole"
+check "Show Punch Hole takes the hole out" window_says "frame pixel-8" "hole hidden"
+check "and out of Android, but for the status bar's height" settle 15 android_has " 89.0px 131.0px 131.0px 16.0dip"
+send menu "Device/Frame/Galaxy S25"
+check "Device > Frame > Galaxy S25 is another frame" window_says "frame galaxy-s25" "hole hidden"
+send menu "Device/Frame/Show Punch Hole"
+# A Galaxy S25 is less tall than this panel: Android uses the part with its shape, which
+# is all that the window and a screenshot show, and where a click lands.
+used() { A shell wm size | tr -d '\r' | sed -n 's/^Override size: //p'; }
+uses() { [ "$(used)" = "$1" ]; }
+wide_and_tall() { sips -g pixelWidth -g pixelHeight "$(ls -t "$TMP"/shots/*.png | head -1)" | awk '/pixel/ {printf "%s ", $2}'; }
+shows_the_part() { matches_screencap && [ "$(wide_and_tall)" = "1080 2340 " ]; }
+check "and its shape: Android uses 1080x2340 of the 1080x2400" settle 15 uses 1080x2340
+# Android makes the hole and corners it is given smaller by as much as that part is, so what
+# it is given is larger, and what apps get is the S25's own.
+check "with its hole and corners, given for all of the panel" settle 15 android_has "119 105.0px 116.0px 74.0px 16.0dip"
+apps_get() { # the hole's inset and its left and right, and the corners' radius
+    has="$(A shell dumpsys window displays | tr -d '\r' | awk '
+        !hole && match($0, /DisplayCutout[{]insets=Rect[(]0, [0-9]+/) { hole = substr($0, RSTART, RLENGTH); sub(/.* /, "", hole) }
+        !radius && match($0, /position=TopLeft, radius=[0-9]+/) { radius = substr($0, RSTART, RLENGTH); sub(/.*=/, "", radius) }
+        !sides && match($0, /DisplayCutout[{].*Bounds=[[]Rect[(]0, 0 - 0, 0[)], Rect[(][0-9]+, 0 - [0-9]+/) {
+            sides = substr($0, RSTART, RLENGTH); sub(/.*Rect[(]/, "", sides); sub(/, 0 -/, "", sides) }
+        END { print hole, sides, radius }')"
+    [ "$has" = "$1" ]
+}
+check "and in its own size for apps" settle 15 apps_get "116 503 577 102"
+go_home; sleep 2
+check "a screenshot is of that part" settle 15 saves shows_the_part send menu "File/Save Screenshot"
+check "a click on it lands there: 0.05 down is 0.06125 of the panel" touch_at 0.5 0.05 0.5 0.06125 0.002
+send menu "Device/Frame/Pixel 9"
+check "a Pixel 9, taller than the panel, has less of its width" settle 15 uses 1070x2400
+send menu "Device/Frame/None"
+check "Device > Frame > None is the bare screen" window_says "frame none"
+check "all of it" settle 15 uses ""
+check "and Android's own" settle 15 android_has " 0.0dip 24.0dip 24.0dip 4.0dip"
+send menu "Device/Frame/Pixel 8"
+check "the Pixel 8 comes back" settle 15 android_has "131 89.0px 131.0px 74.0px 16.0dip"
+check "and Android ran on" [ "$(A shell pidof system_server com.android.systemui)" = "$running" ]
+send menu "Window/Pixel Accurate"
+window_says "size pixel" && dpr=${says##* dpr } && dpr=${dpr%% *}
+half() { awk -v n="$1" -v dpr="${dpr:-1}" 'BEGIN { printf "%.2f", n / dpr }'; }
+check "Pixel Accurate gives each pixel one of the Mac's" window_says "size pixel" "screen $(half 1080)x$(half 2400)"
+send action rotate-left
+check "turned too" window_says "size pixel" "turns 1" "screen $(half 2400)x$(half 1080)"
+send action rotate-right
+send keyeq cmd 19 2
+check "Command-2 is Point Accurate: a dp is a point" window_says "size point" "scale 0.38095"
+send resize 300 640
+check "a window its edge was dragged to has none of the sizes" window_says "size own"
+send menu "Window/Physical Size"
+check "Physical Size" window_says "size physical"
+send menu "Window/Fit Screen"
+check "Fit Screen" window_says "size fit"
 
 # Quit saves /data, as closing the window does, and zeroemu exits by itself.
 send menu "zeroemu/Quit zeroemu"

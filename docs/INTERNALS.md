@@ -127,10 +127,10 @@ renderer on the host. The display is one panel of a fixed size and density
 (gpu::Display, 1080x2400 at 420 dpi by default), whatever the window's size: the KMS
 mode and the renderer's framebuffer are that size. The renderer draws each frame into
 the window itself, scaled to fit as the Android Emulator does, at the screen's real
-pixel density. The window keeps the panel's shape, turned as the device is, as its
-edges are dragged (NSWindow's contentAspectRatio), and Zoom makes it as large as the
-screen holds in that shape, about where it was; full screen, the picture has bars
-beside it.
+pixel density. The window keeps the panel's shape, turned as the device is, or its
+frame's, as its edges are dragged (NSWindow's contentAspectRatio), and Zoom makes it as
+large as the screen holds in that shape, about where it was; full screen, the picture has
+bars beside it.
 
 In the window, the mouse is a finger and scrolling drags one (a person's flick
 becomes a fling). F1 is Home, Escape is Back, F2 is recent apps. Other keys go to
@@ -146,6 +146,44 @@ would on a phone, and the window shows the panel turned. The renderer turns the 
 as it draws it (gfxstream's setupSubWindow rotation), and clicks are turned back onto
 the panel, as Android expects. Quit stops the device as closing the window does, so
 that `/data` is saved.
+
+A phone's frame (Device > Frame) is a picture of the phone from the front, with nothing
+where its screen is, in a layer over the renderer's view (src/gpu/window_macos/frame.rs).
+The window has no background of its own then, so it has the phone's outline and shadow,
+and the phone's body moves it. The picture is only ever scaled, never stretched: the
+phone keeps its shape. The panel, which has one size for as long as the device runs, may
+have another. Android then uses the largest part of it that has the phone's
+(Frame::part), as wide as the panel or as tall, so that its pixels stay the panel's: `wm
+size` says how large, and Android puts it in the panel's middle and takes touches there.
+The renderer still draws all of the panel, and a mask on its view leaves the part
+(frame.rs). The hole is part of the picture; without it, those pixels are cleared. The
+window keeps the size chosen for it (Window > Physical Size and the three after it), and
+works it out again when it turns, gets another frame or goes to another of the Mac's
+screens.
+
+Android has the hole and the corners from its resources, which overlays go over, as the
+emulator's own do for its skins. zeroemu makes them in the device: the image has some
+for most of the Pixels but none for the Galaxies or the Pixel 10a, and those are in the
+pixels of the phone's own screen and always have the hole. It sets the property
+`vendor.zeroemu.cutout`: the image's `qemu-props` asks for a list of properties over the
+qemud `boot-properties` pipe and sets each it gets, and as zeroemu never ends the list,
+it can send one whenever the frame changes. An init script then runs
+src/kernel/cutout.sh as root, which makes the overlays with `cmd overlay fabricate` and
+turns them on: the hole's outline and the rectangle around it, the status bar's heights,
+the corners' radius, and how far in SystemUI starts the status bar's clock, which would
+be under a round corner otherwise. The status bar is twice as high as the hole's middle
+is down, as Google has it on its Pixels but the 9a and 10a, whose bar is a little lower.
+The same property has the part of the panel to use, and the script says `wm size`. Android
+remembers that in `/data`, so the script keeps a list of what it said there
+(`/data/local/zeroemu.sizes`), and takes back only a size on it, not one of the user's own.
+Android makes the hole and corners smaller by as much as the part is smaller than the
+panel, from the panel's left edge, so they are given larger, and the hole further right.
+Since Android 14 that command makes no dimensions, so the script makes a whole number,
+and changes its type in the overlay's file before it turns the overlay on; then the
+checksum in the file, so that Android makes its index of it again. Before Android 14 it
+takes no strings, which the hole's outline is, so the script only sets the size there.
+Android drops such overlays when `system_server` starts, so init runs the script each time
+zygote does.
 
 Device > Location (src/location.rs) is what the GPS reports. The image's GNSS HAL
 (android.hardware.gnss-service.ranchu) opens the qemud `gps` service through
@@ -167,7 +205,9 @@ opens it, chooses is saved there, so the device starts there next time. zeroemu 
 device.ini once a second, and when its location is not the one it last read or wrote
 there, which is what Edit… in zeroemu.app's list does while the device runs, the device
 goes there. The device moves and device.ini is read or written under one lock, so that
-the two can't cross.
+the two can't cross. The frame, the hole and the window's size chosen in the window are
+saved there the same way (`frame=`, `punch-hole=`, `size=`), but only read when the device
+starts.
 
 ## Saving /data
 

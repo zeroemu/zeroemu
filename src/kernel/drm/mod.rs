@@ -2429,7 +2429,7 @@ mod tests {
     #[test]
     fn modes_are_the_display_at_sixty_hz() {
         let u16_at = |m: &[u8], o: usize| u16::from_le_bytes([m[o], m[o + 1]]) as u64;
-        for &(_, _, d) in gpu::Display::PRESETS {
+        for d in gpu::Display::PRESETS.iter().map(|p| p.1).chain(gpu::frames::FRAMES.iter().map(|f| f.display)) {
             let m = modeinfo(d);
             let (htotal, vtotal) = (u16_at(&m, 10), u16_at(&m, 20));
             assert_eq!((u16_at(&m, 4), u16_at(&m, 14)), (d.width as u64, d.height as u64));

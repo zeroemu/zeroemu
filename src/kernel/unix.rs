@@ -357,17 +357,18 @@ static ABSTRACT: Mutex<Abstract> = Mutex::new(BTreeMap::new());
 /// binding. EADDRINUSE if anything exists there (even a dangling symlink).
 fn bind_node(vfs: &Vfs, cwd: &str, path: &str, perm: u32, sock: &Arc<Socket>) -> Result<Node, i64> {
     let (dir, name) = vfs.resolve_parent(cwd, path).map_err(|e| if e == EBUSY { EADDRINUSE } else { e })?;
-    bind_at(vfs, &dir, &name, perm, sock, &|| Ok(()))
+    bind_at(vfs, &dir, &name, perm, sock, &|| Ok((0, 0)))
 }
 
-/// bind_node in `dir`, once the name is known to be free and `may_create` agrees.
-fn bind_at(vfs: &Vfs, dir: &Node, name: &str, perm: u32, sock: &Arc<Socket>, may_create: &dyn Fn() -> Result<(), i64>) -> Result<Node, i64> {
+/// bind_node in `dir`, once the name is known to be free and `owner` agrees, and says
+/// whose the node is.
+fn bind_at(vfs: &Vfs, dir: &Node, name: &str, perm: u32, sock: &Arc<Socket>, owner: &dyn Fn() -> Result<(u32, u32), i64>) -> Result<Node, i64> {
     let (dir, name) = (dir.clone(), name.to_string());
     if vfs.resolve(&dir.path, &name, false).is_ok() {
         return Err(EADDRINUSE);
     }
-    may_create()?;
-    let node = vfs.create(&dir, &name, S_IFSOCK | perm, 0).map_err(|e| if e == EEXIST { EADDRINUSE } else { e })?;
+    let owner = owner()?;
+    let node = vfs.create_as(&dir, &name, S_IFSOCK | perm, 0, owner).map_err(|e| if e == EEXIST { EADDRINUSE } else { e })?;
     let fs = vfs.fs_arc(&node);
     BOUND.lock().unwrap().insert(node_key(&fs, node.ino), (Arc::downgrade(&fs), Arc::downgrade(sock)));
     Ok(node)
@@ -1056,9 +1057,13 @@ impl Kernel {
                     let cwd = t.proc.cwd.lock().unwrap().clone();
                     // As mknod would: searched to, made in a directory the caller may write, and the caller's.
                     let (dir, leaf) = self.walk_parent(t, &cwd, &path).map_err(|e| if e == EBUSY { EADDRINUSE } else { e })?;
-                    let may_create = || if super::perm::enforcing() { self.may_create(t, &self.creds(t), &dir) } else { Ok(()) };
-                    let node = bind_at(vfs, &dir, &leaf, 0o777 & !t.proc.umask.load(Ordering::Relaxed), &sock, &may_create)?;
-                    self.init_owner(t, &dir, &node);
+                    let owner = || {
+                        if super::perm::enforcing() {
+                            self.may_create(t, &self.creds(t), &dir)?;
+                        }
+                        Ok(self.new_owner(t, &dir)?.0)
+                    };
+                    let node = bind_at(vfs, &dir, &leaf, 0o777 & !t.proc.umask.load(Ordering::Relaxed), &sock, &owner)?;
                     st.node = Some(node_key(&vfs.fs_arc(&node), node.ino));
                     st.log_tap = node.path == "/dev/socket/logdw";
                 }

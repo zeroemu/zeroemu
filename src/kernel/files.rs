@@ -1703,9 +1703,9 @@ impl Kernel {
                         self.may_create(t, &self.creds(t), &dir)?;
                     }
                     let asked = self.strip_sgid(t, &dir, S_IFREG | (mode as u32 & 0o7777));
-                    match self.vfs()?.create(&dir, &name, asked & !t.proc.umask.load(Ordering::Relaxed), 0) {
+                    let (owner, _) = self.new_owner(t, &dir)?;
+                    match self.vfs()?.create_as(&dir, &name, asked & !t.proc.umask.load(Ordering::Relaxed), 0, owner) {
                         Ok(node) => {
-                            self.init_owner(t, &dir, &node);
                             inotify::notify(&inotify::join(&dir.path, &name), inotify::IN_CREATE, 0);
                             created = true;
                             break node;
@@ -1821,23 +1821,20 @@ impl Kernel {
         self.walk_parent(t, &base, path)
     }
 
-    /// A new node belongs to its creator; a set-gid directory passes on its group,
-    /// and to subdirectories the bit itself (inode_init_owner). On a fuse mount the
-    /// creator is the daemon, which makes the file on the lower filesystem.
-    pub(super) fn init_owner(&self, t: &Thread, dir: &Node, node: &Node) {
+    /// The (uid, gid) of what is about to be made in `dir`, and the mode bits a new
+    /// subdirectory gets besides its own. A new node belongs to its creator; a set-gid
+    /// directory passes on its group, and to subdirectories the bit itself
+    /// (inode_init_owner). Not in a cgroup, whose directories are always their maker's
+    /// (cgroup_kn_set_ugid). On a fuse mount the creator is the daemon, which makes the
+    /// file on the lower filesystem.
+    pub(super) fn new_owner(&self, t: &Thread, dir: &Node) -> Result<((u32, u32), u32), i64> {
         const S_ISGID: u32 = 0o2000;
-        let Ok(vfs) = self.vfs() else { return };
-        let (Ok(parent), Ok(new)) = (vfs.stat(dir), vfs.stat(node)) else { return };
+        let vfs = self.vfs()?;
+        let parent = vfs.stat(dir)?;
         let c = self.creds(t);
         let (fsuid, fsgid) = super::fuse::conn_of(dir).and_then(|c| c.daemon()).unwrap_or((c.fsuid, c.fsgid));
-        let inherits = parent.mode & S_ISGID != 0;
-        let gid = if inherits { parent.gid } else { fsgid };
-        if (fsuid, gid) != (new.uid, new.gid) {
-            let _ = vfs.set_attr(node, None, Some((fsuid, gid)), None);
-        }
-        if inherits && new.mode & S_IFMT == S_IFDIR {
-            let _ = vfs.set_attr(node, Some(new.mode & 0o7777 | S_ISGID), None, None);
-        }
+        let inherited = if vfs.fs_type(dir).starts_with("cgroup") { 0 } else { parent.mode & S_ISGID };
+        Ok(((fsuid, if inherited != 0 { parent.gid } else { fsgid }), inherited))
     }
 
     /// mode_strip_sgid, on the mode asked for before the umask: a file asked to
@@ -2047,13 +2044,13 @@ impl Kernel {
                     }
                 }
                 let mask = t.proc.umask.load(Ordering::Relaxed);
-                let node = if no == mkdirat {
-                    vfs.mkdir(&dir, &name, a[2] as u32 & !mask)?;
-                    vfs.resolve(&dir.path, &name, false)?
+                let (owner, inherited) = self.new_owner(t, &dir)?;
+                if no == mkdirat {
+                    // vfs_mkdir: only the permission bits and the sticky one can be asked for.
+                    vfs.mkdir_as(&dir, &name, a[2] as u32 & 0o1777 & !mask | inherited, owner)?;
                 } else {
-                    vfs.create(&dir, &name, self.strip_sgid(t, &dir, a[2] as u32) & !mask, a[3])?
-                };
-                self.init_owner(t, &dir, &node);
+                    vfs.create_as(&dir, &name, self.strip_sgid(t, &dir, a[2] as u32) & !mask, a[3], owner)?;
+                }
                 let isdir = if no == mkdirat { inotify::IN_ISDIR } else { 0 };
                 inotify::notify(&inotify::join(&dir.path, &name), inotify::IN_CREATE | isdir, 0);
                 Ok(0)
@@ -2084,8 +2081,7 @@ impl Kernel {
                     vfs.creatable(&dir, &name)?;
                     self.may_create(t, &self.creds(t), &dir)?;
                 }
-                vfs.symlink(&dir, &name, &target)?;
-                self.init_owner(t, &dir, &vfs.resolve(&dir.path, &name, false)?);
+                vfs.symlink_as(&dir, &name, &target, self.new_owner(t, &dir)?.0)?;
                 inotify::notify(&inotify::join(&dir.path, &name), inotify::IN_CREATE, 0);
                 Ok(0)
             }

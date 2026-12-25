@@ -492,8 +492,7 @@ impl Kernel {
                 }
                 vfs.creatable(&dir, &name)?; // EEXIST goes before EACCES (filename_create)
                 self.may_create(t, &c, &dir)?;
-                let node = vfs.create(&dir, &name, 0o100600 & !t.proc.umask.load(Ordering::Relaxed), 0)?;
-                self.init_owner(t, &dir, &node);
+                let node = vfs.create_as(&dir, &name, 0o100600 & !t.proc.umask.load(Ordering::Relaxed), 0, self.new_owner(t, &dir)?.0)?;
                 REG.lock().unwrap().pins.insert((Arc::as_ptr(&vfs.fs_arc(&node)) as *const () as usize, node.ino), obj);
                 Ok(0)
             }

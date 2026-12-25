@@ -457,8 +457,7 @@ Not there yet:
 - Windows: no window, and never run. Intel Macs: no backend.
 - One tested image (see above).
 - The network has no packets: VPN apps, packet capture, `ping`, IPv6 and incoming
-  connections (other than `adb forward`) don't work, and apps without the INTERNET
-  permission still get out.
+  connections (other than `adb forward`) don't work.
 - `/data` is saved whole only on a clean exit; a crash loses what changed since the last
   checkpoint.
 - SELinux is permissive, and `/sdcard` has no scoped storage.

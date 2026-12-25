@@ -420,7 +420,7 @@ int cmain(int argc, char **argv) {
     int fd = (int)sys(NR_socket, AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
     struct in4 to = host(echo);
     i64 first = sys(NR_connect, fd, &to, sizeof to);
-    expect(first, -EINPROGRESS, "a non-blocking connect: EINPROGRESS");
+    expect(first, -EINPROGRESS, "a non-blocking connect: EINPROGRESS, however fast the answer");
     check((wait_for(fd, POLLOUT | POLLIN, 5000) & POLLOUT) != 0, "poll: writable when it's up");
     expect(sock_error(fd), 0, "SO_ERROR: none");
     expect(sys(NR_connect, fd, &to, sizeof to), 0, "connect again: 0");
@@ -492,6 +492,17 @@ int cmain(int argc, char **argv) {
     expect(sys(NR_connect, fd, &to, sizeof to), -ECONNREFUSED, "or connect again and it reports it");
     sys(NR_close, fd);
 
+    // Many times, as the host's answer only now and then beats connect's own return.
+    int early = 0;
+    for (int i = 0; i < 400; i++) {
+        fd = (int)sys(NR_socket, AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        to = host(i % 2 ? echo : refused);
+        early += sys(NR_connect, fd, &to, sizeof to) != -EINPROGRESS;
+        wait_for(fd, POLLOUT, 5000);
+        sys(NR_close, fd);
+    }
+    expect(early, 0, "EINPROGRESS every time, up or refused");
+
     // ---- the usual adb server port, whatever this process was told
     fd = (int)sys(NR_socket, AF_INET, SOCK_STREAM, 0);
     to = host(5037);
@@ -560,6 +571,7 @@ int cmain(int argc, char **argv) {
     check(wait_for(fd, POLLIN, 5000) & POLLIN, "the server wrote, and closed");
     expect(sys(NR_read, fd, buf, 16), 3, "its bytes come first");
     check(same(buf, "bye", 3), "right ones");
+    wait_for(fd, POLLRDHUP, 5000); // the end can be a moment behind the bytes
     rev = wait_for(fd, POLLIN | POLLOUT | POLLRDHUP, 5000);
     check((rev & POLLRDHUP) && (rev & POLLOUT) && !(rev & POLLHUP), "at the end: RDHUP and writable, not HUP: this side can still send");
     expect(sys(NR_read, fd, buf, 16), 0, "then the end");
@@ -577,6 +589,7 @@ int cmain(int argc, char **argv) {
     sys(NR_close, fd);
 
     fd = connected(resets);
+    expect(sys(NR_write, fd, "x", 1), 1, "connected: now it may reset");
     rev = wait_for(fd, POLLIN, 5000);
     check(rev & (POLLIN | POLLHUP), "a reset wakes poll");
     r = sys(NR_recvfrom, fd, buf, 16, 0, 0, 0);
@@ -597,6 +610,7 @@ int cmain(int argc, char **argv) {
 
     // ---- an error isn't lost on a call that had something to return
     fd = connected(half_resets);
+    expect(sys(NR_write, fd, "x", 1), 1, "connected: now it may send, and reset");
     expect(sys(NR_recvfrom, fd, big, 200, MSG_WAITALL, 0, 0), 100, "MSG_WAITALL: what arrived before the reset");
     expect(sys(NR_recvfrom, fd, big, 200, 0, 0, 0), -ECONNRESET, "and the next call hears of it");
     expect(sys(NR_recvfrom, fd, big, 200, 0, 0, 0), 0, "then the end");

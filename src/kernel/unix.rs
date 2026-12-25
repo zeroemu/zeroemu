@@ -24,6 +24,9 @@ pub const SOCK_DGRAM: u32 = 2;
 pub const SOCK_SEQPACKET: u32 = 5;
 const SOCK_NONBLOCK: u64 = 0o4000;
 const SOCK_CLOEXEC: u64 = 0o2000000;
+/// The first socket type and the first family that don't exist.
+const SOCK_MAX: u64 = 11;
+const NPROTO: u64 = 46;
 const MSG_PEEK: u64 = 0x2;
 const MSG_CTRUNC: u32 = 0x8;
 const MSG_TRUNC: u64 = 0x20;
@@ -936,7 +939,14 @@ impl Kernel {
         if no == sendmmsg || no == recvmmsg {
             return self.many_messages(no, t, a);
         }
-        if no != socket && no != socketpair {
+        if no == socket || no == socketpair {
+            // What Linux checks for every family (__sys_socket, __sock_create); a type that
+            // doesn't exist, socketpair hears of later.
+            let ty = a[1] as u32 as u64;
+            if ty & !(0xf | SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 || (no == socket && no_such_type(a)) {
+                return Err(EINVAL);
+            }
+        } else {
             let f = t.files().get(int(a[0]))?;
             if let Kind::Netlink(nl) = &f.kind {
                 return self.netlink_syscall(no, t, nl, &f, a);
@@ -978,19 +988,25 @@ impl Kernel {
                 t.files().alloc(file, a[1] & SOCK_CLOEXEC != 0, 0)
             }
             socketpair => {
-                if a[0] != AF_UNIX {
-                    return Err(if a[0] == netlink::AF_NETLINK { EOPNOTSUPP } else { EAFNOSUPPORT });
-                }
-                let ty = sock_type(a[1])?;
+                // Linux takes both descriptors and writes them out before it looks at the
+                // family and type (__sys_socketpair), and gives them back if those are wrong.
+                let asked = match a[0] {
+                    _ if no_such_type(a) => Err(EINVAL),
+                    AF_UNIX => sock_type(a[1]),
+                    netlink::AF_NETLINK => Err(EOPNOTSUPP),
+                    _ => Err(EAFNOSUPPORT),
+                };
+                let ty = asked.unwrap_or(SOCK_STREAM);
                 let cred = Cred::of(t);
                 let (x, y) = (Socket::new(ty, cred), Socket::new(ty, cred));
                 Socket::connect_pair(&x, &y, Cred::of(t), Cred::of(t));
                 let flags = (a[1] & SOCK_NONBLOCK) as u32;
                 let cloexec = a[1] & SOCK_CLOEXEC != 0;
+                let (x, y) = (File::new(Kind::Socket(x), flags), File::new(Kind::Socket(y), flags));
                 let (fx, fy) = {
                     let mut files = t.files();
-                    let fx = files.alloc(File::new(Kind::Socket(x), flags), cloexec, 0)?;
-                    match files.alloc(File::new(Kind::Socket(y), flags), cloexec, 0) {
+                    let fx = files.alloc(x.clone(), cloexec, 0)?;
+                    match files.alloc(y.clone(), cloexec, 0) {
                         Ok(fy) => (fx, fy),
                         Err(e) => {
                             files.close(fx);
@@ -1001,7 +1017,13 @@ impl Kernel {
                 let mut sv = [0u8; 8];
                 sv[..4].copy_from_slice(&(fx as i32).to_le_bytes());
                 sv[4..].copy_from_slice(&(fy as i32).to_le_bytes());
-                t.proc.mm().write(a[3], &sv)?;
+                let wrote = t.proc.mm().write(a[3], &sv);
+                if let Err(e) = wrote.and(asked.map(|_| ())) {
+                    let mut files = t.files();
+                    files.give_back(fx, &x);
+                    files.give_back(fy, &y);
+                    return Err(e);
+                }
                 Ok(0)
             }
             bind => {
@@ -1511,6 +1533,12 @@ fn autobind(sock: &Arc<Socket>) -> Result<(), i64> {
         }
     }
     Err(ENOSPC)
+}
+
+/// Whether socket() or socketpair() names a type that doesn't exist, of a family number
+/// that could: another family is what __sock_create complains of first.
+fn no_such_type(a: [u64; 6]) -> bool {
+    a[0] < NPROTO && a[1] & 0xf >= SOCK_MAX
 }
 
 fn sock_type(ty: u64) -> Result<u32, i64> {

@@ -16,8 +16,11 @@ isolate Android from your Mac, and you shouldn't treat it as if it did.
   an app connects somewhere, zeroemu makes that connection from your Mac. 10.0.2.2
   reaches your Mac's loopback, so apps on the device can reach services listening on
   127.0.0.1, as on the Android Emulator (zeroemu keeps the adb server's and devices'
-  own ports out of reach). An app without the INTERNET permission still gets out, and
-  VPN apps don't see the traffic they believe they tunnel.
+  own ports out of reach). VPN apps don't see the traffic they believe they tunnel. An
+  app that Android has recorded as lacking the INTERNET permission can't open a network
+  socket, as on a device, though Android 17 misses some (see
+  [docs/KNOWN-GAPS.md](docs/KNOWN-GAPS.md)); with the rest of this list that isn't a
+  barrier to rely on against a hostile app.
 - **SELinux is permissive.** The image's policy is loaded and processes get its
   contexts, but no access is ever denied.
 - **File permissions are partial.** Linux's rules apply where owners and modes are

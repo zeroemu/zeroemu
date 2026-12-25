@@ -83,10 +83,11 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
 - The network has no packets. Guest sockets connect to host sockets directly, so
   what depends on seeing traffic doesn't apply: `VpnService` (a VPN app's traffic goes
   straight out while Android believes it's tunnelled), packet capture, and per-app
-  firewalling. An app without the INTERNET permission still gets out. A background
-  restriction can block an app's DNS while its TCP still works.
+  firewalling. A background restriction can block an app's DNS while its TCP still works.
 - 10.0.2.2 is the host's loopback for every app on the device, as on the emulator,
   except for the adb server and devices' own ports.
+- A non-blocking connect to the device itself is up or refused at once, where Linux says
+  EINPROGRESS first, as zeroemu does for one that goes out.
 - There's no IPv6, no ICMP (`ping` resolves and never hears back) and no incoming
   connections except through `adb forward`.
 - The name server answers from the host's resolver: A records only, with a made-up TTL,
@@ -111,8 +112,8 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
   of a hole through a private mapping stays zeros if the file is written there later.
 - `O_PATH` descriptors can be read and mapped, and `/dev/zero` can't be mapped.
 - File permissions are Linux's (see [INTERNALS.md](INTERNALS.md#file-permissions)) only
-  where owners and modes are real: tmpfs, binderfs and the images. `/proc`, `/sys`, the
-  cgroup hierarchies, selinuxfs, devpts, tracefs and bpffs have modes zeroemu made up and
+  where owners and modes are real: tmpfs, binderfs, bpffs and the images. `/proc`, `/sys`, the
+  cgroup hierarchies, selinuxfs, devpts and tracefs have modes zeroemu made up and
   owners nobody set, so any process may read and write what they let root.
   fs.protected_symlinks isn't applied, and `access()` walks the path with the effective
   ids rather than the real ones.
@@ -213,9 +214,12 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
   runs, but `/proc/self/exe` still has its old name; one unlinked since doesn't run.
 - BPF programs are loaded and attached but never run, so nothing they would count or
   block happens. A batch read of a hash map can stop anywhere, where Linux stops only
-  between buckets (ENOSPC if one doesn't fit). A mapped ring buffer doesn't keep its
-  map's id once every descriptor is closed. Android 17's netd checks its socket option
-  programs when it starts, so zeroemu answers their option as they would (a flag on TCP
-  sockets); ring buffers map but stay empty.
+  between buckets (ENOSPC if one doesn't fit). A pinned map opened read-only can still be
+  written through that descriptor. A mapped ring buffer doesn't keep its map's id once
+  every descriptor is closed, and ring buffers stay empty. zeroemu itself does what two of
+  netd's programs would: an app without the INTERNET permission gets EPERM for a network
+  socket (Android 17 QPR2 misses an app with no network-related permission at all, there
+  as on Google's emulator), and Android 17's socket option, which netd checks when it
+  starts, is answered (a flag on TCP sockets).
 - No process is ever frozen: BINDER_FREEZE does nothing, so a freeze notification only
   ever says a process is running.

@@ -368,6 +368,14 @@ impl FdTable {
         }
     }
 
+    /// Gives back a descriptor `alloc` made for `file`, unless another thread has closed
+    /// it since, or put something else there.
+    pub(super) fn give_back(&mut self, fd: i64, file: &Arc<File>) {
+        if self.get(fd).is_ok_and(|f| Arc::ptr_eq(&f, file)) {
+            self.close(fd);
+        }
+    }
+
     fn put(&mut self, fd: usize, file: Arc<File>, cloexec: bool) {
         if self.fds.len() <= fd {
             self.fds.resize_with(fd + 1, || None);

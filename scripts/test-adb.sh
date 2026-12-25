@@ -81,13 +81,21 @@ PLAT=$(ls -d "$SDK"/platforms/android-* 2>/dev/null | head -1)/android.jar
 build_sdtest() {
     S=scripts/sdtest O=$TMP/sdtest
     mkdir -p "$O/classes" "$O/dex" &&
-    javac --release 8 -nowarn -cp "$PLAT" -d "$O/classes" "$S/src/dev/zeroemu/sdtest/Main.java" 2>/dev/null &&
+    javac --release 8 -nowarn -cp "$PLAT" -d "$O/classes" "$S"/src/dev/zeroemu/sdtest/*.java &&
     "$BT/d8" --min-api 30 --lib "$PLAT" --output "$O/dex" "$O"/classes/dev/zeroemu/sdtest/*.class &&
-    "$BT/aapt2" link -o "$O/base.apk" -I "$PLAT" --manifest "$S/AndroidManifest.xml" &&
+    keytool -genkeypair -keystore "$O/key" -storepass android -keypass android -alias k -keyalg RSA -keysize 2048 -validity 1 -dname CN=zeroemu &&
+    package_sdtest "$S/AndroidManifest.xml" "$TMP/sdtest.apk" &&
+    # The same app under another name, with the INTERNET permission.
+    sed -e 's/package="dev.zeroemu.sdtest"/package="dev.zeroemu.nettest"/' \
+        -e 's|<application|<uses-permission android:name="android.permission.INTERNET" />&|' "$S/AndroidManifest.xml" > "$O/AndroidManifest.xml" &&
+    package_sdtest "$O/AndroidManifest.xml" "$TMP/nettest.apk"
+}
+package_sdtest() { # manifest, apk to write
+    rm -f "$O/base.apk" "$O/aligned.apk"
+    "$BT/aapt2" link -o "$O/base.apk" -I "$PLAT" --manifest "$1" &&
     (cd "$O/dex" && zip -q ../base.apk classes.dex) &&
     "$BT/zipalign" -f 4 "$O/base.apk" "$O/aligned.apk" &&
-    keytool -genkeypair -keystore "$O/key" -storepass android -keypass android -alias k -keyalg RSA -keysize 2048 -validity 1 -dname CN=zeroemu >/dev/null 2>&1 &&
-    "$BT/apksigner" sign --ks "$O/key" --ks-pass pass:android --out "$TMP/sdtest.apk" "$O/aligned.apk"
+    "$BT/apksigner" sign --ks "$O/key" --ks-pass pass:android --out "$2" "$O/aligned.apk"
 }
 external_files() {
     A install -r "$TMP/sdtest.apk" | grep -q Success && A shell am start -W -n dev.zeroemu.sdtest/.Main >/dev/null || return 1
@@ -95,6 +103,7 @@ external_files() {
     f=/sdcard/Android/data/dev.zeroemu.sdtest/files/hello.txt
     m=0
     until A shell ls -ln $f 2>/dev/null | grep -q " $uid "; do sleep 1; m=$((m + 1)); [ $m -gt 20 ] && return 1; done
+    return 0 # the loop's own result is its last [ ]'s
 }
 # run-as gets CAP_SETUID and CAP_SETGID from its file capabilities, becomes the app
 # and starts in its data directory; it refuses an app that isn't debuggable.
@@ -102,11 +111,43 @@ run_as() {
     [ "$(A shell run-as dev.zeroemu.sdtest id -u | tr -d '\r')" = "$uid" ] &&
     [ "$(A shell 'run-as dev.zeroemu.sdtest sh -c "echo hi > run-as-test && cat run-as-test && stat -c %u run-as-test"' | tr -d '\r' | tr '\n' ' ')" = "hi $uid " ]
 }
+# The INTERNET permission, which netd's BPF program sees to on a device. Asked by a native
+# program as the app's uid: in an app's own process, Android's libraries refuse first
+# (NetdClient's setAllowNetworkingForProcess), so an app's Java code can't tell. Android 17
+# QPR2 lets out an app that has none of the permissions its map is for, on Google's emulator
+# too, so this one has ACCESS_LOCAL_NETWORK, which older versions don't know.
+nc_as() { A shell run-as "$1" nc -w 3 127.0.0.1 9 2>&1; } # nothing listens there: refused
+# Android tells netd of a new app or permission a second or so later, and until then the
+# app gets its socket, on Google's emulator too.
+no_internet() {
+    A shell pm grant dev.zeroemu.sdtest android.permission.ACCESS_LOCAL_NETWORK >/dev/null 2>&1
+    m=0
+    until out=$(nc_as dev.zeroemu.sdtest); echo "$out" | grep -q 'not permitted'; do sleep 1; m=$((m + 1)); [ $m -gt 20 ] && { echo "$out"; return 1; }; done
+    return 0
+}
+internet() {
+    A install -r "$TMP/nettest.apk" | grep -q Success || return 1
+    sleep 3 # as above: refused by now, if it's going to be
+    out=$(nc_as dev.zeroemu.nettest)
+    echo "$out" | grep -q 'refused' || { echo "$out"; return 1; }
+}
+# What the app's isolated service logged: on a device SELinux keeps it off the network.
+isolated() {
+    m=0
+    until A logcat -d -s sdtest-net:I | grep -q "isolated uid [0-9]* tcp EACCES udp6 EACCES"; do sleep 1; m=$((m + 1)); [ $m -gt 20 ] && { A logcat -d -s sdtest-net:I; return 1; }; done
+    return 0
+}
 run_as_refuses() { ! A shell run-as com.android.settings id >/dev/null 2>&1; }
-if [ -n "$BT" ] && [ -f "$PLAT" ] && command -v javac >/dev/null && build_sdtest; then
+if [ -n "$BT" ] && [ -f "$PLAT" ] && command -v javac >/dev/null; then
+    built() { build_sdtest > "$TMP/build.log" 2>&1 || { cat "$TMP/build.log"; false; }; }
+    check "build the test apps" built
+    A logcat -G 8M # so that what the app logs is still there when it's looked for
     check "an app writes its external files directory as its own uid" external_files
     check "run-as runs a command as a debuggable app" run_as
     check "run-as refuses an app that isn't debuggable" run_as_refuses
+    check "an app without the INTERNET permission can't make a network socket" no_internet
+    check "an app with it can" internet
+    check "an app's isolated service can't make a network socket" isolated
 else
     echo "skip an app's external files directory: no build tools, platform or JDK"
 fi

@@ -175,6 +175,7 @@ z --no-net --device "id:$gone" > "$TMP/gone.log" 2>&1
 check "a device that isn't there doesn't boot" grep -q "there is no device" "$TMP/gone.log"
 check "and nothing is made for it" test ! -e "$devices/$gone"
 
-errors=$(cat "$TMP"/boot*.log | grep -E "panicked|^\[zeroemu\] internal error|won't be kept|starting with an empty /data|no toolbar item|location wasn't saved" | grep -v 'no toolbar item "location/' | head -5)
+# With the lines after: a panic's reason comes on the next one.
+errors=$(cat "$TMP"/boot*.log | grep -v 'no toolbar item "location/' | grep -A3 -E "panicked|^\[zeroemu\] internal error|won't be kept|starting with an empty /data|no toolbar item|location wasn't saved" | head -20)
 [ -z "$errors" ] || { echo "$errors" | sed 's/^/FAIL zeroemu: /'; bad=$((bad + 1)); }
 [ "$bad" -eq 0 ] && echo "all device checks passed" || { echo "$bad device checks failed"; exit 1; }

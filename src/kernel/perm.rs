@@ -48,11 +48,7 @@ pub const AID_VPN: u32 = 1016;
 /// owner /system/etc/ueventd.rc (or the vendor's) gives it, or ueventd's own
 /// default, 0600 root root, where no line names it. Returns its inode.
 pub fn device_node(fs: &dyn crate::vfs::FileSystem, dir: u64, name: &str, mode: u32, rdev: u64, owner: (u32, u32)) -> Result<u64, i64> {
-    let ino = fs.create(dir, name, mode, rdev)?;
-    if owner != (0, 0) {
-        fs.set_attr(ino, None, Some(owner), None)?;
-    }
-    Ok(ino)
+    fs.create_as(dir, name, mode, rdev, owner)
 }
 
 /// ZEROEMU_DAC=0: nothing in this module refuses anything, as before zeroemu had it.

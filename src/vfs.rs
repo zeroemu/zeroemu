@@ -82,15 +82,27 @@ pub trait FileSystem: Send + Sync {
     fn mem_file(&self, _ino: u64) -> Option<Arc<MemFile>> {
         None
     }
-    /// Creates a regular file, or a special node when `mode` says so.
-    fn create(&self, _dir: u64, _name: &str, _mode: u32, _rdev: u64) -> Result<u64, i64> {
+    /// Creates a regular file, or a special node when `mode` says so. It has its `owner`
+    /// (uid, gid) from the moment its name can be found, here and in the next two: a
+    /// thread that opens it as another makes it must not be refused its own file.
+    fn create_as(&self, _dir: u64, _name: &str, _mode: u32, _rdev: u64, _owner: (u32, u32)) -> Result<u64, i64> {
         Err(EROFS)
     }
-    fn mkdir(&self, _dir: u64, _name: &str, _mode: u32) -> Result<u64, i64> {
+    fn mkdir_as(&self, _dir: u64, _name: &str, _mode: u32, _owner: (u32, u32)) -> Result<u64, i64> {
         Err(EROFS)
     }
-    fn symlink(&self, _dir: u64, _name: &str, _target: &str) -> Result<u64, i64> {
+    fn symlink_as(&self, _dir: u64, _name: &str, _target: &str, _owner: (u32, u32)) -> Result<u64, i64> {
         Err(EROFS)
+    }
+    // Root's, as what zeroemu makes for itself is.
+    fn create(&self, dir: u64, name: &str, mode: u32, rdev: u64) -> Result<u64, i64> {
+        self.create_as(dir, name, mode, rdev, (0, 0))
+    }
+    fn mkdir(&self, dir: u64, name: &str, mode: u32) -> Result<u64, i64> {
+        self.mkdir_as(dir, name, mode, (0, 0))
+    }
+    fn symlink(&self, dir: u64, name: &str, target: &str) -> Result<u64, i64> {
+        self.symlink_as(dir, name, target, (0, 0))
     }
     fn link(&self, _ino: u64, _dir: u64, _name: &str) -> Result<(), i64> {
         Err(EROFS)
@@ -1432,20 +1444,29 @@ impl Vfs {
         Node { mnt: dir.mnt.clone(), ino, path: join(&dir.path, name) }
     }
 
+    /// A new file of root's; `create_as` for a guest's, whose owner is Kernel::new_owner's.
     pub fn create(&self, dir: &Node, name: &str, mode: u32, rdev: u64) -> Result<Node, i64> {
+        self.create_as(dir, name, mode, rdev, (0, 0))
+    }
+
+    pub fn create_as(&self, dir: &Node, name: &str, mode: u32, rdev: u64, owner: (u32, u32)) -> Result<Node, i64> {
         self.creatable(dir, name)?;
-        let ino = self.fs(dir).create(dir.ino, name, mode, rdev)?;
+        let ino = self.fs(dir).create_as(dir.ino, name, mode, rdev, owner)?;
         Ok(self.child(dir, name, ino))
     }
 
     pub fn mkdir(&self, dir: &Node, name: &str, mode: u32) -> Result<(), i64> {
-        self.creatable(dir, name)?;
-        self.fs(dir).mkdir(dir.ino, name, mode).map(|_| ())
+        self.mkdir_as(dir, name, mode, (0, 0))
     }
 
-    pub fn symlink(&self, dir: &Node, name: &str, target: &str) -> Result<(), i64> {
+    pub fn mkdir_as(&self, dir: &Node, name: &str, mode: u32, owner: (u32, u32)) -> Result<(), i64> {
         self.creatable(dir, name)?;
-        self.fs(dir).symlink(dir.ino, name, target).map(|_| ())
+        self.fs(dir).mkdir_as(dir.ino, name, mode, owner).map(|_| ())
+    }
+
+    pub fn symlink_as(&self, dir: &Node, name: &str, target: &str, owner: (u32, u32)) -> Result<(), i64> {
+        self.creatable(dir, name)?;
+        self.fs(dir).symlink_as(dir.ino, name, target, owner).map(|_| ())
     }
 
     pub fn link(&self, node: &Node, dir: &Node, name: &str) -> Result<(), i64> {

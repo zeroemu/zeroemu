@@ -15,7 +15,10 @@ typedef unsigned short u16;
 #define NR_ioprio_get 31
 #define NR_fcntl 25
 #define NR_mkdirat 34
+#define NR_unlinkat 35
 #define NR_symlinkat 36
+#define NR_umount2 39
+#define NR_mount 40
 #define NR_faccessat 48
 #define NR_fchmodat 53
 #define NR_fchownat 54
@@ -57,6 +60,7 @@ typedef unsigned short u16;
 #define NR_setresgid 149
 #define NR_getresgid 150
 #define NR_setfsuid 151
+#define NR_setfsgid 152
 #define NR_setpgid 154
 #define NR_getpgid 155
 #define NR_getsid 156
@@ -864,9 +868,36 @@ static void file_access(void) {
     child_passed(mid);
     check(sys(NR_fchmodat, -100, "/tmp/acc", 02777) == 0 && sys(NR_fchownat, -100, "/tmp/acc", 0, 777, 0) == 0, "a set-gid directory");
     check(sys(NR_mkdirat, -100, "/tmp/acc/sub", 0755) == 0 && sys(NR_newfstatat, -100, "/tmp/acc/sub", st, 0) == 0 && ST_GID == 777 && (*(unsigned *)(st + 16) & 02000), "passes on its group and the bit to a subdirectory");
+    check(sys(NR_mkdirat, -100, "/tmp/acc/asked", 07755) == 0 && sys(NR_newfstatat, -100, "/tmp/acc/asked", st, 0) == 0 && (*(unsigned *)(st + 16) & 07777) == 03755, "mkdir can ask for the sticky bit, not set-uid");
+    check(sys(NR_mkdirat, -100, "/tmp/asked", 07755) == 0 && sys(NR_newfstatat, -100, "/tmp/asked", st, 0) == 0 && (*(unsigned *)(st + 16) & 07777) == 01755, "nor set-gid");
     int fd = (int)sys(NR_openat, -100, "/tmp/acc/g", 0101, 0644);
     sys(NR_close, fd);
     check(sys(NR_newfstatat, -100, "/tmp/acc/g", st, 0) == 0 && ST_GID == 777 && !(*(unsigned *)(st + 16) & 02000), "and its group alone to a file");
+    // The control files at the top of a new hierarchy are those of who mounts it.
+    sys(NR_setfsgid, 500);
+    check(sys(NR_mkdirat, -100, "/tmp/cg", 0755) == 0 && sys(NR_mount, "none", "/tmp/cg", "cgroup", 0, "none,name=ownercheck") == 0, "a cgroup hierarchy of its own");
+    sys(NR_setfsgid, 0);
+    check(sys(NR_newfstatat, -100, "/tmp/cg/cgroup.procs", st, 0) == 0 && ST_UID == 0 && ST_GID == 500, "its control files are who mounted it's");
+    check(sys(NR_newfstatat, -100, "/tmp/cg", st, 0) == 0 && ST_UID == 0 && ST_GID == 0, "but its directory is root's");
+    check(sys(NR_umount2, "/tmp/cg", 2) == 0 && sys(NR_unlinkat, -100, "/tmp/cg", 0x200) == 0, "put away");
+    // A cgroup is its maker's whatever directory it is in, and so are its control files.
+    static const char *const CG[2] = { "cgroup", "cgroup2" };
+    for (int i = 0; i < 2; i++) {
+        check(sys(NR_mkdirat, -100, "/tmp/cg", 0755) == 0 && sys(NR_mount, "none", "/tmp/cg", CG[i], 0, i ? 0 : "cpu") == 0, CG[i]);
+        check(sys(NR_mkdirat, -100, "/tmp/cg/a", 0755) == 0 && sys(NR_fchownat, -100, "/tmp/cg/a", 1000, 777, 0) == 0 && sys(NR_fchmodat, -100, "/tmp/cg/a", 02755) == 0, "a set-gid cgroup of a user's");
+        mid = fork_();
+        if (mid == 0) {
+            failures = 0;
+            sys(NR_setresgid, 500, 500, 500);
+            sys(NR_setresuid, 1000, 1000, 1000);
+            check(sys(NR_mkdirat, -100, "/tmp/cg/a/b", 0755) == 0 && sys(NR_newfstatat, -100, "/tmp/cg/a/b", st, 0) == 0 && ST_UID == 1000 && ST_GID == 500, "a cgroup belongs to its maker");
+            check(!(*(unsigned *)(st + 16) & 02000), "and isn't set-gid because the one above is");
+            check(sys(NR_newfstatat, -100, "/tmp/cg/a/b/cgroup.procs", st, 0) == 0 && ST_UID == 1000 && ST_GID == 500, "its control files are its maker's too");
+            exit_(failures);
+        }
+        child_passed(mid);
+        check(sys(NR_umount2, "/tmp/cg", 2) == 0 && sys(NR_unlinkat, -100, "/tmp/cg", 0x200) == 0, "put away");
+    }
 }
 
 static void vm_access(void) {

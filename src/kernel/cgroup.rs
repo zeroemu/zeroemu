@@ -202,7 +202,9 @@ fn cpus() -> String {
 }
 
 impl CgroupFs {
-    pub fn new(kernel: Weak<Kernel>, v2: bool, controllers: Vec<&'static str>, noprefix: bool) -> Arc<CgroupFs> {
+    /// A new hierarchy. Its root directory is root's and the control files there `owner`'s:
+    /// cgroup_setup_root, which gives them to who mounts it.
+    pub fn new(kernel: Weak<Kernel>, v2: bool, controllers: Vec<&'static str>, noprefix: bool, owner: (u32, u32)) -> Arc<CgroupFs> {
         let fs = Arc::new(CgroupFs {
             kernel,
             v2,
@@ -212,7 +214,7 @@ impl CgroupFs {
         });
         let mut st = fs.st.lock().unwrap();
         st.nodes.insert(ROOT, Node { mode: S_IFDIR | 0o755, uid: 0, gid: 0, mtime: now(), kind: Kind::Dir { entries: BTreeMap::new(), parent: ROOT } });
-        fs.populate(&mut st, ROOT, true);
+        fs.populate(&mut st, ROOT, true, owner);
         drop(st);
         let mut all = HIERARCHIES.lock().unwrap();
         all.retain(|h| h.strong_count() > 0);
@@ -236,8 +238,8 @@ impl CgroupFs {
         format!("/{}", parts.join("/"))
     }
 
-    /// The control files of a new cgroup `dir`.
-    fn populate(&self, st: &mut State, dir: u64, root: bool) {
+    /// The control files of a new cgroup `dir`, which belong to who made it.
+    fn populate(&self, st: &mut State, dir: u64, root: bool, (uid, gid): (u32, u32)) {
         // The root cgroup has only the files marked so; children have all.
         let keep = |s: &&Spec| !root || s.3;
         let mut specs: Vec<(String, Spec)> = Vec::new();
@@ -277,7 +279,7 @@ impl CgroupFs {
             };
             let ino = st.next;
             st.next += 1;
-            st.nodes.insert(ino, Node { mode: S_IFREG | mode, uid: 0, gid: 0, mtime: now(), kind: Kind::File { ctl, value, dir } });
+            st.nodes.insert(ino, Node { mode: S_IFREG | mode, uid, gid, mtime: now(), kind: Kind::File { ctl, value, dir } });
             if let Some(Kind::Dir { entries, .. }) = st.nodes.get_mut(&dir).map(|n| &mut n.kind) {
                 entries.insert(name, ino);
             }
@@ -560,7 +562,7 @@ impl FileSystem for CgroupFs {
         Ok(data.len())
     }
 
-    fn mkdir(&self, dir: u64, name: &str, mode: u32) -> Result<u64, i64> {
+    fn mkdir_as(&self, dir: u64, name: &str, mode: u32, (uid, gid): (u32, u32)) -> Result<u64, i64> {
         if name.is_empty() || name.contains('/') || name == "." || name == ".." {
             return Err(EINVAL);
         }
@@ -577,16 +579,16 @@ impl FileSystem for CgroupFs {
             Some(_) => return Err(ENOTDIR),
             None => return Err(ENOENT),
         }
-        st.nodes.insert(ino, Node { mode: S_IFDIR | (mode & 0o7777), uid: 0, gid: 0, mtime: now(), kind: Kind::Dir { entries: BTreeMap::new(), parent: dir } });
-        self.populate(&mut st, ino, false);
+        st.nodes.insert(ino, Node { mode: S_IFDIR | (mode & 0o7777), uid, gid, mtime: now(), kind: Kind::Dir { entries: BTreeMap::new(), parent: dir } });
+        self.populate(&mut st, ino, false, (uid, gid));
         Ok(ino)
     }
 
-    fn create(&self, _dir: u64, _name: &str, _mode: u32, _rdev: u64) -> Result<u64, i64> {
+    fn create_as(&self, _dir: u64, _name: &str, _mode: u32, _rdev: u64, _owner: (u32, u32)) -> Result<u64, i64> {
         Err(EPERM)
     }
 
-    fn symlink(&self, _dir: u64, _name: &str, _target: &str) -> Result<u64, i64> {
+    fn symlink_as(&self, _dir: u64, _name: &str, _target: &str, _owner: (u32, u32)) -> Result<u64, i64> {
         Err(EPERM)
     }
 

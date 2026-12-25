@@ -193,14 +193,14 @@ you to make one: **New Device** (⌘N) takes a name and one of your installed im
 image zeroemu is tested with is chosen first, and images it can't boot are listed but
 can't be chosen; if none of them can, the form says why and what to install.
 
-A name, an image and a **Device** (a preset screen) are all a device needs, and the
-form shows its **Location** too. The rest is under **Advanced Settings**, closed at
-first, with these defaults, as in Android Studio's device wizard; closed, it says which
+A name, an image and a **Device** (a phone, or a preset screen) are all a device needs,
+and the form shows its **Location** too. The rest is under **Advanced Settings**, closed
+at first, with these defaults, as in Android Studio's device wizard; closed, it says which
 aren't the default. Choosing Custom for the Device opens it.
 
 | Setting | Default | |
 |---|---|---|
-| Device | Medium Phone | Shown always. A preset sets the screen: Medium Phone (1080 × 2400, 420 dpi), Pixel 9 (1080 × 2424, 420 dpi), Small Phone (720 × 1280, 320 dpi) or Pixel Tablet (2560 × 1600, 320 dpi) |
+| Device | Medium Phone | Shown always. It sets the screen: Medium Phone (1080 × 2400, 420 dpi), Small Phone (720 × 1280, 320 dpi), Pixel Tablet (2560 × 1600, 320 dpi), or a Pixel's or Galaxy's own, with that phone's [frame](#frames-and-sizes). A phone keeps its shape: type another width or height under **Advanced Settings** and the other side follows, and the density with them. Custom takes any size |
 | Screen, Density | 1080 × 2400, 420 dpi | Any even number of pixels from 320 to 4096 a side, at 120 to 640 dpi, at least 320 dp across. The form shows the size in dp, as apps see it. Android draws at this size whatever the window's, which scales it to fit |
 | Memory | 4 GB | What Android is told it has, which decides how it caches and closes apps |
 | CPU cores | All of the Mac's | Fewer cores, two at least, are what Android sees, and at most how many of its threads run at once, which leaves the Mac the rest |
@@ -247,8 +247,8 @@ Quitting or closing a device's window stops it, and saves its `/data`.
 
 ## The Android SDK pieces
 
-zeroemu brings no part of Android with it. It uses these packages from Google's
-Android SDK:
+zeroemu brings no part of Android with it but the pictures of the Pixels it draws around
+the screen (see [NOTICE](NOTICE)). It uses these packages from Google's Android SDK:
 
 | Package | What zeroemu uses it for |
 |---|---|
@@ -318,8 +318,10 @@ Boot options:
 |---|---|
 | `--image <name>` | Boot an installed image: `android-36.1`, `android-36.1/google_apis_playstore`, or the SDK package path `system-images;android-36.1;google_apis_playstore;arm64-v8a`. The ABI is always the host's |
 | `--system <path>` | Boot a `system.img` file, or the folder that holds it |
-| `--device <name>` | Boot a device made in zeroemu.app, with its image, its `/data` and its settings. `--screen`, `--density`, `--ram`, `--cpus`, `--no-net`, `--timezone` and `--location` override its settings for that boot only |
+| `--device <name>` | Boot a device made in zeroemu.app, with its image, its `/data` and its settings. `--screen`, `--density`, `--frame`, `--no-punch-hole`, `--ram`, `--cpus`, `--no-net`, `--timezone` and `--location` override its settings for that boot only |
 | `--screen <w>x<h>`, `--density <dpi>` | The screen Android draws, in pixels and dots per inch: 1080x2400 at 420 by default, as Android Studio's Medium Phone |
+| `--frame <phone>` | The phone drawn around the screen, such as `pixel-10-pro` or `galaxy-s26`, or `none`. `zeroemu --help` lists them. Without `--device` it brings the phone's own screen, and a `--screen` given too must have the phone's shape; its density then follows unless `--density` sets it. By default, a phone with a screen of that shape, if there is one |
+| `--no-punch-hole` | The frame without its camera's hole |
 | `--cpus <n>` | How many cores Android sees, and at most how many of its threads run at once: 2 to 64, all of the computer's by default |
 | `--timezone <zone>` | A time zone such as `Europe/Berlin`, set at every boot: the computer's by default |
 | `--location <where>` | Where the GPS says the device is: `<latitude>,<longitude>`, a place or route by its name in Device > Location (`"City Run"`) or its id (`city-run`, `googleplex`), or `off`. By default, the main city of the time zone, or the Googleplex for a zone with none, such as UTC |
@@ -344,6 +346,9 @@ What you see:
   makes it as large as your screen has room for. Android finishes
   booting about 17 seconds after start on a first boot, and about 12 seconds on later
   boots.
+- A phone's screen has a phone drawn around it, a Pixel or a Galaxy, with or without its
+  camera's punch hole, and the Window menu has Simulator's sizes. See
+  [Frames and sizes](#frames-and-sizes).
 - The mouse is a finger, and scrolling drags one (a flick becomes a fling). Other keys
   type into Android.
 - The toolbar in the title bar has Back, Home, Recents, Location, Screenshot, Rotate and
@@ -383,6 +388,44 @@ What you see:
   next start says so. `ZEROEMU_CHECKPOINT=<seconds>` changes how often (0 for none while
   it runs).
 - `ZEROEMU_BACKGROUND=1` opens the window behind your other windows, without taking focus.
+
+### Frames and sizes
+
+**Device > Frame** chooses the phone drawn around the screen, while the device runs: a
+Pixel 8, 8 Pro, 9, 9 Pro, 9 Pro XL, 9a, 10, 10 Pro, 10 Pro XL or 10a, a Galaxy S25, S25+,
+S25 Ultra, S26 or S26 Ultra, or None for the bare screen. A device starts with the frame
+of the phone that has its screen, or one of that shape with more pixels or fewer (a
+Pixel 8 for 1080 × 2400). A screen of no phone's shape has none until you choose one, and
+a tablet's or the Small Phone's can't have one.
+
+A phone always keeps its shape, and a size typed for it must have that shape: the form
+fills in the other side, and a `--screen` of another shape is refused. A running device's
+screen has a fixed size. In a frame of another shape, Android uses the largest part of it
+that has the phone's, and the window and screenshots show that part: 1080 × 2340 of
+1080 × 2400 for a Galaxy S25. None gives Android the whole screen again. For all of a
+phone's pixels, make the device with that phone chosen for **Device**.
+
+**Show Punch Hole**, in the same menu, takes the camera's hole out of the frame and puts it
+back. Android is told of what you see: with the hole, its status bar and apps keep clear of
+it, as on the phone, and with or without it they know how round the corners are.
+Screenshots have neither the frame nor the hole.
+
+The **Window** menu has the sizes of Apple's Simulator:
+
+| Size | Shortcut | |
+|---|---|---|
+| Physical Size | ⌘1 | As large as the phone itself, by the size the Mac's screen says it is |
+| Point Accurate | ⌘2 | One of Android's dp is one of the Mac's points |
+| Pixel Accurate | ⌘3 | One pixel of the device's is one of the Mac's, so nothing is scaled |
+| Fit Screen | ⌘4 | As large as the Mac's screen has room for |
+
+The first three can be larger than the Mac's screen. The window keeps the size as the
+device turns or gets another frame, until you resize it yourself.
+
+A device of zeroemu.app's list keeps its frame, the hole and the size, and has them the
+next time it is started from the list or with `--device`. A size made by dragging the
+window's edge isn't kept. In a terminal, `--frame` and `--no-punch-hole` set the first two
+for one boot.
 
 ## Supported images
 
@@ -485,8 +528,11 @@ licences `sdkmanager` or the SDK Manager shows when you install them: the
 image's own terms. zeroemu reads them from your SDK. The Google Play system image's
 licence limits its use to developing and debugging apps, so zeroemu is a developer tool.
 
-zeroemu is not affiliated with or endorsed by Google. Android is a trademark of Google
-LLC.
+The pictures of the Pixels that zeroemu draws around the screen are the Android Open Source
+Project's, under the Apache License 2.0; those of the Galaxies are its own drawings.
+
+zeroemu is not affiliated with or endorsed by Google or Samsung. Android and Pixel are
+trademarks of Google LLC. Samsung and Galaxy are trademarks of Samsung Electronics Co., Ltd.
 
 ## Licence
 

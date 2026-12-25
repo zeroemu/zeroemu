@@ -538,13 +538,33 @@ fn first_stage_mounts(v: &Vfs, metadata: &Arc<crate::tmpfs::Tmpfs>, dev: &crate:
     }
 }
 
+/// Runs cutout.sh for the hole and corners of the phone the device looks like, which
+/// zeroemu sets in a property (vsock::set_cutout): each time zygote starts, as Android
+/// forgets them with it, and each time they change. As root, which is who may make an
+/// overlay. Android 14 before its QPR2 takes no restart_period under 5, and keeps init's 5
+/// seconds: a change made while the script runs waits that long there.
+const CUTOUT_RC: &str = "# zeroemu: the camera's hole and the screen's corners.
+service zeroemu_cutout /system/bin/sh /vendor/odm/etc/zeroemu_cutout.sh
+    user root
+    group root
+    seclabel u:r:shell:s0
+    stdio_to_kmsg
+    restart_period 0
+    oneshot
+    disabled
+
+on property:init.svc.zygote=running && property:vendor.zeroemu.cutout=*
+    restart zeroemu_cutout
+";
+
 /// Adds BOOT_PROPS and `props` (lines of name=value) to the ODM partition's build.prop,
-/// which init reads after the vendor's so they override it, and `init_rc` as an init
-/// script of the ODM's, which init reads after init.rc and the system's, system_ext's
-/// and vendor's (LoadBootScripts, system/core/init/init.cpp), so its actions for a
-/// trigger run after theirs; the product's come later still. The image is read-only, so a
-/// copy of that (small) directory goes over it. /odm/etc is a link to here.
-fn add_boot_props(v: &mut Vfs, phys: &Arc<PhysMem>, props: &str, init_rc: Option<&str>) {
+/// which init reads after the vendor's so they override it, and `init_rc` and CUTOUT_RC,
+/// with the script that runs, as an init script of the ODM's, which init reads after
+/// init.rc and the system's, system_ext's and vendor's (LoadBootScripts,
+/// system/core/init/init.cpp), so its actions for a trigger run after theirs; the
+/// product's come later still. The image is read-only, so a copy of that (small)
+/// directory goes over it. /odm/etc is a link to here.
+fn add_boot_props(v: &mut Vfs, phys: &Arc<PhysMem>, props: &str, init_rc: &str) {
     const DIR: &str = "/vendor/odm/etc";
     fn copy(v: &Vfs, to: &crate::tmpfs::Tmpfs, from: &str, rel: &str, props: &str) -> Result<(), i64> {
         let dir = v.resolve("/", from, true)?;
@@ -578,10 +598,9 @@ fn add_boot_props(v: &mut Vfs, phys: &Arc<PhysMem>, props: &str, init_rc: Option
     let etc = crate::tmpfs::Tmpfs::new(phys.clone(), 0o755);
     match copy(v, &etc, DIR, "", props) {
         Ok(()) => {
-            if let Some(rc) = init_rc {
-                etc.mkdir_p("init", 0o755);
-                etc.write_file("init/zeroemu.rc", 0o644, rc);
-            }
+            etc.mkdir_p("init", 0o755);
+            etc.write_file("init/zeroemu.rc", 0o644, &format!("{init_rc}{CUTOUT_RC}"));
+            etc.write_file("zeroemu_cutout.sh", 0o644, include_str!("cutout.sh"));
             v.mount(DIR, etc)
         }
         Err(e) => eprintln!("zeroemu: {DIR}: errno {e}: boot properties not set"),
@@ -1324,9 +1343,9 @@ impl Kernel {
             // so that no Java process starts with the saved zone. Not in
             // load_persist_props_action: post-fs-data queues it after zygote-start.
             let init_rc = extras.as_ref().and_then(|e| e.time_zone.as_deref()).map(|tz| {
-                format!("# zeroemu: the device's time zone, at every boot.\non post-fs-data\n    setprop persist.sys.timezone {tz}\n")
+                format!("# zeroemu: the device's time zone, at every boot.\non post-fs-data\n    setprop persist.sys.timezone {tz}\n\n")
             });
-            add_boot_props(&mut v, &phys, &props, init_rc.as_deref());
+            add_boot_props(&mut v, &phys, &props, &init_rc.unwrap_or_default());
         }
         let sys = v.resolve("/", "/sys", true).map(|n| v.fs_arc(&n)).map_err(|e| format!("/sys: errno {e}"))?;
         let blocks = block::Blocks::new(dev.clone(), sys.clone());

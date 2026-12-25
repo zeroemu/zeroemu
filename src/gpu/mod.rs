@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 pub mod controls;
 pub(crate) mod fake;
+pub mod frames;
 mod gfxstream;
 #[cfg(target_os = "macos")]
 mod reattach;
@@ -167,13 +168,25 @@ fn turned() {
     window::turned();
 }
 
-/// Saves the screen, turned upright for a device turned `turns` times, as a PNG where
-/// the Mac keeps screenshots. Returns where.
+/// The window shows the device in this frame from now on, or in none (frames::look), and
+/// Android is told of the camera's hole in its screen. Before the window opens too.
+pub fn set_look(look: frames::Look) {
+    frames::set_look(look);
+    if let Some(cutout) = frames::cutout() {
+        crate::kernel::vsock::set_cutout(cutout);
+    }
+    #[cfg(target_os = "macos")]
+    window::look_changed();
+}
+
+/// Saves the screen, or the part of it that the frame has, turned upright for a device
+/// turned `turns` times, as a PNG where the Mac keeps screenshots. Returns where.
 #[cfg(target_os = "macos")]
 fn save_screenshot(turns: u8) -> std::io::Result<std::path::PathBuf> {
     let Some((w, h, pixels)) = window::shown_frame() else {
         return Err(std::io::Error::other("there's nothing on the screen yet"));
     };
+    let (w, h, pixels) = controls::middle(w, h, pixels, window::part(w, h));
     let (w, h, pixels) = controls::rotate_pixels(w, h, &pixels, turns);
     // ZEROEMU_SCREENSHOTS=<dir>: somewhere else, for tests.
     let folder = std::env::var_os("ZEROEMU_SCREENSHOTS").map(std::path::PathBuf::from).unwrap_or_else(window::screenshot_folder);
@@ -216,6 +229,7 @@ fn save_screenshot(_turns: u8) -> std::io::Result<std::path::PathBuf> {
 /// (controls::Action::name); `menu Menu/Item` chooses a menu item by its titles;
 /// `toolbar NAME` clicks a toolbar item; `keyeq MODS KEYCODE CHARS` types a key with
 /// modifiers into the window, for its shortcut; `click U V` clicks the shown picture;
+/// `window` says what the window is like: its size, frame and where its screen is;
 /// `location off|LAT,LON|PRESET` moves the device as Device > Location does
 /// (crate::location::Source::parse).
 pub fn control_line(line: &str) {
@@ -235,6 +249,8 @@ pub fn control_line(line: &str) {
         "menu" => window::choose_menu_item(rest),
         #[cfg(target_os = "macos")]
         "toolbar" => window::click_toolbar_item(rest),
+        #[cfg(target_os = "macos")]
+        "window" => window::report(),
         #[cfg(target_os = "macos")]
         "click" => {
             let mut w = rest.split_whitespace().map(|n| n.parse::<f64>());
@@ -358,12 +374,13 @@ impl Display {
     /// AVD config has it.
     pub const DEFAULT: Display = Display { width: 1080, height: 2400, dpi: 420 };
 
-    /// Android Studio's hardware profiles that zeroemu offers: (id, name, screen).
-    pub const PRESETS: &'static [(&'static str, &'static str, Display)] = &[
-        ("medium-phone", "Medium Phone", Display::DEFAULT),
-        ("pixel-9", "Pixel 9", Display { width: 1080, height: 2424, dpi: 420 }),
-        ("small-phone", "Small Phone", Display { width: 720, height: 1280, dpi: 320 }),
-        ("pixel-tablet", "Pixel Tablet", Display { width: 2560, height: 1600, dpi: 320 }),
+    /// Android Studio's hardware profiles that zeroemu offers besides the phones it has
+    /// frames of (frames::FRAMES): (name, screen).
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub const PRESETS: &'static [(&'static str, Display)] = &[
+        ("Medium Phone", Display::DEFAULT),
+        ("Small Phone", Display { width: 720, height: 1280, dpi: 320 }),
+        ("Pixel Tablet", Display { width: 2560, height: 1600, dpi: 320 }),
     ];
 
     /// A screen of this size and density, if Android and zeroemu can show it: each side
@@ -402,11 +419,6 @@ impl Display {
     pub fn mm(&self) -> (u32, u32) {
         let mm = |px: u32| (px as f64 * 25.4 / self.dpi as f64).round() as u32;
         (mm(self.width), mm(self.height))
-    }
-
-    /// The preset it is, if it is one: (id, name).
-    pub fn preset(&self) -> Option<(&'static str, &'static str)> {
-        Display::PRESETS.iter().find(|p| p.2 == *self).map(|p| (p.0, p.1))
     }
 }
 
@@ -491,7 +503,8 @@ const BIND_RENDER_TARGET: u32 = 1 << 1;
 const BIND_SCANOUT: u32 = 1 << 18;
 
 /// Opens the renderer and window, uploads a colored 1080x2400 scanout, and
-/// holds it on screen. Exit status is 0 when that path succeeds.
+/// holds it on screen, until the window is closed if ZEROEMU_INPUT_FIFO works it.
+/// Exit status is 0 when that path succeeds.
 pub fn selftest() -> Result<i32, String> {
     let gpu = open(Display::DEFAULT)?;
     let main_tok = thread_token();
@@ -524,6 +537,15 @@ pub fn selftest() -> Result<i32, String> {
     eprintln!("zeroemu: main-thread {main_tok}");
     eprintln!("zeroemu: fence-callback-thread {}", cb_tok.load(Ordering::Relaxed));
     eprintln!("{report}");
+    if std::env::var_os("ZEROEMU_INPUT_FIFO").is_some() {
+        let closed = Arc::new(AtomicBool::new(false));
+        let c = closed.clone();
+        on_window_closed(Box::new(move || c.store(true, Ordering::Release)));
+        crate::kernel::evdev::start_input_fifo();
+        while !closed.load(Ordering::Acquire) {
+            pump_for(0.05);
+        }
+    }
     Ok(0)
 }
 

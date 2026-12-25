@@ -67,6 +67,23 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
   shortcuts that the menu bar doesn't use are sent as the key alone.
 - The Power toolbar button and menu item press the button briefly. A long press is
   Android's assistant on this image; Device > Power Menu gives the power menu instead.
+- A frame changes how the window looks and what Android has for the hole, the corners and
+  the status bar, not which phone Android says it is (`Build.MODEL`).
+- A frame of another shape than the device's screen leaves a few of its rows or columns
+  unused, or many if the screen is much shorter than a phone's. The panel's size is fixed
+  while the device runs: `adb shell wm size` still gives it as the physical size, and a size
+  set with that command is replaced when a frame that needs its own is chosen, or the device
+  starts with one.
+- The Galaxy frames are drawings from the phones' measures: Samsung's own pictures may not
+  be passed on. The Pixels' are Google's, from the Android Open Source Project.
+- Before Android 14 a device isn't told of its frame's hole and corners, and its apps draw
+  under them: `cmd overlay fabricate`, which tells it, takes no strings there.
+- A frame's side buttons are only drawn. The toolbar and the Device menu press them.
+- Changing the frame or the hole can have Android start an app's open activity again, as
+  turning the device does.
+- Physical Size is as right as the size the display says it is. One that says none counts
+  as having 110 points to the inch. A screen that no phone of the Frame menu has, nor the
+  Pixel Tablet, is sized by its density when it has no frame.
 - Rotation turns the window's picture and what the accelerometer reads. With auto-rotate
   off, Android shows its rotate button rather than turning, as a phone does.
 - Device > Location's GPS reports no height (altitude 0 everywhere), and a route at one

@@ -74,11 +74,18 @@ Boot options:
                           The ABI is always this computer's.
   --system <path>         a system.img file, or the folder holding it
   --device <name>         a device zeroemu.app made: its image, its /data and
-                          its settings, which --screen, --density, --ram,
-                          --cpus, --no-net, --timezone and --location override
-                          for one boot
+                          its settings, which --screen, --density, --frame,
+                          --no-punch-hole, --ram, --cpus, --no-net, --timezone
+                          and --location override for one boot
   --screen <w>x<h>        the screen's size in pixels (default 1080x2400)
   --density <dpi>         the screen's density (default 420)
+  --frame <phone>         the phone drawn around the screen, or none (default:
+                          one with a screen of that shape, if there is one).
+                          It brings the phone's own screen; a --screen given
+                          too must have the phone's shape, and gets a density
+                          to match:
+{frames}
+  --no-punch-hole         the frame without its camera's hole
   --cpus <n>              the cores Android sees and uses, 2 to 64 (default:
                           all of this computer's)
   --timezone <zone>       a time zone such as Europe/Berlin, set at every boot
@@ -132,7 +139,28 @@ Environment:
         tag = sdk::TESTED_TAG,
         package = sdk::tested_package(),
         sdk = sdk::default_root_shown(),
+        frames = frame_names(),
     )
+}
+
+/// The frames --frame takes, a maker's on lines of their own, for the help.
+fn frame_names() -> String {
+    let mut lines: Vec<String> = Vec::new();
+    let mut maker = "";
+    for f in gpu::frames::FRAMES {
+        let (new, full) = (f.maker != maker, lines.last().is_some_and(|l| l.len() + f.id.len() + 2 > 78));
+        maker = f.maker;
+        match lines.last_mut().filter(|_| !new && !full) {
+            Some(l) => *l += &format!(", {}", f.id),
+            None => {
+                if let Some(l) = lines.last_mut() {
+                    l.push(',');
+                }
+                lines.push(format!("                            {}", f.id));
+            }
+        }
+    }
+    lines.join("\n")
 }
 
 /// Something in the way of a boot, and what fixes it.
@@ -280,6 +308,8 @@ fn run(args: Vec<String>) -> Result<i32, String> {
     let mut cpus: Option<usize> = None;
     let mut time_zone: Option<String> = None;
     let mut place: Option<location::Source> = None;
+    let mut frame: Option<gpu::frames::FrameChoice> = None;
+    let mut punch_hole: Option<bool> = None;
     let wants = |flag: &str| format!("{flag} wants a value\n{USAGE}");
     while let Some(flag) = args.peek().filter(|a| a.starts_with('-')).cloned() {
         args.next();
@@ -352,6 +382,8 @@ fn run(args: Vec<String>) -> Result<i32, String> {
                 time_zone = Some(v);
             }
             "--location" => place = Some(location::Source::parse(&value()?).map_err(|e| format!("--location: {e}"))?),
+            "--frame" => frame = Some(gpu::frames::FrameChoice::parse(&value()?).map_err(|e| format!("--frame: {e}"))?),
+            "--no-punch-hole" => punch_hole = Some(false),
             "--display" => display = true,
             "--headless" => headless = true,
             "--gpu-selftest" => gpu_selftest = true,
@@ -359,6 +391,7 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         }
     }
     if gpu_selftest {
+        gpu::set_look(gpu::frames::Look::new(frame.as_ref(), punch_hole.unwrap_or(true), gpu::Display::DEFAULT));
         return gpu::selftest();
     }
     let mut argv: Vec<String> = args.collect();
@@ -384,7 +417,24 @@ fn run(args: Vec<String>) -> Result<i32, String> {
     }
     // The settings: a flag's, else the device's, else the default.
     let saved = device_found.as_ref().map(|d| d.settings.clone()).unwrap_or_default();
-    let screen = boot_display(screen, density, saved.display)?;
+    let typed = screen.is_some();
+    // A phone named for a boot that isn't a device's brings its own screen.
+    let (own, density) = match frame {
+        Some(gpu::frames::FrameChoice::Phone(f)) if device_found.is_none() => {
+            (Some(f.display), density.or(screen.map(|(w, h)| f.density_at(w.min(h)))))
+        }
+        _ => (saved.display, density),
+    };
+    let screen = boot_display(screen, density, own)?;
+    // The frame around it, before the window opens and Android is told of its hole.
+    check_shape(screen, typed, frame, saved.frame)?;
+    let look = gpu::frames::Look::new(frame.or(saved.frame).as_ref(), punch_hole.or(saved.punch_hole).unwrap_or(true), screen);
+    // Without a window there is no phone to see.
+    if !headless {
+        gpu::frames::set_screen(screen);
+    }
+    gpu::set_look(look);
+    gpu::frames::set_first_size(saved.size);
     if let Some(mb) = ram_mb.or(saved.ram_mb) {
         phys::set_ram(mb << 20);
     }
@@ -505,10 +555,17 @@ fn run(args: Vec<String>) -> Result<i32, String> {
         let net = if network { "network" } else { "no network" };
         let zone = time_zone.as_deref().unwrap_or("Android's own time zone");
         eprintln!(
-            "zeroemu: {} at {} dpi{}, {} MB, {} cores, {net}, {zone}, location {}",
+            "zeroemu: {} at {} dpi ({}), {} MB, {} cores, {net}, {zone}, location {}",
             format_args!("{}x{}", screen.width, screen.height),
             screen.dpi,
-            screen.preset().map(|p| format!(" ({})", p.1)).unwrap_or_default(),
+            match look.shown(screen).filter(|_| !headless) {
+                Some(f) => {
+                    let part = look.part(screen);
+                    let used = if part == (screen.width, screen.height) { String::new() } else { format!(", {}x{} of it used", part.0, part.1) };
+                    format!("in a {}'s frame{}{used}", f.name, if look.hole { "" } else { ", no punch hole" })
+                }
+                None => "no frame".into(),
+            },
             phys::ram() >> 20,
             kernel::cpus(),
             match (&zone_city, &place) {
@@ -743,8 +800,25 @@ pub fn data_dirs() -> Option<(PathBuf, PathBuf)> {
     Some((base.join("zeroemu"), base.join("droidrt")))
 }
 
-/// The screen a boot gives Android: --screen and --density over the device's, over
-/// the default. Either flag alone changes only its half.
+/// Whether the screen can be in the phone's frame chosen with --frame, or else the
+/// device's `saved` one. A phone has one shape, and a size `typed` with --screen must have
+/// it. A size that wasn't may have another, as the frame of a running device is changed
+/// too: Android then uses the part that has the phone's (Frame::part).
+fn check_shape(screen: gpu::Display, typed: bool, frame: Option<gpu::frames::FrameChoice>, saved: Option<gpu::frames::FrameChoice>) -> Result<(), String> {
+    let Some(gpu::frames::FrameChoice::Phone(f)) = frame.or(saved) else { return Ok(()) };
+    let panel = (screen.width, screen.height);
+    let fine = if typed { f.fits(screen) && f.part(panel) == panel } else { frame.is_none() || f.fits(screen) };
+    if fine {
+        return Ok(());
+    }
+    let narrow = screen.width.min(screen.height);
+    let (w, h) = (narrow, f.height_at(narrow));
+    let has = if gpu::Display::new(w, h, screen.dpi).is_ok() { format!(": {w}x{h} does, and") } else { ":".into() };
+    Err(format!("a {}x{} screen doesn't have the {}'s shape{has} --frame none takes any size", screen.width, screen.height, f.name))
+}
+
+/// The screen a boot gives Android: --screen and --density over the device's or the
+/// phone's of --frame, over the default. Either flag alone changes only its half.
 fn boot_display(screen: Option<(u32, u32)>, density: Option<u32>, saved: Option<gpu::Display>) -> Result<gpu::Display, String> {
     let base = saved.unwrap_or(gpu::Display::DEFAULT);
     if screen.is_none() && density.is_none() {
@@ -823,4 +897,27 @@ fn inspect_image(vfs: &vfs::Vfs, cmd: &str, path: &str) -> Result<i32, String> {
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A size typed must have the shape of the phone it is for; a device's own needn't.
+    #[test]
+    fn a_screen_typed_has_its_phones_shape() {
+        let phone = |id: &str| gpu::frames::FrameChoice::parse(id).ok();
+        let check = |w, h, dpi, typed, frame, saved| check_shape(gpu::Display { width: w, height: h, dpi }, typed, frame, saved);
+        let (s26, none) = (phone("galaxy-s26"), phone("none"));
+        for (w, h, dpi) in [(1080, 2340, 420), (1440, 3120, 560), (720, 1560, 320)] {
+            assert_eq!((check(w, h, dpi, true, s26, None), check(w, h, dpi, true, None, s26)), (Ok(()), Ok(())));
+        }
+        let e = check(1080, 1920, 420, true, s26, None).unwrap_err();
+        assert!(e.contains("Galaxy S26's shape: 1080x2340 does"), "{e}");
+        assert!(check(1080, 2400, 420, true, None, s26).is_err(), "a device's frame counts too");
+        assert!(check(2560, 1600, 320, true, s26, None).unwrap_err().contains("--frame none"));
+        assert_eq!((check(1080, 1920, 420, true, none, s26), check(1080, 1920, 420, true, None, None)), (Ok(()), Ok(())), "no phone's");
+        assert_eq!(check(1080, 2400, 420, false, s26, None), Ok(()), "a device's own screen, of which it has a part");
+        assert!(check(2560, 1600, 320, false, s26, None).is_err() && check(2560, 1600, 320, false, None, s26).is_ok());
+    }
 }

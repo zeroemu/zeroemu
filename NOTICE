@@ -4,10 +4,19 @@ Copyright 2026 The zeroemu Authors
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 zeroemu's binary and release archive include no code from Google or the Android
-Open Source Project. zeroemu loads the Android Emulator's GPU renderer
-(libgfxstream_backend) and reads Android system images from the user's own Android
-SDK installation; those are covered by Google's Android SDK terms, not by this
-licence.
+Open Source Project, and of its other files only the pictures named next. zeroemu
+loads the Android Emulator's GPU renderer (libgfxstream_backend) and reads Android
+system images from the user's own Android SDK installation; those are covered by
+Google's Android SDK terms, not by this licence.
+
+The Pixel phones' frames (packaging/frames/pixel_*.webp), which the binary includes,
+come unchanged from the Android Open Source Project (platform/tools/adt/idea,
+artwork/resources/device-art-resources, commit 5d24345e): Copyright The Android Open
+Source Project, licensed under the Apache License, Version 2.0. The Galaxy phones'
+frames are zeroemu's own drawings (packaging/frames/galaxy.swift).
+
+Pixel is a trademark of Google LLC. Samsung and Galaxy are trademarks of Samsung
+Electronics Co., Ltd. zeroemu is not affiliated with or endorsed by either.
 
 testdata/sepolicy_mini.cil, used only by unit tests, holds declarations taken
 from the SELinux policy in an Android SDK system image. That policy comes from

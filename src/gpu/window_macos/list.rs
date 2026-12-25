@@ -7,11 +7,13 @@
 use super::*;
 use crate::devices::{self, Device, Settings, Store};
 use crate::gpu::Display;
+use crate::gpu::frames::{FRAMES, Frame, FrameChoice};
 use crate::kernel::MIN_CPUS;
 use crate::location::{self, Source};
 use crate::sdk::{self, Image, Support};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
+use std::rc::Rc;
 
 type Id = *mut c_void;
 
@@ -401,7 +403,7 @@ fn list_object() -> Id {
             ("newDevice:", new_device as *const c_void, action),
             ("deviceMenu:", device_menu as *const c_void, action),
             ("editDevice:", edit_device as *const c_void, action),
-            ("presetChosen:", preset_chosen as *const c_void, action),
+            ("modelChosen:", model_chosen as *const c_void, action),
             ("advancedToggled:", advanced_toggled as *const c_void, action),
             ("locationChosen:", location_chosen as *const c_void, action),
             ("controlTextDidChange:", screen_typed as *const c_void, action),
@@ -946,6 +948,51 @@ fn places() -> Vec<Place> {
     out
 }
 
+/// What the form's Device popup offers, in order: sizes of no phone in particular, then
+/// the phones there are frames of, by maker. Choosing one gives the device its screen, and
+/// its frame.
+struct Model {
+    name: &'static str,
+    display: Display,
+    phone: Option<&'static Frame>,
+}
+
+fn models() -> Vec<Model> {
+    let sizes = Display::PRESETS.iter().map(|&(name, display)| Model { name, display, phone: None });
+    sizes.chain(FRAMES.iter().map(|f| Model { name: f.name, display: f.display, phone: Some(f) })).collect()
+}
+
+/// The popup's items: an index into `models()`, or None for a line between makers; and
+/// last, for Custom, the index after theirs.
+fn model_items(models: &[Model]) -> Vec<Option<usize>> {
+    let maker = |i: usize| models.get(i).map(|m| m.phone.map(|f| f.maker));
+    let mut out = Vec::new();
+    for i in 0..=models.len() {
+        if i > 0 && maker(i) != maker(i - 1) {
+            out.push(None);
+        }
+        out.push(Some(i));
+    }
+    out
+}
+
+/// The model a device with this screen and frame is: the phone, if it has its frame and a
+/// screen of its shape, of however many pixels, else the first with the screen. A phone's
+/// screen in another phone's frame is neither phone.
+fn model_of(models: &[Model], display: Display, frame: Option<FrameChoice>) -> Option<usize> {
+    let panel = (display.width, display.height);
+    let phone = models.iter().position(|m| m.phone.is_some_and(|f| frame == Some(FrameChoice::Phone(f)) && f.part(panel) == panel));
+    let framed = matches!(frame, Some(FrameChoice::Phone(_)));
+    phone.or_else(|| models.iter().position(|m| m.display == display && !(framed && m.phone.is_some())))
+}
+
+/// The other side of a phone's screen, in its shape, for a width or a height typed: a
+/// phone in a frame keeps its shape. None if that isn't a number.
+fn other_side(phone: &Frame, typed: &str, width: bool) -> Option<u32> {
+    let n = typed.trim().parse::<u32>().ok().filter(|n| (1..=9999).contains(n))?;
+    Some(if width { phone.height_at(n) } else { phone.width_at(n) })
+}
+
 /// The settings as the form's controls hold them, before they are checked: what a
 /// refused form opens again with.
 #[derive(Clone, Debug, PartialEq)]
@@ -953,6 +1000,11 @@ struct Raw {
     width: String,
     height: String,
     dpi: String,
+    /// The device's, until Device is changed: a phone has its own, and anything else no
+    /// phone's.
+    frame: Option<FrameChoice>,
+    /// Device says that frame's phone, whose screen keeps its shape.
+    phone: bool,
     ram_mb: u64,
     /// 0 for all of the Mac's.
     cpus: usize,
@@ -964,12 +1016,17 @@ struct Raw {
     /// The time zone box's entry for the Mac's, as the form showed it: the Mac's zone
     /// may change while it shows.
     mine: String,
-    /// Device says Custom, though the size and density may still be a preset's: it
+    /// Device says Custom, though the size and density may still be a model's: it
     /// was chosen, and Advanced Settings opened for them.
     custom: bool,
 }
 
 impl Raw {
+    /// The screen the fields hold, if it can be one.
+    fn display(&self) -> Option<Display> {
+        Display::new(self.width.trim().parse().ok()?, self.height.trim().parse().ok()?, self.dpi.trim().parse().ok()?).ok()
+    }
+
     fn from_settings(s: &Settings) -> Raw {
         let d = s.display.unwrap_or(Display::DEFAULT);
         let (place, coords) = match &s.location {
@@ -979,10 +1036,26 @@ impl Raw {
             Some(Source::Point { lat, lon }) => (Place::Custom, format!("{}, {}", trim_decimals(*lat), trim_decimals(*lon))),
             Some(other) => (Place::Fixed(other.clone()), String::new()),
         };
+        // One with a phone's screen and no frame of its own set has that phone's.
+        let models = models();
+        // In the frame of a phone of another shape, chosen as the device ran, the screen is
+        // the part of it that Android has then: the form only has a phone in its own shape.
+        let d = match s.frame {
+            Some(FrameChoice::Phone(f)) if f.fits(d) => {
+                let (width, height) = f.part((d.width, d.height));
+                Display { width, height, ..d }
+            }
+            _ => d,
+        };
+        let model = model_of(&models, d, s.frame);
+        let phone = model.and_then(|i| models[i].phone).map(FrameChoice::Phone);
+        let frame = s.frame.or(phone);
         Raw {
             width: d.width.to_string(),
             height: d.height.to_string(),
             dpi: d.dpi.to_string(),
+            frame,
+            phone: phone.is_some() && frame == phone,
             ram_mb: s.ram_mb.unwrap_or(RAM_DEFAULT),
             cpus: s.cpus.unwrap_or(0),
             network: s.network != Some(false),
@@ -990,7 +1063,7 @@ impl Raw {
             place,
             coords,
             mine: same_zone_label(),
-            custom: d.preset().is_none(),
+            custom: model.is_none(),
         }
     }
 
@@ -1018,6 +1091,10 @@ impl Raw {
                 _ => return Err(format!("coordinates are a latitude and a longitude, such as 28.6129, 77.2295, not {:?}", self.coords.trim())),
             },
         };
+        // As from_settings had it: a phone's own screen, without its frame said, is that phone.
+        let models = models();
+        let usual = model_of(&models, display, None).and_then(|i| models[i].phone).map(FrameChoice::Phone);
+        let frame = if base.frame.is_none() && self.frame == usual { None } else { self.frame };
         Ok(Settings {
             display: (display != Display::DEFAULT).then_some(display),
             ram_mb: (self.ram_mb != RAM_DEFAULT).then_some(devices::check_ram(self.ram_mb)?),
@@ -1025,6 +1102,9 @@ impl Raw {
             network: (!self.network).then_some(false),
             time_zone,
             location,
+            frame,
+            punch_hole: base.punch_hole,
+            size: base.size,
             others: base.others.clone(),
         })
     }
@@ -1046,10 +1126,14 @@ fn same_zone_label() -> String {
 }
 
 /// The form's rows for a device's settings, as Android Studio's device wizard has
-/// them: the screen (a preset, or a size and density), memory, cores, network, time
+/// them: the screen (a phone's, or a size and density), memory, cores, network, time
 /// zone and location.
 struct SettingsRows {
-    preset: Id,
+    model: Id,
+    /// The model popup's items (model_items).
+    model_items: Vec<Option<usize>>,
+    /// Raw::frame.
+    frame: Rc<Cell<Option<FrameChoice>>>,
     width: Id,
     height: Id,
     dpi: Id,
@@ -1078,11 +1162,14 @@ impl SettingsRows {
     unsafe fn new(raw: &Raw, advanced: bool) -> (SettingsRows, Vec<[Id; 2]>, usize) {
         unsafe {
             let me = list_object();
-            // The screen: a preset fills the size and density; typing a size or
-            // density makes it Custom.
-            let preset = popup(&Display::PRESETS.iter().map(|(_, name, d)| format!("{name} · {} × {} · {} dpi", d.width, d.height, d.dpi)).chain(["Custom".to_string()]).map(Some).collect::<Vec<_>>());
-            msg_id(preset, sel("setTarget:"), me);
-            msg_id(preset, sel("setAction:"), sel("presetChosen:"));
+            // The screen: a model fills the size and density; typing a size or density
+            // that none has makes it Custom.
+            let all = models();
+            let model_items = model_items(&all);
+            let title = |i: usize| all.get(i).map_or("Custom".to_string(), |m| format!("{} · {} × {} · {} dpi", m.name, m.display.width, m.display.height, m.display.dpi));
+            let model = popup(&model_items.iter().map(|i| i.map(title)).collect::<Vec<_>>());
+            msg_id(model, sel("setTarget:"), me);
+            msg_id(model, sel("setAction:"), sel("modelChosen:"));
             let width = number_field(&raw.width, 64.0);
             let height = number_field(&raw.height, 64.0);
             let dpi = msg0(msg0(cls("NSComboBox"), sel("alloc")), sel("init"));
@@ -1157,11 +1244,15 @@ impl SettingsRows {
             pin_const(coords, "widthAnchor", 280.0);
             msg_bool(coords, sel("setEnabled:"), (raw.place == Place::Custom) as i8);
 
-            let mut rows = SettingsRows { preset, width, height, dpi, dp, ram, ram_choices, cpus, network, zone, place, place_items, coords, mine, summary: std::ptr::null_mut() };
+            let mut rows = SettingsRows { model, model_items, frame: Rc::new(Cell::new(raw.frame)), width, height, dpi, dp, ram, ram_choices, cpus, network, zone, place, place_items, coords, mine, summary: std::ptr::null_mut() };
+            // A phone chosen stays chosen, also if what was typed isn't a screen.
+            if raw.phone {
+                rows.choose_model(models().iter().position(|m| m.phone.map(FrameChoice::Phone) == raw.frame));
+            }
             rows.screen_changed();
-            // Custom chosen stays chosen, until a size typed is a preset's.
+            // Custom chosen stays chosen, until a size typed is a model's.
             if raw.custom {
-                msg_i64(preset, sel("selectItemAtIndex:"), Display::PRESETS.len() as i64);
+                rows.choose_model(None);
             }
             // Advanced Settings: a disclosure triangle and its title, which both open
             // and close it, and, closed, what it holds that isn't the default.
@@ -1186,7 +1277,7 @@ impl SettingsRows {
             // Location shown always, as Device is: it is changed more than the rest,
             // while the device runs too (Edit… moves a running device at once).
             let lines = vec![
-                [label("Device:"), preset],
+                [label("Device:"), model],
                 [label("Location:"), place],
                 [label("Coordinates:"), coords],
                 [msg0(cls("NSGridCell"), sel("emptyContentView")), disclosure],
@@ -1212,6 +1303,8 @@ impl SettingsRows {
                 width: text(self.width),
                 height: text(self.height),
                 dpi: text(self.dpi),
+                frame: self.frame.get(),
+                phone: self.phone().is_some(),
                 ram_mb: self.ram_choices.get(index(self.ram)).copied().unwrap_or(RAM_DEFAULT),
                 cpus: item_cpus(index(self.cpus)),
                 network: msg_i64_ret(self.network, sel("state")) != 0,
@@ -1219,18 +1312,53 @@ impl SettingsRows {
                 place: self.place_items.get(index(self.place)).copied().flatten().and_then(|i| all.get(i).cloned()).unwrap_or(Place::ZoneCity),
                 coords: text(self.coords),
                 mine: self.mine.clone(),
-                custom: index(self.preset) >= Display::PRESETS.len(),
+                custom: self.model_chosen().is_none(),
             }
         }
     }
 
-    /// After the size or density changed: the preset it is, if any, and its size in dp.
+    /// The model chosen with Device, None for Custom.
+    unsafe fn model_chosen(&self) -> Option<Model> {
+        let i = unsafe { msg_i64_ret(self.model, sel("indexOfSelectedItem")) }.max(0) as usize;
+        self.model_items.get(i).copied().flatten().and_then(|i| models().into_iter().nth(i))
+    }
+
+    /// Has Device say this model, by its place in `models()`, or Custom.
+    unsafe fn choose_model(&self, model: Option<usize>) {
+        let item = model.and_then(|m| self.model_items.iter().position(|i| *i == Some(m))).unwrap_or(self.model_items.len() - 1);
+        unsafe { msg_i64(self.model, sel("selectItemAtIndex:"), item as i64) };
+    }
+
+    /// The phone chosen with Device, in its frame: its screen keeps its shape.
+    unsafe fn phone(&self) -> Option<&'static Frame> {
+        let phone = unsafe { self.model_chosen() }?.phone?;
+        (self.frame.get() == Some(FrameChoice::Phone(phone))).then_some(phone)
+    }
+
+    /// A width or a height typed, in that field: a phone's other side follows, and its
+    /// density, so that the phone shows as much as it did.
+    unsafe fn side_typed(&self, field: Id) {
+        unsafe {
+            let Some(phone) = self.phone().filter(|_| field == self.width || field == self.height) else { return };
+            let width = field == self.width;
+            if let Some(n) = other_side(phone, &rust_str(msg0(field, sel("stringValue"))), width) {
+                msg_id(if width { self.height } else { self.width }, sel("setStringValue:"), ns_str(&n.to_string()));
+                if let Ok(w) = rust_str(msg0(self.width, sel("stringValue"))).trim().parse() {
+                    msg_id(self.dpi, sel("setStringValue:"), ns_str(&phone.density_at(w).to_string()));
+                }
+            }
+        }
+    }
+
+    /// After the size or density changed: the model it is, if any, and its size in dp. A
+    /// phone stays that phone, whatever its screen's size, until another is chosen.
     unsafe fn screen_changed(&self) {
         unsafe {
             let raw = self.read();
-            let d = (|| Display::new(raw.width.trim().parse().ok()?, raw.height.trim().parse().ok()?, raw.dpi.trim().parse().ok()?).ok())();
-            let preset = d.and_then(|d| Display::PRESETS.iter().position(|p| p.2 == d)).unwrap_or(Display::PRESETS.len());
-            msg_i64(self.preset, sel("selectItemAtIndex:"), preset as i64);
+            let d = raw.display();
+            if self.phone().is_none() {
+                self.choose_model(d.and_then(|d| model_of(&models(), d, raw.frame)));
+            }
             let text = match d {
                 Some(d) => format!("{} × {} dp", d.dp().0, d.dp().1),
                 None => "not a screen Android can have".to_string(),
@@ -1250,23 +1378,40 @@ fn form_rows<R>(f: impl FnOnce(&SettingsRows) -> R) -> Option<R> {
     FORM.with(|form| form.borrow().as_ref().map(|form| f(&form.settings)))
 }
 
-/// A preset chosen: its size and density in the fields.
-extern "C" fn preset_chosen(_this: Id, _cmd: Id, _sender: Id) {
-    let Some((preset, width, height, dpi)) = form_rows(|r| (r.preset, r.width, r.height, r.dpi)) else { return };
+/// Device no longer says a phone: its frame goes, but a choice of none stays.
+fn leave_phone(r: &SettingsRows) {
+    if matches!(r.frame.get(), Some(FrameChoice::Phone(_))) {
+        r.frame.set(None);
+    }
+}
+
+/// A model chosen: its size and density in the fields, and its frame the device's.
+extern "C" fn model_chosen(_this: Id, _cmd: Id, _sender: Id) {
+    let Some(rows) = form_rows(SettingsRowsIds::of) else { return };
     let advanced = FORM.with(|f| f.borrow().as_ref().is_some_and(|f| f.advanced));
     unsafe {
-        let i = msg_i64_ret(preset, sel("indexOfSelectedItem")).max(0) as usize;
-        match Display::PRESETS.get(i) {
-            Some((_, _, d)) => {
-                msg_id(width, sel("setStringValue:"), ns_str(&d.width.to_string()));
-                msg_id(height, sel("setStringValue:"), ns_str(&d.height.to_string()));
-                msg_id(dpi, sel("setStringValue:"), ns_str(&d.dpi.to_string()));
+        let r = &rows.0;
+        match r.model_chosen() {
+            Some(m) => {
+                msg_id(r.width, sel("setStringValue:"), ns_str(&m.display.width.to_string()));
+                msg_id(r.height, sel("setStringValue:"), ns_str(&m.display.height.to_string()));
+                msg_id(r.dpi, sel("setStringValue:"), ns_str(&m.display.dpi.to_string()));
+                match m.phone {
+                    Some(f) => r.frame.set(Some(FrameChoice::Phone(f))),
+                    None => leave_phone(r),
+                }
             }
             // Custom: its size and density are under Advanced Settings, and it stays
-            // chosen until a size typed is a preset's (screen_changed would choose the
-            // preset the fields still hold).
-            None if !advanced => return toggle_advanced(),
-            None => return,
+            // chosen until a size typed is a model's (screen_changed would choose the
+            // model the fields still hold). It can have any shape, so it leaves the frame
+            // of the phone chosen before.
+            None => {
+                leave_phone(r);
+                if !advanced {
+                    toggle_advanced();
+                }
+                return;
+            }
         }
     }
     screen_changed();
@@ -1313,10 +1458,12 @@ fn ram_shown(mb: u64) -> String {
 /// Location is shown always, so not said here.
 fn advanced_summary(raw: &Raw) -> String {
     let mut parts = Vec::new();
-    let screen = (|| Display::new(raw.width.trim().parse().ok()?, raw.height.trim().parse().ok()?, raw.dpi.trim().parse().ok()?).ok())();
-    // A preset's screen shows in Device; one chosen as Custom, though it is a preset's
-    // size, is said here, as Device says only Custom.
-    if let Some(d) = screen.filter(|d| raw.custom || d.preset().is_none()) {
+    // A model's screen shows in Device; one chosen as Custom, though it is a model's
+    // size, is said here, as Device says only Custom, and so is a phone's of another size
+    // than its own.
+    let models = models();
+    let shown = |d: Display| model_of(&models, d, raw.frame).is_some_and(|i| models[i].display == d);
+    if let Some(d) = raw.display().filter(|d| raw.custom || !shown(*d)) {
         parts.push(format!("{} × {} at {} dpi", d.width, d.height, d.dpi));
     }
     if raw.ram_mb != RAM_DEFAULT {
@@ -1341,7 +1488,10 @@ fn screen_changed() {
 }
 
 /// A size or density typed (NSControlTextDidChangeNotification).
-extern "C" fn screen_typed(_this: Id, _cmd: Id, _note: Id) {
+extern "C" fn screen_typed(_this: Id, _cmd: Id, note: Id) {
+    if let Some(rows) = form_rows(SettingsRowsIds::of) {
+        unsafe { rows.with(|r| r.side_typed(msg0(note, sel("object")))) };
+    }
     screen_changed();
 }
 
@@ -1375,7 +1525,14 @@ struct SettingsRowsIds(SettingsRows);
 
 impl SettingsRowsIds {
     fn of(r: &SettingsRows) -> SettingsRowsIds {
-        SettingsRowsIds(SettingsRows { ram_choices: r.ram_choices.clone(), place_items: r.place_items.clone(), mine: r.mine.clone(), ..*r })
+        SettingsRowsIds(SettingsRows {
+            model_items: r.model_items.clone(),
+            frame: r.frame.clone(),
+            ram_choices: r.ram_choices.clone(),
+            place_items: r.place_items.clone(),
+            mine: r.mine.clone(),
+            ..*r
+        })
     }
 
     unsafe fn with(&self, f: impl FnOnce(&SettingsRows)) {
@@ -1710,6 +1867,7 @@ unsafe fn pin_const(a: Id, anchor: &str, c: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::frames::Look;
 
     fn image(sdk: &std::path::Path, level: &str, tag: &str, release: &str) -> Image {
         let dir = sdk.join("system-images").join(level).join(tag).join(sdk::host_abi());
@@ -1745,8 +1903,33 @@ mod tests {
             network: Some(false),
             time_zone: Some("Asia/Kolkata".into()),
             location: Some(Source::Point { lat: 12.9716, lon: 77.5946 }),
+            frame: Some(FrameChoice::None),
+            punch_hole: Some(false),
+            size: Some(crate::gpu::frames::Size::Pixel),
             others: vec!["future=yes".into()],
         };
+        // A phone's own screen, with nothing said of a frame, as before there were any: that
+        // phone, whose shape a size typed keeps. Its frame is only saved once it's needed.
+        let nine = Settings { display: Some(Display::new(1080, 2424, 420).unwrap()), ..Settings::default() };
+        let raw = Raw::from_settings(&nine);
+        assert_eq!((raw.phone, raw.frame, raw.custom), (true, FrameChoice::parse("pixel-9").ok(), false));
+        assert_eq!(raw.to_settings(&nine).unwrap(), nine);
+        let large = Raw { width: "1200".into(), height: "2694".into(), ..raw };
+        assert_eq!(large.to_settings(&nine).unwrap().frame, FrameChoice::parse("pixel-9").ok());
+        // Bare, it stays bare, and a phone with a preset's size stays that phone.
+        for frame in ["none", "pixel-9", "pixel-10"] {
+            let s = Settings { frame: FrameChoice::parse(frame).ok(), ..nine.clone() };
+            let raw = Raw::from_settings(&s);
+            assert_eq!((raw.phone, raw.to_settings(&s).unwrap()), (frame.starts_with("pixel"), s), "{frame}");
+        }
+        // In another phone's frame it is that phone, with the part of the screen it has, and
+        // unchanged if nothing is typed: Store::edit compares it with itself.
+        let s = Settings { frame: FrameChoice::parse("galaxy-s26").ok(), ..nine.clone() };
+        let raw = Raw::from_settings(&s);
+        assert_eq!((raw.phone, raw.custom, raw.width.as_str(), raw.height.as_str()), (true, false, "1080", "2340"));
+        assert_eq!((raw.frame, raw.to_settings(&s).unwrap().display), (s.frame, Display::new(1080, 2340, 420).ok()));
+        let eight = Raw { frame: FrameChoice::parse("pixel-8").ok(), phone: true, ..none };
+        assert_eq!(eight.to_settings(&Settings::default()).unwrap().frame, FrameChoice::parse("pixel-8").ok());
         let raw = Raw::from_settings(&all);
         assert_eq!(raw.place, Place::Custom);
         assert_eq!(raw.to_settings(&all).unwrap(), all);
@@ -1762,16 +1945,62 @@ mod tests {
         assert!(typo.to_settings(&all).is_err(), "not the Mac's: a zone, and none");
     }
 
+    /// A phone chosen with Device has its screen and its frame, and is the one Device says
+    /// when the form opens again.
+    #[test]
+    fn a_phone_is_its_screen_and_its_frame() {
+        let models = models();
+        for (i, m) in models.iter().enumerate() {
+            let frame = m.phone.map(FrameChoice::Phone);
+            assert_eq!(model_of(&models, m.display, frame).map(|i| models[i].name), Some(m.name));
+            let look = Look::new(frame.as_ref(), true, m.display);
+            if let Some(f) = m.phone {
+                assert_eq!(look.frame.map(|f| f.id), Some(f.id), "{}", m.name);
+            } else {
+                assert_eq!(frame, None, "{}: the usual one", m.name);
+            }
+            // A device without a frame is still that model, or another of its screen.
+            assert_eq!(model_of(&models, m.display, Some(FrameChoice::None)).map(|i| models[i].display), Some(m.display));
+            assert!(i < models.len());
+        }
+        assert_eq!(model_of(&models, Display { width: 1234, height: 2468, dpi: 420 }, None), None);
+        // A phone of more pixels is that phone, in its shape: the side not typed follows.
+        for f in FRAMES {
+            let d = f.display;
+            assert_eq!((other_side(f, &d.width.to_string(), true), other_side(f, &d.height.to_string(), false)), (Some(d.height), Some(d.width)), "{}", f.id);
+            let large = Display { width: 1200, height: other_side(f, " 1200 ", true).unwrap(), dpi: 420 };
+            assert_eq!(model_of(&models, large, Some(FrameChoice::Phone(f))).map(|i| models[i].name), Some(f.name));
+            assert_eq!(model_of(&models, large, None), None);
+            assert_eq!((other_side(f, "", true), other_side(f, "12x", true), other_side(f, "99999999", false)), (None, None, None));
+        }
+        // In another phone's frame, a size is still that size, but a phone not that phone.
+        let s26 = FrameChoice::parse("galaxy-s26").ok();
+        let of = |display, frame| model_of(&models, display, frame).map(|i| models[i].name);
+        assert_eq!(of(Display::DEFAULT, s26), Some("Medium Phone"));
+        let nine = Display { width: 1080, height: 2424, dpi: 420 };
+        assert_eq!((of(nine, None), of(nine, Some(FrameChoice::None)), of(nine, s26)), (Some("Pixel 9"), Some("Pixel 9"), None));
+        // Lines between the sizes, each maker's phones and Custom, and nowhere else.
+        let items = model_items(&models);
+        let makers = FRAMES.iter().map(|f| f.maker).collect::<std::collections::BTreeSet<_>>().len();
+        assert_eq!(items.iter().filter(|i| i.is_none()).count(), makers + 1);
+        assert_eq!(items.last(), Some(&Some(models.len())));
+        assert!(items.windows(2).all(|w| w[0].is_some() || w[1].is_some()));
+    }
+
     #[test]
     fn closed_advanced_settings_say_what_isnt_the_default() {
         let defaults = Raw::from_settings(&Settings::default());
         assert_eq!(advanced_summary(&defaults), "(defaults)");
-        // A preset screen shows in Device, so isn't repeated.
+        // A model's screen shows in Device, so isn't repeated.
         let tablet = Raw { width: "2560".into(), height: "1600".into(), dpi: "320".into(), ..defaults.clone() };
         assert_eq!(advanced_summary(&tablet), "(defaults)");
-        // Custom, though a preset's size: said, as Device says only Custom.
+        // Custom, though a model's size: said, as Device says only Custom.
         let custom = Raw { width: "1080".into(), height: "2424".into(), dpi: "420".into(), custom: true, ..defaults.clone() };
         assert_eq!(advanced_summary(&custom), "(1080 × 2424 at 420 dpi)");
+        // A phone of another size than its own, though another phone's: said, as Device
+        // says the phone's own.
+        let s25 = Raw { frame: FrameChoice::parse("galaxy-s25").ok(), width: "1440".into(), height: "3120".into(), dpi: "600".into(), ..defaults.clone() };
+        assert_eq!(advanced_summary(&s25), "(1440 × 3120 at 600 dpi)");
         let changed = Raw {
             width: "1440".into(),
             height: "3120".into(),

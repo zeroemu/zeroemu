@@ -163,8 +163,19 @@ A shell am start -n com.google.android.apps.maps/com.google.android.maps.MapsAct
 check "and Android's GPS reports it" settle 60 gps_at 40.758000,-73.985500
 sed 's/^location=.*/location=shibuya-crossing/' "$ini" > "$ini.new" && mv "$ini.new" "$ini"
 check "a location saved in device.ini while it runs moves it at once" settle 15 gps_at 35.659500,139.700500
+# A frame chosen in the window: the device has it the next time, with that phone's shape,
+# which Android remembers in /data and must forget when all of the screen is used again.
+saved_frame() { grep -qx "frame=$1" "$ini"; }
+uses() { [ "$(A shell wm size | tr -d '\r' | sed -n 's/^Override size: //p')" = "$1" ]; }
+send menu "Device/Frame/Galaxy S25"
+check "Device > Frame saves the phone chosen in device.ini" settle 10 saved_frame galaxy-s25
+check "and Android has its shape" settle 15 uses 1080x2340
+halt "$devices/$A_ID/data.img"
+boot "Phone A" --frame none
+check "started without a frame, it has all of its screen" settle 15 uses ""
 halt "$devices/$A_ID/data.img"
 boot "Phone A"
+check "started with the frame saved, the phone's shape" settle 15 uses 1080x2340
 check "it starts at the location saved last" grep -q "location Shibuya Crossing, Tokyo" "$log"
 halt "$devices/$A_ID/data.img"
 

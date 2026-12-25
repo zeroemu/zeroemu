@@ -28,8 +28,10 @@ struct NSRect {
     size: NSSize,
 }
 
+mod frame;
 pub mod list;
 mod location_menu;
+mod size;
 
 static APP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// The window's title: the device's name, for the Window menu and Mission Control.
@@ -225,15 +227,16 @@ unsafe fn register_in_background() {
     }
 }
 
-/// How big the first window's content is, in points, for a device screen of `display`
-/// on a Mac screen with `room` points to spare (width, height) at `dpr` pixels a
-/// point: the device's shape, as large as fits, but with no more than one of the Mac
+/// How big the first window's content is, in points, for a device whose screen is
+/// `display` and which is `shape` pixels of that large with its frame, on a Mac screen
+/// with `room` points to spare (width, height) at `dpr` pixels a point, unless it has a
+/// size of its own (size.rs): as large as fits, but with no more than one of the Mac
 /// screen's pixels to each of the device's, as more only blurs the picture. Except
 /// that one of Android's dp is never shown smaller than a point, the unit Mac apps
 /// are drawn in, as Android's text gets hard to read below that: for a device of low
 /// density on a Retina screen, that wins over sharpness, but never over fitting.
-fn first_size(display: super::Display, room: (f64, f64), dpr: f64) -> (f64, f64) {
-    let (w, h) = (display.width as f64, display.height as f64);
+fn first_size(display: super::Display, shape: (f64, f64), room: (f64, f64), dpr: f64) -> (f64, f64) {
+    let (w, h) = shape;
     let fits = (room.0 / w).min(room.1 / h);
     let sharp = 1.0 / dpr.max(1.0);
     // Points to a pixel when a dp (dpi / 160 pixels) is a point.
@@ -271,7 +274,7 @@ pub fn open(display: super::Display) -> Result<(), String> {
         }
         let first = NSRect { origin: NSPoint { x: 0.0, y: 0.0 }, size: NSSize { width: fb_w as f64 / 4.0, height: fb_h as f64 / 4.0 } };
         // titled | closable | miniaturizable | resizable, buffered, don't defer.
-        let window = msg_init_window(msg0(cls("NSWindow"), sel("alloc")), sel("initWithContentRect:styleMask:backing:defer:"), first, 15, 2, 0);
+        let window = msg_init_window(msg0(window_class(), sel("alloc")), sel("initWithContentRect:styleMask:backing:defer:"), first, 15, 2, 0);
         if window.is_null() {
             return Err("NSWindow init failed".into());
         }
@@ -285,13 +288,19 @@ pub fn open(display: super::Display) -> Result<(), String> {
         // height they take: measured, as adding the toolbar doesn't keep the content's.
         let chrome = msg_rect(window, sel("frame")).size.height - msg_rect(msg0(window, sel("contentView")), sel("bounds")).size.height;
         let room = ((vis.size.width - 48.0).max(320.0), (vis.size.height - chrome - 16.0).max(320.0));
-        let (win_w, win_h) = first_size(display, room, dpr);
+        SHOWN_SIZE.store((fb_w as u64) << 32 | fb_h as u64, Ordering::Relaxed);
+        *DISPLAY.lock().unwrap_or_else(|p| p.into_inner()) = Some(display);
+        let shape = frame::shape();
+        let (win_w, win_h) = size::at_first(window, &shape).unwrap_or_else(|| first_size(display, shape.size, room, dpr));
         msg_size(window, sel("setContentSize:"), NSSize { width: win_w, height: win_h });
-        keep_shape(window, super::controls::shown_size((fb_w, fb_h), super::controls::turns()));
-        // For Zoom's size (windowWillUseStandardFrame:defaultFrame:), and to turn the
-        // window as it leaves full screen (windowDidExitFullScreen:).
+        keep_shape(window, &shape);
+        *SHAPED.lock().unwrap_or_else(|p| p.into_inner()) = Some((frames::look().frame.map(|f| f.id), shape));
+        frame::dress(window);
+        // For Zoom's size (windowWillUseStandardFrame:defaultFrame:), and to dress the
+        // window for full screen and turn it as it leaves (windowDidExitFullScreen:).
         msg_id(window, sel("setDelegate:"), controls_object());
         msg_void(window, sel("center"));
+        size::on_screen_from_top(window, vis);
         set_up_menus(app);
         if background() {
             // Behind everything, and the app never asks to be active: the user's
@@ -322,8 +331,8 @@ pub fn open(display: super::Display) -> Result<(), String> {
             return Err("NSWindow contentView is null".into());
         }
         let number = msg_i64_ret(window, sel("windowNumber"));
-        SHOWN_SIZE.store((fb_w as u64) << 32 | fb_h as u64, Ordering::Relaxed);
         WINDOW.store(window, Ordering::Release);
+        relayout();
         if number > 0 {
             WINDOW_ID.store(number as u64, Ordering::Release);
         }
@@ -440,8 +449,8 @@ pub type FrameSource = Box<dyn Fn() -> Option<(u32, u32, u32, Vec<u8>)> + Send +
 
 /// The renderer drawing into the window itself, when it does.
 static RENDERER: std::sync::OnceLock<(Attach, FrameSource)> = std::sync::OnceLock::new();
-/// Where it was last put.
-static PLACED: Mutex<Option<Placement>> = Mutex::new(None);
+/// Where it, and the frame, were last put.
+static PLACED: Mutex<Option<LaidOut>> = Mutex::new(None);
 /// The renderer is drawing frames into the window, not leaving them to be read back.
 static DRAWING: AtomicBool = AtomicBool::new(false);
 
@@ -455,22 +464,6 @@ pub fn set_drawing(on: bool) {
 /// where the frame belongs and puts again whenever that changes (UI thread).
 pub fn attach_renderer(attach: Attach, source: FrameSource) {
     if RENDERER.set((attach, source)).is_ok() {
-        unsafe {
-            // Black around the frame when the window's shape isn't the display's.
-            let window = WINDOW.load(Ordering::Acquire);
-            if !window.is_null() {
-                let view = msg0(window, sel("contentView"));
-                msg_bool(view, sel("setWantsLayer:"), 1);
-                let layer = msg0(view, sel("layer"));
-                let black = CGColorCreateGenericGray(0.0, 1.0);
-                if !layer.is_null() && !black.is_null() {
-                    msg_id(layer, sel("setBackgroundColor:"), black);
-                }
-                if !black.is_null() {
-                    CFRelease(black);
-                }
-            }
-        }
         relayout();
     }
 }
@@ -495,10 +488,21 @@ pub fn set_shown_size(w: u32, h: u32) {
     SHOWN_SIZE.store((w as u64) << 32 | h as u64, Ordering::Relaxed);
 }
 
-/// Moves the renderer's view to where the frame now belongs, if that changed:
-/// the window was resized or went to a screen of another density (UI thread).
+/// What the window was last laid out for (relayout).
+#[derive(Clone, Copy, PartialEq)]
+struct LaidOut {
+    at: Placement,
+    scale: f64,
+    content: (f64, f64),
+    look: frames::Look,
+    /// Whether the renderer's view was put there, or there was none yet.
+    attached: bool,
+}
+
+/// Moves the renderer's view to where the picture now belongs, and the phone's frame
+/// around it, if that changed: the window was resized or went to a screen of another
+/// density, or the device was turned or given another frame (UI thread).
 fn relayout() {
-    let Some((attach, _)) = RENDERER.get() else { return };
     let window = WINDOW.load(Ordering::Acquire);
     if window.is_null() {
         return;
@@ -510,29 +514,29 @@ fn relayout() {
         }
         (msg_rect(view, sel("bounds")), msg_f64_ret(window, sel("backingScaleFactor")))
     };
-    let r = shown_rect(bounds);
-    let (w, h) = (r.w.floor().max(1.0), r.h.floor().max(1.0));
-    let p = Placement {
-        x: ((bounds.size.width - w) / 2.0).round() as i32,
-        y: ((bounds.size.height - h) / 2.0).round() as i32,
-        w: w as i32,
-        h: h as i32,
-        dpr: dpr.max(1.0) as f32,
-        turns: super::controls::turns(),
-    };
-    {
+    let l = layout(bounds);
+    let at = l.placement(dpr.max(1.0) as f32);
+    let renderer = RENDERER.get();
+    let now = LaidOut { at, scale: l.scale, content: (bounds.size.width, bounds.size.height), look: frames::look(), attached: renderer.is_some() };
+    let was = {
         let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
-        if *placed == Some(p) {
+        if *placed == Some(now) {
             return;
         }
-        *placed = Some(p);
+        placed.replace(now)
+    };
+    if let Some((attach, _)) = renderer
+        && was.is_none_or(|w| (w.at, w.content, w.attached) != (now.at, now.content, true))
+    {
+        attach(window, at);
+        unsafe { frame::keep_from_top(window, at) };
+        // Creating the renderer's view (the first time, or after it failed) orders the
+        // window front and makes it key.
+        if background() {
+            unsafe { msg_id(window, sel("orderBack:"), std::ptr::null_mut()) };
+        }
     }
-    attach(window, p);
-    // Creating the renderer's view (the first time, or after it failed) orders the
-    // window front and makes it key.
-    if background() {
-        unsafe { msg_id(window, sel("orderBack:"), std::ptr::null_mut()) };
-    }
+    unsafe { frame::lay_out(window, &l, at) };
 }
 
 /// Puts the newest frame into the window's layer (UI thread only).
@@ -564,10 +568,14 @@ fn show_frame() {
         drop(slot);
         let view = msg0(window, sel("contentView"));
         msg_bool(view, sel("setWantsLayer:"), 1);
-        let layer = msg0(view, sel("layer"));
+        let layer = frame::screen_layer().unwrap_or_else(|| msg0(view, sel("layer")));
         if !layer.is_null() && !img.is_null() {
+            // The layer in a frame isn't a view's own, and would fade from one to the next.
+            msg_void(cls("CATransaction"), sel("begin"));
+            msg_bool(cls("CATransaction"), sel("setDisableActions:"), 1);
             msg_id(layer, sel("setContents:"), img);
             msg_id(layer, sel("setContentsGravity:"), msg_cstr(cls("NSString"), sel("stringWithUTF8String:"), "resizeAspect"));
+            msg_void(cls("CATransaction"), sel("commit"));
             msg_void(cls("CATransaction"), sel("flush"));
         }
         if !img.is_null() {
@@ -800,7 +808,7 @@ unsafe fn forward_input(event: *mut c_void) -> bool {
                 let at = msg_point(event, sel("locationInWindow"));
                 let shown = shown_rect(msg_rect(msg0(window, sel("contentView")), sel("bounds")));
                 let (x, y) = shown.place(at);
-                let inside = (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y);
+                let inside = shown.has((x, y));
                 match ty {
                     LEFT_DOWN if inside => {
                         evdev::scroll_cancel(); // the slot's a finger's at a time
@@ -809,6 +817,8 @@ unsafe fn forward_input(event: *mut c_void) -> bool {
                     }
                     LEFT_DRAGGED if TOUCHING.load(Ordering::Relaxed) => evdev::touch(Touch::Move, x, y),
                     LEFT_UP if TOUCHING.swap(false, Ordering::Relaxed) => evdev::touch(Touch::Up, x, y),
+                    // By its body, the phone is moved, as Simulator's is by its bezel.
+                    LEFT_DOWN if frame::grabs(window, at) => msg_id(window, sel("performWindowDragWithEvent:"), event),
                     _ => {}
                 }
                 false // the window still handles its title bar and resizing
@@ -844,8 +854,9 @@ unsafe fn forward_input(event: *mut c_void) -> bool {
                     (dx * LINE, dy * LINE)
                 };
                 let (dx, dy) = super::controls::delta_to_panel(shown.turns, dx, dy);
-                if !TOUCHING.load(Ordering::Relaxed) && (0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y) {
-                    evdev::scroll(phase, x, y, dx, dy);
+                if !TOUCHING.load(Ordering::Relaxed) && shown.has((x, y)) {
+                    let (x, y) = shown.off_the_edges((x, y));
+                    evdev::scroll(phase, x, y, dx * shown.part.0, dy * shown.part.1);
                 }
                 true
             }
@@ -900,20 +911,38 @@ unsafe fn forward_input(event: *mut c_void) -> bool {
     }
 }
 
-/// Where the frame is in the window's content view: it keeps its shape (resizeAspect),
-/// whatever the window's, turned as the device is.
+/// Where the device's screen is in the window's content view: it keeps its shape
+/// (resizeAspect), whatever the window's, turned as the device is.
 struct ShownRect {
     x: f64,
     y: f64,
     w: f64,
     h: f64,
     turns: u8,
+    /// How much of the panel's width and height that is, in its middle (Frame::part).
+    part: (f64, f64),
 }
 
 impl ShownRect {
     /// A point in the view as a fraction of the panel, from its top left.
     fn place(&self, at: NSPoint) -> (f64, f64) {
-        super::controls::to_panel(self.turns, (at.x - self.x) / self.w, 1.0 - (at.y - self.y) / self.h)
+        let (x, y) = super::controls::to_panel(self.turns, (at.x - self.x) / self.w, 1.0 - (at.y - self.y) / self.h);
+        (0.5 + (x - 0.5) * self.part.0, 0.5 + (y - 0.5) * self.part.1)
+    }
+
+    /// Where a scroll's finger goes down for a pointer there: off the edges of the part of
+    /// the panel shown, as evdev::scroll keeps it off the panel's own.
+    fn off_the_edges(&self, (x, y): (f64, f64)) -> (f64, f64) {
+        let inset = |v: f64, part: f64| {
+            let most = (0.5 - crate::kernel::evdev::SCROLL_INSET) * part;
+            v.clamp(0.5 - most, 0.5 + most)
+        };
+        (inset(x, self.part.0), inset(y, self.part.1))
+    }
+
+    /// Whether that is on the screen.
+    fn has(&self, (x, y): (f64, f64)) -> bool {
+        (x - 0.5).abs() <= self.part.0 / 2.0 && (y - 0.5).abs() <= self.part.1 / 2.0
     }
 }
 
@@ -923,17 +952,75 @@ fn panel_size() -> (u32, u32) {
     ((size >> 32) as u32, size as u32)
 }
 
-fn shown_rect(bounds: NSRect) -> ShownRect {
+/// The device's screen, as `open` was given it.
+static DISPLAY: Mutex<Option<super::Display>> = Mutex::new(None);
+
+/// The device's screen, of as many pixels as the frame shown last.
+fn display() -> super::Display {
+    let (width, height) = panel_size();
+    let d = DISPLAY.lock().unwrap_or_else(|p| p.into_inner()).unwrap_or(super::Display::DEFAULT);
+    super::Display { width, height, ..d }
+}
+
+/// How much of a frame of w by h pixels the window shows, its middle (Look::part).
+pub fn part(w: u32, h: u32) -> (u32, u32) {
+    frames::look().part(super::Display { width: w, height: h, ..display() })
+}
+
+/// Where the device, with its frame, is in the content view: `shape` at `scale` points
+/// to one of the panel's pixels, from `left` and `top` points.
+struct Layout {
+    shape: Shape,
+    scale: f64,
+    left: f64,
+    top: f64,
+    turns: u8,
+}
+
+/// The layout for a content view of these bounds: in its middle, at the scale the
+/// window was sized for (size.rs), or else as large as fits.
+fn layout(bounds: NSRect) -> Layout {
     let (bw, bh) = (bounds.size.width, bounds.size.height);
-    let turns = super::controls::turns();
-    let (fw, fh) = super::controls::shown_size(panel_size(), turns);
-    let (fw, fh) = (fw as f64, fh as f64);
-    if fw == 0.0 || fh == 0.0 {
-        return ShownRect { x: 0.0, y: 0.0, w: bw, h: bh, turns };
+    let shape = frame::shape();
+    let (w, h) = (shape.size.0.max(1.0), shape.size.1.max(1.0));
+    let scale = size::exact((bw, bh), &shape).unwrap_or((bw / w).min(bh / h));
+    Layout { shape, scale, left: (bw - w * scale) / 2.0, top: (bh - h * scale) / 2.0, turns: super::controls::turns() }
+}
+
+impl Layout {
+    /// The screen, from the content view's top left, in points: (left, top, width,
+    /// height).
+    fn screen(&self) -> (f64, f64, f64, f64) {
+        let s = self.shape.screen;
+        (self.left + s.x * self.scale, self.top + s.y * self.scale, s.w * self.scale, s.h * self.scale)
     }
-    let scale = (bw / fw).min(bh / fh);
-    let (w, h) = (fw * scale, fh * scale);
-    ShownRect { x: (bw - w) / 2.0, y: (bh - h) / 2.0, w, h, turns }
+
+    /// How much of the panel the screen is, across and down as they are shown.
+    fn part(&self) -> (f64, f64) {
+        let (s, p) = (self.shape.screen, self.shape.panel);
+        (s.w / p.w.max(1.0), s.h / p.h.max(1.0))
+    }
+
+    /// The whole points that the renderer's view gets, for all of the panel. A size that
+    /// comes out whole but for a rounding error stays that: a pixel of the panel's to one
+    /// of the Mac's.
+    fn placement(&self, dpr: f32) -> Placement {
+        let p = self.shape.panel;
+        let (x, y, w, h) = (self.left + p.x * self.scale, self.top + p.y * self.scale, p.w * self.scale, p.h * self.scale);
+        let (vw, vh) = ((w + 1e-6).floor().max(1.0), (h + 1e-6).floor().max(1.0));
+        Placement { x: (x + (w - vw) / 2.0).round() as i32, y: (y + (h - vh) / 2.0).round() as i32, w: vw as i32, h: vh as i32, dpr, turns: self.turns }
+    }
+}
+
+fn shown_rect(bounds: NSRect) -> ShownRect {
+    let l = layout(bounds);
+    if panel_size().0 == 0 || panel_size().1 == 0 {
+        return ShownRect { x: 0.0, y: 0.0, w: bounds.size.width, h: bounds.size.height, turns: l.turns, part: (1.0, 1.0) };
+    }
+    let (x, y, w, h) = l.screen();
+    let (across, down) = l.part();
+    let part = if l.turns % 2 == 1 { (down, across) } else { (across, down) };
+    ShownRect { x, y: bounds.size.height - y - h, w, h, turns: l.turns, part }
 }
 
 static CLAIMED: Mutex<u128> = Mutex::new(0);
@@ -1004,6 +1091,7 @@ fn pump_once(wait_s: f64) {
 
 fn pump_once_in_pool(wait_s: f64) {
     show_frame();
+    size::follow_screen();
     relayout();
     let window = WINDOW.load(Ordering::Acquire);
     if !window.is_null() {
@@ -1052,11 +1140,12 @@ pub fn pump_for(secs: f64) {
 // ---- The toolbar and the menu bar ----
 
 use super::controls::{Action, Key, Shortcut};
+use super::frames::{self, Shape};
 
 /// The one object that zeroemu's toolbar items and menu items send their action to
 /// (the Location button's by its menu's items), that the toolbar asks for its items,
-/// that the window asks for Zoom's frame and tells it left full screen, and that the
-/// application asks before it quits. AppKit holds it weakly in each role, so it is
+/// that the window asks for Zoom's frame and tells of full screen, of a resize and of
+/// another screen, and that the application asks before it quits. AppKit holds it weakly in each role, so it is
 /// never let go.
 static CONTROLS: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 
@@ -1112,7 +1201,7 @@ fn controls_object() -> *mut c_void {
             return std::ptr::null_mut();
         }
         // Type encodings as the runtime has them for these selectors' protocols.
-        let methods: [(&str, *const c_void, &str); 8] = [
+        let methods: [(&str, *const c_void, &str); 15] = [
             ("deviceAction:", device_action as *const c_void, "v24@0:8@16"),
             ("validateMenuItem:", validate_menu_item as *const c_void, "B24@0:8@16"),
             ("toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:", toolbar_item as *const c_void, "@36@0:8@16@24B32"),
@@ -1120,7 +1209,14 @@ fn controls_object() -> *mut c_void {
             ("toolbarAllowedItemIdentifiers:", toolbar_allowed as *const c_void, "@24@0:8@16"),
             ("applicationShouldTerminate:", should_terminate as *const c_void, "Q24@0:8@16"),
             ("windowWillUseStandardFrame:defaultFrame:", standard_frame as *const c_void, "{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8@16{CGRect={CGPoint=dd}{CGSize=dd}}24"),
+            ("windowWillEnterFullScreen:", entering_full_screen as *const c_void, "v24@0:8@16"),
+            ("windowDidFailToEnterFullScreen:", left_full_screen as *const c_void, "v24@0:8@16"),
             ("windowDidExitFullScreen:", left_full_screen as *const c_void, "v24@0:8@16"),
+            ("windowDidResize:", resized as *const c_void, "v24@0:8@16"),
+            ("windowWillStartLiveResize:", size::resize_begins as *const c_void, "v24@0:8@16"),
+            ("windowDidEndLiveResize:", size::resize_ended as *const c_void, "v24@0:8@16"),
+            ("windowDidChangeScreen:", size::screen_changed as *const c_void, "v24@0:8@16"),
+            ("windowDidChangeBackingProperties:", size::screen_changed as *const c_void, "v24@0:8@16"),
         ];
         for (selector, imp, types) in methods {
             let types = CString::new(types).unwrap();
@@ -1142,6 +1238,8 @@ extern "C" fn device_action(_this: *mut c_void, _cmd: *mut c_void, sender: *mut 
         TAG_ABOUT => about(),
         TAG_LIST => show_list(),
         t if location_menu::is_tag(t) => location_menu::chosen(t),
+        t if frame::is_tag(t) => frame::chosen(t),
+        t if size::is_tag(t) => size::chosen(t),
         _ => {
             if let Some(a) = Action::from_tag(tag) {
                 super::controls::perform(a);
@@ -1151,11 +1249,18 @@ extern "C" fn device_action(_this: *mut c_void, _cmd: *mut c_void, sender: *mut 
 }
 
 /// Before a menu shows one of the items sent to the controls object: all of them can
-/// be chosen, and the Location menu's has a checkmark on the current one.
+/// be chosen, but for a frame that doesn't fit the screen and the sizes in full screen,
+/// and the Location, Frame and size items have a checkmark on the current one.
 extern "C" fn validate_menu_item(_this: *mut c_void, _cmd: *mut c_void, item: *mut c_void) -> bool {
     let tag = unsafe { msg_i64_ret(item, sel("tag")) };
     if location_menu::is_tag(tag) {
         unsafe { location_menu::validate(item, tag) };
+    }
+    if frame::is_tag(tag) {
+        return unsafe { frame::validate(item, tag) };
+    }
+    if size::is_tag(tag) {
+        return unsafe { size::validate(item, tag) };
     }
     true
 }
@@ -1499,13 +1604,12 @@ unsafe fn set_up_menus(app: *mut c_void) {
         }
         device.push(none);
         device.push(location_menu::item(me));
+        device.push(frame::item(me));
         submenu(bar, "Device", &device);
-        let window = submenu(bar, "Window", &[
-            menu_item("Minimize", "performMiniaturize:", "m", COMMAND_MASK, 0, none),
-            menu_item("Zoom", "performZoom:", "", 0, 0, none),
-            none,
-            menu_item("Bring All to Front", "arrangeInFront:", "", 0, 0, none),
-        ]);
+        let mut items = vec![menu_item("Minimize", "performMiniaturize:", "m", COMMAND_MASK, 0, none), menu_item("Zoom", "performZoom:", "", 0, 0, none), none];
+        items.extend(size::items(me));
+        items.extend([none, menu_item("Bring All to Front", "arrangeInFront:", "", 0, 0, none)]);
+        let window = submenu(bar, "Window", &items);
         let help = submenu(bar, "Help", &[
             menu_item("zeroemu Help", "deviceAction:", "", 0, TAG_HELP, me),
             menu_item("Known Gaps", "deviceAction:", "", 0, TAG_GAPS, me),
@@ -1536,6 +1640,23 @@ pub fn turned() {
     unsafe { dispatch_async_f(&raw const _dispatch_main_q, std::ptr::null_mut(), on_main) };
 }
 
+/// The device was given another frame, or its hole shown or not (frames::look): the
+/// window shows it so (any thread).
+pub fn look_changed() {
+    on_ui_thread(Box::new(|| {
+        let window = WINDOW.load(Ordering::Acquire);
+        if !window.is_null() {
+            unsafe {
+                frame::dress(window);
+                reshape(window);
+            }
+            // Frames read back go into another layer than before (frame::screen_layer).
+            FRAME_NEW.store(FRAME.lock().unwrap_or_else(|p| p.into_inner()).is_some(), Ordering::Release);
+            relayout();
+        }
+    }));
+}
+
 /// Points per device pixel the picture is meant to be shown at, as f64 bits (0 for not
 /// yet known): the window's when it is first turned, or after the user resized it.
 /// Turning keeps it where the screen has room, so that a window turned and turned
@@ -1544,90 +1665,227 @@ static PREFERRED_SCALE: AtomicU64 = AtomicU64::new(0);
 /// The content size the last turn gave the window.
 static RESHAPED: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 
-/// The window's content size for a picture now `shown` (device pixels) at `preferred`
+/// The frame the window was last shaped for, and that shape.
+static SHAPED: Mutex<Option<(Option<&'static str>, Shape)>> = Mutex::new(None);
+
+/// The window's content size for a device now `shape` (device pixels) at `preferred`
 /// points per pixel, or smaller to fit `room` (points).
-fn turned_size(shown: (u32, u32), preferred: f64, room: (f64, f64)) -> (f64, f64) {
-    let (w, h) = (shown.0.max(1) as f64, shown.1.max(1) as f64);
+fn turned_size(shape: (f64, f64), preferred: f64, room: (f64, f64)) -> (f64, f64) {
+    let (w, h) = (shape.0.max(1.0), shape.1.max(1.0));
     let scale = preferred.min(room.0 / w).min(room.1 / h);
     ((w * scale).floor().max(1.0), (h * scale).floor().max(1.0))
 }
 
-/// Gives the window the turned panel's shape, about the same middle, and on its
-/// screen: at the scale its picture is drawn at, or, while the window is still the size
-/// the last turn gave it, at PREFERRED_SCALE, so that a window the screen made smaller
-/// grows back; smaller still if the screen has no room. A window already that shape, or
-/// full screen, stays. The shape is the panel's own turned, so a tablet's window, wide
-/// to begin with, goes tall on its side.
-unsafe fn reshape(window: *mut c_void) {
-    const FULL_SCREEN: i64 = 1 << 14;
+/// The screen `window` is on, and its visible frame. A minimized window has no screen:
+/// the main screen, then, or none at all.
+unsafe fn screen_of(window: *mut c_void) -> Option<(*mut c_void, NSRect)> {
     unsafe {
-        let shown = super::controls::shown_size(panel_size(), super::controls::turns());
-        // Full screen too, for the window it leaves full screen as, which this then
-        // turns (left_full_screen).
-        keep_shape(window, shown);
-        if msg_i64_ret(window, sel("styleMask")) & FULL_SCREEN != 0 {
-            return;
-        }
-        let frame = msg_rect(window, sel("frame"));
-        let content = msg_rect_rect(window, sel("contentRectForFrameRect:"), frame);
-        let (cw, ch) = (content.size.width, content.size.height);
-        if !super::controls::other_way_round((cw, ch), shown) {
-            return;
-        }
-        let chrome = frame.size.height - ch;
-        // A minimized window has no screen: the main screen, then, or none at all.
         let mut screen = msg0(window, sel("screen"));
         if screen.is_null() {
             screen = msg0(cls("NSScreen"), sel("mainScreen"));
         }
-        let vis = (!screen.is_null()).then(|| msg_rect(screen, sel("visibleFrame")));
-        // The scale to keep: the window's now, unless it is still the size the last turn
-        // gave it, when the screen may have forced it smaller than the one before.
-        // The scale the picture is drawn at now, before the turn (letterboxed, so the
-        // smaller of the two): `shown` is after it, so the other way round.
-        let now = (cw / shown.1.max(1) as f64).min(ch / shown.0.max(1) as f64);
-        let last = *RESHAPED.lock().unwrap_or_else(|p| p.into_inner());
-        let untouched = last.is_some_and(|(w, h)| (w - cw).abs() < 1.5 && (h - ch).abs() < 1.5);
-        let kept = f64::from_bits(PREFERRED_SCALE.load(Ordering::Relaxed));
-        let preferred = if untouched && kept > 0.0 { kept } else { now };
-        PREFERRED_SCALE.store(preferred.to_bits(), Ordering::Relaxed);
-        let room = vis.map_or((f64::MAX, f64::MAX), |v| (v.size.width - 16.0, v.size.height - chrome - 16.0));
-        let (w, h) = turned_size(shown, preferred, room);
-        *RESHAPED.lock().unwrap_or_else(|p| p.into_inner()) = Some((w, h));
+        (!screen.is_null()).then(|| (screen, msg_rect(screen, sel("visibleFrame"))))
+    }
+}
+
+/// How much taller the window is than its content: the title bar and toolbar.
+unsafe fn chrome_height(window: *mut c_void) -> f64 {
+    unsafe {
+        let frame = msg_rect(window, sel("frame"));
+        frame.size.height - msg_rect_rect(window, sel("contentRectForFrameRect:"), frame).size.height
+    }
+}
+
+/// Gives the window a content of this size, about the same middle, and on its screen:
+/// all of it if there is room, else from the title bar down and the left edge on.
+unsafe fn set_content_size(window: *mut c_void, (w, h): (f64, f64)) {
+    unsafe {
+        let frame = msg_rect(window, sel("frame"));
         let mut r = msg_rect_rect(window, sel("frameRectForContentRect:"), NSRect { origin: NSPoint { x: 0.0, y: 0.0 }, size: NSSize { width: w, height: h } });
         r.origin.x = frame.origin.x + (frame.size.width - r.size.width) / 2.0;
         r.origin.y = frame.origin.y + (frame.size.height - r.size.height) / 2.0;
-        if let Some(v) = vis {
-            r.origin.x = r.origin.x.min(v.origin.x + v.size.width - r.size.width).max(v.origin.x);
-            r.origin.y = r.origin.y.min(v.origin.y + v.size.height - r.size.height).max(v.origin.y);
+        if let Some((_, v)) = screen_of(window) {
+            r.origin = kept_on(v, r);
         }
         let set: unsafe extern "C" fn(*mut c_void, *mut c_void, NSRect, i8) = std::mem::transmute(objc_msgSend as *const ());
         set(window, sel("setFrame:display:"), r, 1);
     }
 }
 
-/// Keeps the window's content the shape of the picture, `shown` (device pixels, as
-/// turned), while the user drags its edges (contentAspectRatio), so that a resized
-/// window has no bars beside the picture. Full screen, the window is the Mac screen's
-/// shape, and the picture has bars beside it (shown_rect).
-unsafe fn keep_shape(window: *mut c_void, shown: (u32, u32)) {
-    let ratio = NSSize { width: shown.0.max(1) as f64, height: shown.1.max(1) as f64 };
+/// Where a window of frame `r` goes to be on `vis`, a screen's visible frame: where it
+/// is, moved no more than it must, with its top left there if not all of it can be.
+fn kept_on(vis: NSRect, r: NSRect) -> NSPoint {
+    let x = r.origin.x.min(vis.origin.x + vis.size.width - r.size.width).max(vis.origin.x);
+    // Up is more: the top edge last, as it must be there.
+    let y = r.origin.y.max(vis.origin.y).min(vis.origin.y + vis.size.height - r.size.height);
+    NSPoint { x, y }
+}
+
+/// Gives the window the device's shape now that it was turned, or got another frame:
+/// about the same middle, and on its screen: at the size chosen for it, if it still has
+/// that (size.rs), else at the scale its picture is drawn at, or, while the window is
+/// still the size this last gave it, at PREFERRED_SCALE, so that a window the screen made
+/// smaller grows back; smaller still if the screen has no room. A window that is that
+/// shape already, or full screen, stays. The shape is the panel's own turned, so a
+/// tablet's window, wide to begin with, goes tall on its side.
+unsafe fn reshape(window: *mut c_void) {
+    unsafe {
+        let shape = frame::shape();
+        let framed = frame::framed().map(|f| f.id);
+        // Full screen too, for the window it leaves full screen as, which this then
+        // turns (left_full_screen).
+        keep_shape(window, &shape);
+        if full_screen() {
+            return;
+        }
+        let content = msg_rect_rect(window, sel("contentRectForFrameRect:"), msg_rect(window, sel("frame")));
+        let (cw, ch) = (content.size.width, content.size.height);
+        // The shape its picture is drawn in from now on, also in a window that stays as it is.
+        let (was_framed, was) = SHAPED.lock().unwrap_or_else(|p| p.into_inner()).replace((framed, shape)).unwrap_or((framed, shape));
+        let whole = |s: Shape| (s.size.0 as u32, s.size.1 as u32);
+        if was_framed == framed && !super::controls::other_way_round((cw, ch), whole(shape)) {
+            return;
+        }
+        if let Some(size) = size::now((cw, ch)) {
+            size::apply(window, size);
+            return;
+        }
+        // The scale to keep: the window's now, unless it is still the size this last gave
+        // it, when the screen may have forced it smaller than the one before. The scale
+        // the picture is drawn at now, in the shape it had (the smaller of the two, as
+        // it is all in the window).
+        let now = (cw / was.size.0.max(1.0)).min(ch / was.size.1.max(1.0));
+        let last = *RESHAPED.lock().unwrap_or_else(|p| p.into_inner());
+        let untouched = last.is_some_and(|(w, h)| (w - cw).abs() < 1.5 && (h - ch).abs() < 1.5);
+        let kept = f64::from_bits(PREFERRED_SCALE.load(Ordering::Relaxed));
+        let preferred = if untouched && kept > 0.0 { kept } else { now };
+        PREFERRED_SCALE.store(preferred.to_bits(), Ordering::Relaxed);
+        let room = screen_of(window).map_or((f64::MAX, f64::MAX), |(_, v)| (v.size.width - 16.0, v.size.height - chrome_height(window) - 16.0));
+        let (w, h) = turned_size(shape.size, preferred, room);
+        *RESHAPED.lock().unwrap_or_else(|p| p.into_inner()) = Some((w, h));
+        set_content_size(window, (w, h));
+    }
+}
+
+/// Keeps the window's content the shape of the device, `shape`, while the user drags its
+/// edges (contentAspectRatio), so that a resized window has no bars beside the picture.
+/// Full screen, the window is the Mac screen's shape, and there are bars beside it
+/// (layout).
+unsafe fn keep_shape(window: *mut c_void, shape: &Shape) {
+    let ratio = NSSize { width: shape.size.0.max(1.0), height: shape.size.1.max(1.0) };
     unsafe { msg_size(window, sel("setContentAspectRatio:"), ratio) };
 }
 
-/// The window left full screen, as it was when it entered: if the device turned
-/// meanwhile, the window turns now, as reshape skips a full-screen window.
-extern "C" fn left_full_screen(_this: *mut c_void, _cmd: *mut c_void, _note: *mut c_void) {
+/// Whether the window is full screen, or on its way there or back.
+static FULL_SCREEN: AtomicBool = AtomicBool::new(false);
+
+fn full_screen() -> bool {
+    FULL_SCREEN.load(Ordering::Relaxed)
+}
+
+extern "C" fn entering_full_screen(_this: *mut c_void, _cmd: *mut c_void, _note: *mut c_void) {
+    FULL_SCREEN.store(true, Ordering::Relaxed);
     let window = WINDOW.load(Ordering::Acquire);
     if !window.is_null() {
-        unsafe { reshape(window) };
+        unsafe { frame::dress(window) };
+    }
+}
+
+/// The window left full screen, as it was when it entered: if the device turned or got
+/// another frame meanwhile, the window changes now, as reshape skips a full-screen
+/// window.
+extern "C" fn left_full_screen(_this: *mut c_void, _cmd: *mut c_void, _note: *mut c_void) {
+    FULL_SCREEN.store(false, Ordering::Relaxed);
+    let window = WINDOW.load(Ordering::Acquire);
+    if !window.is_null() {
+        unsafe {
+            frame::dress(window);
+            reshape(window);
+        }
         relayout();
+    }
+}
+
+/// The window's size changed: the picture and the frame follow its edge as it is
+/// dragged, also while Android draws nothing (run_ui_job).
+extern "C" fn resized(_this: *mut c_void, _cmd: *mut c_void, _note: *mut c_void) {
+    relayout();
+}
+
+/// The device's window's class: an NSWindow that may be larger than its screen, at the
+/// sizes that are (size.rs), where AppKit makes any other smaller, to fit; and that
+/// keeps its content's size when its toolbar is hidden or shown.
+fn window_class() -> *mut c_void {
+    #[repr(C)]
+    struct Super {
+        this: *mut c_void,
+        class: *mut c_void,
+    }
+    unsafe extern "C" {
+        fn objc_msgSendSuper();
+    }
+    extern "C" fn toggle_toolbar(this: *mut c_void, _cmd: *mut c_void, sender: *mut c_void) {
+        unsafe {
+            let content = || msg_rect_rect(this, sel("contentRectForFrameRect:"), msg_rect(this, sel("frame")));
+            let was = content();
+            let (width, height) = (was.size.width, was.size.height);
+            let size = size::now((width, height));
+            let f: unsafe extern "C" fn(*const Super, *mut c_void, *mut c_void) = std::mem::transmute(objc_msgSendSuper as *const ());
+            f(&Super { this, class: cls("NSWindow") }, sel("toggleToolbarShown:"), sender);
+            if full_screen() {
+                return;
+            }
+            match size {
+                // Worked out again: there is more room or less for Fit Screen.
+                Some(size) => size::apply(this, size),
+                None => set_content_size(this, (width, height)),
+            }
+            // The device stays where it was, if there is room for the title bar above it.
+            let (now, mut r) = (content(), msg_rect(this, sel("frame")));
+            r.origin.x += was.origin.x + width / 2.0 - now.origin.x - now.size.width / 2.0;
+            r.origin.y += was.origin.y + height - now.origin.y - now.size.height;
+            if let Some((_, vis)) = screen_of(this) {
+                let to: unsafe extern "C" fn(*mut c_void, *mut c_void, NSPoint) = std::mem::transmute(objc_msgSend as *const ());
+                to(this, sel("setFrameOrigin:"), kept_on(vis, r));
+            }
+        }
+        relayout();
+    }
+    extern "C" fn constrained(this: *mut c_void, _cmd: *mut c_void, frame: NSRect, screen: *mut c_void) -> NSRect {
+        unsafe {
+            let content = msg_rect_rect(this, sel("contentRectForFrameRect:"), frame);
+            if size::now((content.size.width, content.size.height)).is_some() {
+                // The title bar stays below the menu bar. AppKit asks without a screen
+                // too, first of all, and makes the window smaller then as well.
+                let vis = if screen.is_null() { screen_of(this).map(|(_, vis)| vis) } else { Some(msg_rect(screen, sel("visibleFrame"))) };
+                let top = vis.map_or(f64::MAX, |v| v.origin.y + v.size.height - frame.size.height);
+                return NSRect { origin: NSPoint { x: frame.origin.x, y: frame.origin.y.min(top) }, size: frame.size };
+            }
+            let f: unsafe extern "C" fn(*const Super, *mut c_void, NSRect, *mut c_void) -> NSRect = std::mem::transmute(objc_msgSendSuper as *const ());
+            f(&Super { this, class: cls("NSWindow") }, sel("constrainFrameRect:toScreen:"), frame, screen)
+        }
+    }
+    let have = cls("ZeroemuWindow");
+    if !have.is_null() {
+        return have;
+    }
+    unsafe {
+        let name = CString::new("ZeroemuWindow").unwrap();
+        let class = objc_allocateClassPair(cls("NSWindow"), name.as_ptr(), 0);
+        if class.is_null() {
+            return cls("NSWindow");
+        }
+        let types = CString::new("{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48").unwrap();
+        class_addMethod(class, sel("constrainFrameRect:toScreen:"), constrained as *const c_void, types.as_ptr());
+        class_addMethod(class, sel("toggleToolbarShown:"), toggle_toolbar as *const c_void, c"v24@0:8@16".as_ptr());
+        objc_registerClassPair(class);
+        class
     }
 }
 
 /// Zoom's window (Window > Zoom, an Option-click on the green button, whose plain click
 /// is full screen, or a double click on the title bar if the Mac is set to zoom then): as
-/// tall as its screen has room for, in the picture's shape, and where it is across the
+/// tall as its screen has room for, in the device's shape, and where it is across the
 /// screen, kept on it. AppKit offers `room`, its screen's visible frame cut to the
 /// window's shape (keep_shape) but moved to the screen's left edge, which is where a
 /// zoomed window would jump to otherwise.
@@ -1635,9 +1893,8 @@ extern "C" fn standard_frame(_this: *mut c_void, _cmd: *mut c_void, window: *mut
     unsafe {
         let screen = msg0(window, sel("screen"));
         let vis = if screen.is_null() { room } else { msg_rect(screen, sel("visibleFrame")) };
-        let shown = super::controls::shown_size(panel_size(), super::controls::turns());
         let content = msg_rect_rect(window, sel("contentRectForFrameRect:"), vis);
-        let (w, h) = turned_size(shown, f64::INFINITY, (content.size.width, content.size.height));
+        let (w, h) = turned_size(frame::shape().size, f64::INFINITY, (content.size.width, content.size.height));
         let mut r = msg_rect_rect(window, sel("frameRectForContentRect:"), NSRect { origin: NSPoint { x: 0.0, y: 0.0 }, size: NSSize { width: w, height: h } });
         let now = msg_rect(window, sel("frame"));
         r.origin.x = (now.origin.x + (now.size.width - r.size.width) / 2.0).min(vis.origin.x + vis.size.width - r.size.width).max(vis.origin.x);
@@ -1839,6 +2096,36 @@ pub fn click_toolbar_item(name: &str) {
     }));
 }
 
+/// `window`: says on stderr what the window is like, in points from the top left of the
+/// Mac's main screen or of the window's content: a test checks the frames and sizes by it.
+pub fn report() {
+    on_ui_thread(Box::new(|| unsafe {
+        let window = WINDOW.load(Ordering::Acquire);
+        if window.is_null() {
+            return;
+        }
+        let content = msg_rect_rect(window, sel("contentRectForFrameRect:"), msg_rect(window, sel("frame")));
+        let main = msg_rect(msg_i64_id_ret(msg0(cls("NSScreen"), sel("screens")), sel("objectAtIndex:"), 0), sel("frame"));
+        let l = layout(msg_rect(msg0(window, sel("contentView")), sel("bounds")));
+        let (x, y, w, h) = l.screen();
+        let size = (content.size.width, content.size.height);
+        eprintln!(
+            "zeroemu: window {} content {}x{} at {},{} screen {w:.2}x{h:.2} at {x:.2},{y:.2} scale {:.5} dpr {} turns {} size {} frame {} hole {}",
+            window_id().unwrap_or(0),
+            size.0,
+            size.1,
+            content.origin.x,
+            main.size.height - content.origin.y - size.1,
+            l.scale,
+            msg_f64_ret(window, sel("backingScaleFactor")),
+            l.turns,
+            if full_screen() { "full-screen" } else { size::now(size).map_or("own", |s| s.id()) },
+            frame::framed().map_or("none", |f| f.id),
+            if super::frames::look().hole { "shown" } else { "hidden" },
+        );
+    }));
+}
+
 /// `click U V`: a click on the shown picture, U and V from 0 to 1 from its top left as
 /// the user sees it, posted to the window so that it takes a real click's route,
 /// turned back onto the panel as the device is turned.
@@ -1910,11 +2197,35 @@ pub fn post_key(mods: &str, keycode: u16, chars: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{first_size, turned_size};
+    use super::{NSPoint, NSRect, NSSize, kept_on, turned_size};
     use crate::gpu::Display;
+
+    /// Without a frame, which first_size's shape is the device's screen for.
+    fn first_size(d: Display, room: (f64, f64), dpr: f64) -> (f64, f64) {
+        super::first_size(d, (d.width as f64, d.height as f64), room, dpr)
+    }
 
     /// The first window: the device's shape fitted to the screen, never more than one
     /// screen pixel to a device pixel, unless a dp would then be under a point.
+    /// A click, and where a scroll starts, on the middle 0.975 of a panel's height, upright
+    /// and turned left.
+    #[test]
+    fn a_part_of_the_panel_takes_its_clicks() {
+        let near = |(x, y): (f64, f64), (u, v): (f64, f64)| assert!((x - u).abs() < 1e-9 && (y - v).abs() < 1e-9, "{x},{y}, not {u},{v}");
+        let shown = |w, h, turns| super::ShownRect { x: 10.0, y: 20.0, w, h, turns, part: (1.0, 0.975) };
+        let up = shown(540.0, 1170.0, 0);
+        let top = up.place(NSPoint { x: 10.0, y: 1190.0 });
+        near(top, (0.0, 0.0125));
+        near(up.place(NSPoint { x: 550.0, y: 20.0 }), (1.0, 0.9875));
+        let above = up.place(NSPoint { x: 280.0, y: 1191.0 });
+        assert!(up.has(top) && !up.has(above) && above.1 > 0.0, "above it is still the panel's");
+        near(up.off_the_edges(top), (0.1, 0.5 - 0.4 * 0.975));
+        // The phone's top is on the left.
+        let left = shown(1170.0, 540.0, 1);
+        near(left.place(NSPoint { x: 10.0, y: 560.0 }), (1.0, 0.0125));
+        assert!(!left.has(left.place(NSPoint { x: 9.0, y: 290.0 })));
+    }
+
     #[test]
     fn first_window_fits_and_stays_sharp() {
         let phone = Display::DEFAULT;
@@ -1927,11 +2238,11 @@ mod tests {
         assert_eq!(first_size(small, (2512.0, 1370.0), 2.0), (360.0, 640.0));
         assert_eq!(first_size(tablet, (1422.0, 888.0), 2.0), (1280.0, 800.0));
         // Turned on that screen it has to shrink; turned back, it is as it was.
-        let tall = turned_size((1600, 2560), 0.5, (1496.0, 876.0));
+        let tall = turned_size((1600.0, 2560.0), 0.5, (1496.0, 876.0));
         assert_eq!(tall, (547.0, 876.0));
-        assert_eq!(turned_size((2560, 1600), 0.5, (1496.0, 876.0)), (1280.0, 800.0));
+        assert_eq!(turned_size((2560.0, 1600.0), 0.5, (1496.0, 876.0)), (1280.0, 800.0));
         // A phone turned keeps its scale where there's room.
-        assert_eq!(turned_size((2400, 1080), 0.25, (1496.0, 876.0)), (600.0, 270.0));
+        assert_eq!(turned_size((2400.0, 1080.0), 0.25, (1496.0, 876.0)), (600.0, 270.0));
         // A screen at one pixel a point.
         assert_eq!(first_size(small, (1872.0, 1350.0), 1.0), (720.0, 1280.0));
         // A tablet on a small screen fits it, keeping its shape.
@@ -1944,5 +2255,21 @@ mod tests {
         assert_eq!(first_size(low, (2512.0, 1370.0), 2.0), (720.0, 1280.0));
         // But still within the screen.
         assert_eq!(first_size(low, (1422.0, 888.0), 2.0), (499.0, 888.0));
+    }
+
+    /// A window is moved onto the screen, all of it if it fits, else its top left.
+    #[test]
+    fn windows_are_kept_on_the_screen() {
+        let rect = |x, y, width, height| NSRect { origin: NSPoint { x, y }, size: NSSize { width, height } };
+        let at = |r| {
+            let p = kept_on(rect(0.0, 80.0, 1512.0, 870.0), r);
+            (p.x, p.y)
+        };
+        assert_eq!(at(rect(100.0, 200.0, 400.0, 600.0)), (100.0, 200.0), "it is there");
+        assert_eq!(at(rect(-50.0, 0.0, 400.0, 600.0)), (0.0, 80.0));
+        assert_eq!(at(rect(1400.0, 700.0, 400.0, 600.0)), (1112.0, 350.0));
+        // Taller than the screen: below its bottom edge, the title bar at its top.
+        assert_eq!(at(rect(100.0, -100.0, 400.0, 1300.0)), (100.0, 950.0 - 1300.0));
+        assert_eq!(at(rect(100.0, 0.0, 1600.0, 1300.0)).0, 0.0, "wider: from its left edge");
     }
 }

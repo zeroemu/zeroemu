@@ -668,7 +668,7 @@ impl Socket {
             let st = self.st.lock().unwrap();
             (st.name.clone().unwrap_or_default(), st.connected, st.shut_wr, st.peer.clone())
         };
-        if shut_wr {
+        if shut_wr && (connected || (self.ty == SOCK_DGRAM && dest.is_some())) {
             return Err(EPIPE);
         }
         let len = data.len();
@@ -1076,6 +1076,9 @@ impl Kernel {
                         if let Some(c) = backlog.pop_front() {
                             break c;
                         }
+                        if st.shut_rd {
+                            return Err(if file.nonblock() { EAGAIN } else { EINVAL });
+                        }
                     }
                     if file.nonblock() {
                         return Err(EAGAIN);
@@ -1144,6 +1147,9 @@ impl Kernel {
                     return Ok(0);
                 }
                 let mut lst = listener.st.lock().unwrap();
+                if lst.shut_rd {
+                    return Err(ECONNREFUSED);
+                }
                 let (listen_cred, listen_name) = (lst.listen_cred, lst.name.clone());
                 let server = Socket::new(sock.ty, listen_cred);
                 let backlog = lst.backlog.as_mut().ok_or(ECONNREFUSED)?;

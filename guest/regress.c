@@ -1468,6 +1468,51 @@ static int ends_within(i64 (*fn)(void), i64 ms) {
 // What a datagram sender waiting at a unix socket that closes, connects elsewhere or shuts
 // down reading is told, which sends raise SIGPIPE, accept with no descriptor to give, and
 // a bind to a name whose socket the binder is connecting to.
+__attribute__((noinline)) static void unix_shutdown_checks(void) {
+    int tys[3] = {1 /* SOCK_STREAM */, 2 /* SOCK_DGRAM */, 5 /* SOCK_SEQPACKET */};
+    for (int i = 0; i < 3; i++) {
+        int s = (int)sys(NR_socket, 1, tys[i], 0);
+        check(s >= 0 && sys(NR_shutdown, s, 3) == -22, "shutdown with invalid how is EINVAL");
+        check(sys(NR_shutdown, s, 1 /* SHUT_WR */) == 0, "shutdown on unconnected socket succeeds");
+        check(sys(NR_sendto, s, "x", 1, 0x4000 /* MSG_NOSIGNAL */, 0, 0) == -107,
+              "unconnected send after SHUT_WR is ENOTCONN");
+        sys(NR_close, s);
+    }
+
+    char dsa[110];
+    u64 dlen = abstract_addr(dsa, "shut-dgram-dst");
+    int dst = dgram_at("shut-dgram-dst");
+    int dg = (int)sys(NR_socket, 1, 2 /* SOCK_DGRAM */, 0);
+    check(dst >= 0 && dg >= 0 && sys(NR_shutdown, dg, 1 /* SHUT_WR */) == 0 &&
+              sys(NR_sendto, dg, "x", 1, 0x4000 /* MSG_NOSIGNAL */, dsa, dlen) == -32,
+          "unconnected dgram sendto after SHUT_WR is EPIPE");
+    sys(NR_close, dg);
+    sys(NR_close, dst);
+
+    int ltys[2] = {1 /* SOCK_STREAM */, 5 /* SOCK_SEQPACKET */};
+    for (int i = 0; i < 2; i++) {
+        char lsa[110];
+        u64 llen = abstract_addr(lsa, i == 0 ? "shut-lst-stream" : "shut-lst-seq");
+        int lst = (int)sys(NR_socket, 1, ltys[i], 0);
+        int nb = (int)sys(NR_socket, 1, ltys[i] | 04000 /* SOCK_NONBLOCK */, 0);
+        char nsa[110];
+        u64 nlen = abstract_addr(nsa, i == 0 ? "shut-nb-stream" : "shut-nb-seq");
+        int c = (int)sys(NR_socket, 1, ltys[i], 0);
+        check(lst >= 0 && sys(NR_bind, lst, lsa, llen) == 0 && sys(NR_listen, lst, 4) == 0 &&
+                  sys(NR_shutdown, lst, 0 /* SHUT_RD */) == 0 &&
+                  sys(NR_accept4, lst, 0, 0, 0) == -22 &&
+                  sys(NR_connect, c, lsa, llen) == -111,
+              "listening socket after SHUT_RD: blocking accept EINVAL, connect ECONNREFUSED");
+        check(nb >= 0 && sys(NR_bind, nb, nsa, nlen) == 0 && sys(NR_listen, nb, 4) == 0 &&
+                  sys(NR_shutdown, nb, 0 /* SHUT_RD */) == 0 &&
+                  sys(NR_accept4, nb, 0, 0, 0) == -11,
+              "nonblocking listening socket after SHUT_RD: accept EAGAIN");
+        sys(NR_close, c);
+        sys(NR_close, nb);
+        sys(NR_close, lst);
+    }
+}
+
 __attribute__((noinline)) static void unix_close_checks(void) {
     check(within(dgram_peer_closes, 5000), "a connected datagram send waiting for room is ECONNREFUSED when the receiver closes, and the next is ENOTCONN");
     check(within(dgram_sendto_closed, 5000), "a datagram sendto waiting at a socket that closes is ECONNREFUSED, and leaves the sender connected to another");
@@ -1894,6 +1939,7 @@ int cmain(void) {
     splice_checks();
     device_fstat();
     unix_close_checks();
+    unix_shutdown_checks();
     puts_(failures ? "SOME CHECKS FAILED\n" : "all checks passed\n");
     return failures;
 }

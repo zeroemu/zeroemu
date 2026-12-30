@@ -3114,7 +3114,14 @@ impl Kernel {
                 eprintln!("[zeroemu] late wake: tid {} ppoll: only the fallback timeout noticed {ready} ready descriptors", t.tid);
             }
             if ready > 0 || deadline.is_some_and(|d| Instant::now() >= d) {
-                t.proc.mm().write(fds, &raw)?;
+                // Only revents goes back, as do_sys_poll's __put_user has it (fs/select.c):
+                // another thread may change an entry's events while this one waits, as
+                // Java's poll selector does when it wants to write, and the next call has
+                // to see that.
+                let mut mm = t.proc.mm();
+                for (i, p) in raw.chunks_exact(8).enumerate() {
+                    mm.write(fds + i as u64 * 8 + 6, &p[6..8])?;
+                }
                 return Ok(ready);
             }
             if t.interrupted() {

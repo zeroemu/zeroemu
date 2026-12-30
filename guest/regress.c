@@ -1463,6 +1463,31 @@ static int ends_within(i64 (*fn)(void), i64 ms) {
     return 0;
 }
 
+// ppoll gives back only revents (do_sys_poll's __put_user of each revents): the fd and
+// events stay what the caller's memory holds. Another thread may change an entry while
+// the call waits, as Java's poll selector does when it wants to write, and the next call
+// has to see that.
+struct pollfd_ { int fd; short events, revents; };
+static volatile struct pollfd_ pp_fds[2];
+static volatile i64 pp_ret = 99;
+static void pp_poller(void *arg) { (void)arg; pp_ret = sys(NR_ppoll, pp_fds, 2, 0, 0, 8); }
+__attribute__((noinline)) static void ppoll_leaves_events(void) {
+    int p[2], q[2];
+    sys(NR_pipe2, p, 0);
+    sys(NR_pipe2, q, 0);
+    pp_fds[0].fd = p[0], pp_fds[0].events = 1 /* POLLIN */;
+    pp_fds[1].fd = q[0], pp_fds[1].events = 1;
+    ctid[0] = 1;
+    i64 tid = spawn(stacks[0] + 16384, pp_poller, 0, &ctid[0]);
+    int waiting = settled(tid, 0);
+    pp_fds[1].events = 5 /* POLLIN|POLLOUT */;
+    sys(NR_write, p[1], "x", 1);
+    gone(0, 1);
+    check(waiting && pp_ret == 1 && pp_fds[0].revents == 1 && pp_fds[1].events == 5,
+          "ppoll gives back revents only, and keeps the events another thread set while it waited");
+    sys(NR_close, p[0]), sys(NR_close, p[1]), sys(NR_close, q[0]), sys(NR_close, q[1]);
+}
+
 __attribute__((noinline)) static void unix_shutdown_checks(void) {
     int tys[3] = {1 /* SOCK_STREAM */, 2 /* SOCK_DGRAM */, 5 /* SOCK_SEQPACKET */};
     for (int i = 0; i < 3; i++) {
@@ -1955,6 +1980,7 @@ int cmain(void) {
     device_fstat();
     unix_close_checks();
     unix_shutdown_checks();
+    ppoll_leaves_events();
     puts_(failures ? "SOME CHECKS FAILED\n" : "all checks passed\n");
     return failures;
 }

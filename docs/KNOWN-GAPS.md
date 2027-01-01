@@ -202,11 +202,6 @@ Emulator. [INTERNALS.md](INTERNALS.md) says how each part works.
   `futex_lock_pi` and `futex_unlock_pi` in kernel/futex/pi.c), as zeroemu's futex wait
   does. The callers in bionic and ART have just written or compared the word, so its
   page is in.
-- A signal sent to a whole process goes to one thread that lets it in. If that thread
-  blocks it or exits before taking it, no other thread is told, where Linux passes it on
-  (`retarget_shared_pending`, from `__set_task_blocked` and `exit_signals` in
-  kernel/signal.c): the signal waits for a thread that lets it in to look at its
-  signals.
 
 ## Graphics
 

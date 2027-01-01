@@ -300,16 +300,25 @@ impl Thread {
     /// the mask and looks at what is pending under the siglock, which a sender also
     /// holds while it queues a process's signal and picks the thread to wake by its
     /// mask (__set_current_blocked, complete_signal, kernel/signal.c). Here neither
-    /// takes a lock: the thread reads the pending bits on its way back into the guest
-    /// without one, and send_process_signal reads the masks without one. Each stores,
-    /// then reads what the other stored, and without a full fence on both sides both
-    /// can read the old value: the thread runs on without the signal while the sender,
-    /// finding it blocked, wakes no one. With the fences one of them sees the other's
-    /// store. Only a mask that lets a signal in needs it.
+    /// takes a lock: the thread reads the pending bits without one, on its way back into
+    /// the guest for the signals it lets in and here for those it blocks, and
+    /// send_process_signal reads the masks without one. Each stores, then reads what the
+    /// other stored, and without a full fence on both sides both can read the old value:
+    /// the thread runs on without the signal while the sender, finding it blocked, wakes
+    /// no one, or the sender wakes the thread while it, finding nothing pending, blocks
+    /// the signal and tells no one. With the fences one of them sees the other's store.
+    ///
+    /// Takes the process's `threads` lock if it has to pass a signal on.
     pub(super) fn set_mask(&self, mask: u64) -> u64 {
         let old = self.mask.swap(mask, Ordering::Relaxed);
-        if old & !mask != 0 {
+        if old != mask {
             fence(Ordering::SeqCst);
+            // The sender may have picked this thread for one it blocks from now on
+            // (__set_task_blocked).
+            let blocked = mask & !old;
+            if self.proc.pending.bits() & blocked != 0 {
+                self.proc.pass_on(&self.proc.threads.lock().unwrap(), self.tid, blocked);
+            }
         }
         old
     }
@@ -388,6 +397,29 @@ impl Thread {
             }
         }
         None
+    }
+}
+
+impl Process {
+    /// Its pending signals in `set`, which thread `from` can take no longer, go to others
+    /// of `threads` that let them in: whoever sent one may have woken only `from`
+    /// (retarget_shared_pending, kernel/signal.c). One that nobody lets in waits for a
+    /// thread to unblock it.
+    pub(super) fn pass_on(&self, threads: &[Arc<Thread>], from: i32, set: u64) {
+        let mut left = self.pending.bits() & set;
+        // As the sender's: a thread blocking one of these just now either finds it
+        // pending, and passes it on itself, or has its new mask seen here.
+        fence(Ordering::SeqCst);
+        for th in threads.iter().filter(|th| th.tid != from) {
+            if left == 0 {
+                break;
+            }
+            let blocked = th.mask.load(Ordering::Relaxed);
+            if left & !blocked != 0 {
+                th.kick();
+                left &= blocked;
+            }
+        }
     }
 }
 
@@ -491,7 +523,16 @@ impl Kernel {
         mut restart: Option<SyscallRegs>,
     ) {
         while let Some((sig, info)) = t.take_signal() {
-            let act = t.proc.sig.lock().unwrap().get(sig);
+            let act = {
+                let mut actions = t.proc.sig.lock().unwrap();
+                let act = actions.get(sig);
+                // Reset as it is read, as get_signal does (kernel/signal.c): another thread
+                // taking a second `sig` meanwhile must not find the handler still there.
+                if act.flags & SA_RESETHAND != 0 && act.handler != SIG_DFL && act.handler != SIG_IGN {
+                    actions.0[sig as usize] = SigAction::default();
+                }
+                act
+            };
             if act.handler == SIG_IGN {
                 continue;
             }
@@ -534,9 +575,6 @@ impl Kernel {
                         mask |= bit(sig);
                     }
                     t.set_mask(mask & !UNBLOCKABLE);
-                    if act.flags & SA_RESETHAND != 0 {
-                        t.proc.sig.lock().unwrap().0[sig as usize] = SigAction::default();
-                    }
                 }
                 Err(e) => {
                     eprintln!(
@@ -632,6 +670,7 @@ impl Kernel {
             2 => s,        // SIG_SETMASK
             _ => return -EINVAL,
         };
+        drop(mm);
         t.set_mask(new & !UNBLOCKABLE);
         0
     }

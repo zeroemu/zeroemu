@@ -24,7 +24,7 @@ each() {
 
 for arch in aarch64 x86_64; do
     build "$arch" "hello_$arch" S "hello_$arch"
-    for t in smoke m2 xattr m3 shm binder mounts creds sock selinux pty threads bpf drm locks ashmem heap memfd inotify tun binder_nested openrace clonefiles misc_syscalls cow timers binder_refs binder_unwind uffd inet loop vsock ifcfg tcp mapfile regress perm fuse whoami; do
+    for t in smoke m2 xattr m3 shm binder mounts creds sock selinux pty threads bpf drm locks ashmem heap memfd inotify tun binder_nested openrace clonefiles misc_syscalls cow timers binder_refs binder_unwind uffd inet loop vsock ifcfg tcp mapfile regress perm fuse whoami retarget; do
         each "$arch" "$t" c "${t}_$arch"
     done
     all

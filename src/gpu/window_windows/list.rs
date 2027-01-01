@@ -1,7 +1,8 @@
 //! The list of devices (src/devices.rs), which zeroemu shows when it is opened from
 //! Explorer with nothing to do: make a device from an installed system image, start one,
-//! and edit, wipe or delete one, as zeroemu.app's does (window_macos/list.rs). Starting
-//! one ends the list, and this process boots it. form.rs is the form (New Device, Edit).
+//! and edit, wipe or delete one, as zeroemu.app's does (window_macos/list.rs). Each
+//! device runs in a zeroemu of its own (app::start_device), so the list stays, and can
+//! start several. form.rs is the form (New Device, Edit).
 
 mod form;
 
@@ -39,9 +40,8 @@ struct List {
 
 thread_local! {
     static LIST: RefCell<Option<List>> = const { RefCell::new(None) };
-    /// The list is done with, and the device to boot, if one was chosen.
+    /// The list is done with.
     static OVER: Cell<bool> = const { Cell::new(false) };
-    static CHOSEN: RefCell<Option<String>> = const { RefCell::new(None) };
     /// The list is being filled: what its controls say of it isn't the user's doing.
     static FILLING: Cell<bool> = const { Cell::new(false) };
 }
@@ -52,37 +52,44 @@ fn with_list<T>(f: impl FnOnce(&mut List) -> T) -> Option<T> {
     LIST.with_borrow_mut(|l| l.as_mut().map(f))
 }
 
-/// The list's window until a device is chosen, which this returns, or None when the
-/// window is closed, or another zeroemu shows the list already, which this brings forward
-/// instead: one list at a time (app::hold_list).
-pub fn choose() -> Option<String> {
-    let _shown = match crate::app::hold_list() {
+/// The list's window until it is closed. When another zeroemu shows the list already, this
+/// brings that forward instead: one list at a time (app::hold_list).
+pub fn show() {
+    let lock = match crate::app::hold_list() {
         Ok(lock) => lock,
         Err(pid) => {
-            pid.into_iter().for_each(crate::gpu::activate_device_list);
-            return None;
+            if let Some(pid) = pid {
+                crate::gpu::activate_device_list(pid);
+            }
+            return;
         }
     };
     let Some(store) = Store::open() else {
         crate::gpu::alert_failure("zeroemu can't keep devices", "LOCALAPPDATA isn't set, so there's nowhere to keep them.", None);
-        return None;
+        return;
     };
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let win = open_with(store)?;
+    let Some(win) = open_with(store) else { return };
     dialog::show(win);
     if !background() {
         unsafe { SetForegroundWindow(win) };
     }
-    // Nothing to start: the form at once.
-    if !background() && with_list(|l| l.devices.is_empty()) == Some(true) {
+    // Nothing to start, or opened by a device's New Device: the form at once.
+    let new = crate::app::new_asked();
+    if !background() && (new || with_list(|l| l.devices.is_empty()) == Some(true)) {
         unsafe { PostMessageW(win, WM_COMMAND, NEW as usize, 0) };
     }
     while !OVER.get() {
         pump(Duration::from_millis(250));
+        // Chosen in a device's menu. Not seen while a message is up, which runs its own
+        // loop: the form comes after it. An open form is what comes forward.
+        if !OVER.get() && crate::app::new_asked() && !background() && !form::is_open() {
+            act(win, NEW);
+        }
     }
     unsafe { DestroyWindow(win) };
     LIST.set(None);
-    CHOSEN.take()
+    crate::app::list_closed(lock);
 }
 
 fn open_with(store: Store) -> Option<HWND> {
@@ -158,8 +165,10 @@ fn refresh(select: Option<&str>) {
         l.store.adopt(&l.images, |i| crate::default_data_image(&i.system_img()));
         l.devices = l.store.list();
         l.running = l.devices.iter().map(Device::running).collect();
+        settle(l);
         let row = keep.and_then(|id| l.devices.iter().position(|d| d.id == id)).unwrap_or(0);
-        let rows: Vec<[String; 3]> = l.devices.iter().zip(&l.running).map(|(d, r)| [d.name.clone(), d.image_shown(&l.images), if r.is_some() { "Running" } else { "" }.into()]).collect();
+        let state = |d: &Device, running: bool| if running { "Running" } else if crate::app::starting().has(&d.id) { "Starting…" } else { "" };
+        let rows: Vec<[String; 3]> = l.devices.iter().zip(&l.running).map(|(d, r)| [d.name.clone(), d.image_shown(&l.images), state(d, r.is_some()).into()]).collect();
         (l.win, l.view, rows, row)
     }) else {
         return;
@@ -185,25 +194,33 @@ fn refresh(select: Option<&str>) {
     set_buttons();
 }
 
+/// Forgets the devices that were starting and run now, or failed to. Whether any was.
+fn settle(l: &mut List) -> bool {
+    let List { devices, running, .. } = l;
+    crate::app::starting().settle(|id| devices.iter().zip(running.iter()).any(|(d, r)| d.id == id && r.is_some()))
+}
+
 /// The device in `row`, and its process id if it is running in some zeroemu.
 fn device_at(row: usize) -> Option<(Device, Option<Option<u32>>)> {
     with_list(|l| Some((l.devices.get(row)?.clone(), l.running.get(row).copied().flatten()))).flatten()
 }
 
 /// Whether what `id` does can be done with a device, or with none selected.
-fn can(id: i32, device: Option<&Option<Option<u32>>>) -> bool {
+fn can(id: i32, device: Option<&(Device, Option<Option<u32>>)>) -> bool {
+    let starting = || device.is_some_and(|(d, _)| crate::app::starting().has(&d.id));
     match id {
         NEW => true,
-        WIPE | DELETE => device.is_some_and(|running| running.is_none()),
+        START => device.is_some() && !starting(),
+        WIPE | DELETE => device.is_some_and(|(_, running)| running.is_none()) && !starting(),
         _ => device.is_some(),
     }
 }
 
 /// The buttons offer what can be done with the selected device.
 fn set_buttons() {
-    let now = selected().and_then(device_at).map(|(_, r)| r);
+    let now = selected().and_then(device_at);
     let Some(win) = with_list(|l| l.win) else { return };
-    dialog::set_text(win, START, if now.flatten().is_some() { "Show" } else { "Start" });
+    dialog::set_text(win, START, if now.as_ref().is_some_and(|(_, r)| r.is_some()) { "Show" } else { "Start" });
     for id in START..=DELETE {
         unsafe { EnableWindow(GetDlgItem(win, id), can(id, now.as_ref()) as i32) };
     }
@@ -211,14 +228,15 @@ fn set_buttons() {
 
 /// The row's menu, for a right click.
 fn row_menu(win: HWND) {
-    let Some((device, running)) = selected().and_then(device_at) else { return };
+    let Some(now) = selected().and_then(device_at) else { return };
+    let (device, running) = &now;
     let m = menu::Menu::new();
     let items = [(START, if running.is_some() { "Show" } else { "Start" }), (EDIT, "Edit…"), (WIPE, "Wipe Data…"), (FILES, "Show Files"), (DELETE, "Delete…")];
     for (id, title) in items {
         if id == EDIT || id == DELETE {
             m.line();
         }
-        m.add(id as i64, title, false, can(id, Some(&running)));
+        m.add(id as i64, title, false, can(id, Some(&now)));
     }
     let mut p = POINT::default();
     let id = unsafe {
@@ -244,9 +262,11 @@ fn act(win: HWND, id: i32) {
     let Some((d, running)) = selected().and_then(device_at) else { return };
     // It may have started or stopped since the list last looked.
     let running = if id == START { running.or_else(|| d.running()) } else { running };
-    if !can(id, Some(&running)) {
+    let now = (d, running);
+    if !can(id, Some(&now)) {
         return;
     }
+    let (d, running) = now;
     match id {
         START => start(win, d, running),
         EDIT => form::edit(win, d, running.is_some()),
@@ -273,7 +293,7 @@ fn act(win: HWND, id: i32) {
     }
 }
 
-/// Starts the device here, or brings forward the zeroemu running it.
+/// Starts the device, or brings forward the zeroemu running it.
 fn start(win: HWND, d: Device, running: Option<Option<u32>>) {
     if let Some(pid) = running {
         return pid.into_iter().for_each(|pid| activate(pid, "zeroemu"));
@@ -292,9 +312,10 @@ fn start(win: HWND, d: Device, running: Option<Option<u32>>) {
             None => say(win, &title, &d.package),
         };
     }
-    // By id, which --device takes as such: a name may be another device's id.
-    CHOSEN.set(Some(format!("id:{}", d.id)));
-    OVER.set(true);
+    match crate::app::start_device(&d.id) {
+        Ok(()) => refresh(Some(&d.id)),
+        Err(e) => say(win, &format!("{} didn't start", d.name), &e),
+    }
 }
 
 /// Its /data in Explorer, or its folder before its first start.
@@ -409,11 +430,11 @@ unsafe extern "system" fn on_message(win: HWND, message: u32, wp: WPARAM, lp: LP
                 }
                 _ => {}
             },
-            // Devices that started or stopped in another zeroemu, or were made there.
+            // Devices that started or stopped, or that another zeroemu made.
             WM_TIMER => {
                 let changed = with_list(|l| {
                     let now = l.store.list();
-                    now.iter().map(Device::running).collect::<Vec<_>>() != l.running || now != l.devices
+                    now.iter().map(Device::running).collect::<Vec<_>>() != l.running || now != l.devices || settle(l)
                 });
                 if changed == Some(true) {
                     refresh(None);
@@ -432,7 +453,7 @@ unsafe extern "system" fn on_message(win: HWND, message: u32, wp: WPARAM, lp: LP
                 let k = unit(win);
                 (*(lp as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: (706.0 * k) as i32, y: (260.0 * k) as i32 };
             }
-            // Closing the list quits: there's nothing else in this zeroemu.
+            // Closing the list quits: devices run in zeroemus of their own.
             WM_CLOSE => OVER.set(true),
             WM_DESTROY => dialog::gone(win),
             _ => return DefWindowProcW(win, message, wp, lp),
@@ -499,12 +520,19 @@ mod tests {
         unsafe { SendMessageW(win, WM_TIMER, 1, 0) };
         assert_eq!((row(1)[2].as_str(), selected(), enabled(DELETE)), ("", Some(1), true));
 
-        // Its image isn't installed: it says so. With it, the device is chosen.
+        // Its image isn't installed: it says so. With it, the device starts, once, and the
+        // list stays. It can't be deleted from then on.
         act(win, START);
-        assert!(SAID.take()[0].contains("isn't installed") && !OVER.get());
+        assert!(SAID.take()[0].contains("isn't installed"));
         with_list(|l| l.images = vec![img.clone()]);
         act(win, START);
-        assert!(OVER.replace(false) && CHOSEN.take() == Some(format!("id:{}", b.id)));
+        assert_eq!((row(1)[2].as_str(), enabled(START), enabled(DELETE), OVER.get()), ("Starting…", false, false, false));
+        let held = devices::lock_file(std::path::Path::new(&format!("{}.lock", b.data.display()))).unwrap().unwrap();
+        unsafe { SendMessageW(win, WM_TIMER, 1, 0) };
+        assert_eq!((row(1)[2].as_str(), enabled(START), enabled(DELETE)), ("Running", true, false));
+        drop(held);
+        unsafe { SendMessageW(win, WM_TIMER, 1, 0) };
+        assert_eq!((row(1)[2].as_str(), enabled(START), enabled(DELETE)), ("", true, true));
 
         // Edited: its name and settings, in the form.
         act(win, EDIT);

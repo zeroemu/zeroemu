@@ -17,6 +17,8 @@ pub(crate) mod fake;
 mod form;
 pub mod frames;
 mod gfxstream;
+#[cfg(any(target_os = "macos", windows, test))]
+mod place;
 #[cfg(target_os = "macos")]
 mod reattach;
 #[cfg(any(windows, test))]
@@ -85,13 +87,11 @@ pub fn on_window_closed(f: Box<dyn Fn() + Send + Sync>) {
     drop(f);
 }
 
-/// zeroemu.app's list of devices, until one is chosen to boot (its id), or None when
-/// the list is closed or zeroemu quits. Main thread.
-pub fn choose_device() -> Option<String> {
+/// zeroemu.app's list of devices, until it is closed or quits. Each device it starts
+/// runs in a zeroemu of its own (app::start_device). Main thread.
+pub fn show_device_list() {
     #[cfg(any(target_os = "macos", windows))]
-    return window::list::choose();
-    #[cfg(not(any(target_os = "macos", windows)))]
-    None
+    window::list::show();
 }
 
 /// Whether zeroemu's windows stay behind the user's (ZEROEMU_BACKGROUND).
@@ -110,6 +110,20 @@ pub fn activate_device_list(pid: u32) {
     #[cfg(windows)]
     if !window::background() {
         window::activate_list(pid);
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = pid;
+}
+
+/// Brings forward the zeroemu with this process id, which runs a device.
+pub fn activate_device(pid: u32) {
+    #[cfg(target_os = "macos")]
+    if !window::background() {
+        window::activate_pid(pid);
+    }
+    #[cfg(windows)]
+    if !window::background() {
+        window::activate(pid, "zeroemu");
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     let _ = pid;

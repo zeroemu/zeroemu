@@ -4,7 +4,8 @@
 
 use super::Display;
 use super::frames::{FRAMES, Frame, FrameChoice};
-use crate::devices::{self, Settings};
+use crate::app;
+use crate::devices::{self, Settings, Store};
 use crate::kernel::MIN_CPUS;
 use crate::location::{self, Source};
 use crate::sdk::{self, Image, Support};
@@ -13,6 +14,42 @@ use crate::sdk::{self, Image, Support};
 /// it gives is to install it.
 pub fn installed_images() -> Vec<Image> {
     sdk::find().filter(|s| s.exists()).map(|s| s.images()).unwrap_or_default()
+}
+
+/// A device in the Start Device menu.
+pub struct StartItem {
+    pub id: String,
+    pub name: String,
+    /// It has a checkmark, and choosing it brings its window forward.
+    pub running: bool,
+    /// Its image is installed, and it isn't on its way up already.
+    pub can: bool,
+}
+
+/// What the Start Device menu has now: the list's devices, in its order.
+pub fn start_items() -> Vec<StartItem> {
+    // A unit test's would be the user's own devices.
+    let Some(store) = Store::open().filter(|_| !cfg!(test)) else { return Vec::new() };
+    let images = installed_images();
+    store.adopt(&images, |i| crate::default_data_image(&i.system_img()));
+    let devices: Vec<_> = store.list().into_iter().map(|d| (d.running().is_some(), d)).collect();
+    let mut starting = app::starting();
+    starting.settle(|id| devices.iter().any(|(running, d)| *running && d.id == id));
+    let item = |(running, d): (bool, devices::Device)| StartItem { can: running || d.image(&images).is_some() && !starting.has(&d.id), id: d.id, name: d.name, running };
+    devices.into_iter().map(item).collect()
+}
+
+/// Starts the device `id`, chosen in that menu, or has `show` bring forward the zeroemu
+/// that runs it by now.
+pub fn start_or_show(id: &str, show: impl FnMut(u32)) -> Result<(), String> {
+    let store = Store::open().ok_or("there's nowhere that devices are kept")?;
+    let d = store.find(&format!("id:{id}"))?;
+    match d.running() {
+        Some(pid) => pid.into_iter().for_each(show),
+        None if app::starting().has(id) => {}
+        None => app::start_device(id)?,
+    }
+    Ok(())
 }
 
 /// The image the form chooses first: the tested one, or else the first that boots.

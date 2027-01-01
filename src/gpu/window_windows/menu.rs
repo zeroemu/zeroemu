@@ -4,6 +4,7 @@
 //! on the Mac by its tag. What is chosen is saved in the device's settings
 //! (devices::save_chosen, choose_location).
 
+use super::super::form;
 use super::super::frames::{self, FRAMES, FrameChoice, Size};
 use super::*;
 use crate::location::{self, Kind, PRESETS, Source};
@@ -21,6 +22,7 @@ const TOOLBAR: i64 = 107;
 const BUTTONS: i64 = 108;
 const LIST: i64 = 109;
 const QUIT_ALL: i64 = 110;
+const NEW_DEVICE: i64 = 111;
 const OFF: i64 = 200;
 const CUSTOM: i64 = 201;
 const PRESET: i64 = 300;
@@ -28,6 +30,8 @@ const NO_FRAME: i64 = 500;
 const HOLE: i64 = 501;
 const FRAME: i64 = 600;
 const SIZE: i64 = 700;
+/// The devices of the Start Device menu, by their place in STARTS.
+const START: i64 = 1000;
 
 const HELP_PAGE: &str = "https://github.com/zeroemu/zeroemu#readme";
 const GAPS_PAGE: &str = "https://github.com/zeroemu/zeroemu/blob/main/docs/KNOWN-GAPS.md";
@@ -111,6 +115,43 @@ fn size_menu() -> Menu {
     m
 }
 
+thread_local! {
+    /// The ids of the devices in the Start Device menu made last.
+    static STARTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// The list's devices: one that runs has a checkmark, and comes forward when chosen.
+fn start_menu(devices: Vec<form::StartItem>) -> Menu {
+    let m = Menu::new();
+    if devices.is_empty() {
+        m.add(0, "No Devices", false, false);
+    }
+    for (d, id) in devices.iter().zip(START..) {
+        m.add(id, &d.name, d.running, d.can);
+    }
+    STARTS.set(devices.into_iter().map(|d| d.id).collect());
+    m
+}
+
+fn start(id: &str) {
+    if let Err(e) = form::start_or_show(id, |pid| activate(pid, "zeroemu")) {
+        eprintln!("zeroemu: the device didn't start: {e}");
+        notice("The device didn't start");
+    }
+}
+
+/// The list's form, as it would hold up the device here: in the list that shows already,
+/// or in one opened for it.
+fn new_device() {
+    match crate::app::ask_for_new() {
+        Ok(pid) => pid.into_iter().for_each(activate_list),
+        Err(e) => {
+            eprintln!("zeroemu: the list of devices didn't open: {e}");
+            notice("The list of devices didn't open");
+        }
+    }
+}
+
 fn whole() -> Menu {
     use Action::*;
     let m = Menu::new();
@@ -139,6 +180,8 @@ fn whole() -> Menu {
     m.item(BUTTONS, "Choose Buttons…");
     m.item(MINIMIZE, "Minimize");
     m.line();
+    m.item(NEW_DEVICE, "New Device…");
+    m.submenu("Start Device", start_menu(form::start_items()));
     m.keyed(LIST, "Show Device List", false);
     let help = Menu::new();
     help.item(HELP, "zeroemu Help");
@@ -210,6 +253,8 @@ pub(super) fn chosen(win: HWND, id: i64) {
         let size = Size::ALL[i];
         give_size(win, size);
         saved("size", crate::devices::save_chosen(move |s| s.size = Some(size)));
+    } else if let Some(device) = usize::try_from(id - START).ok().and_then(|i| STARTS.with_borrow(|s| s.get(i).cloned())) {
+        start(&device);
     } else {
         match id {
             MINIMIZE => unsafe {
@@ -231,6 +276,7 @@ pub(super) fn chosen(win: HWND, id: i64) {
             }
             BUTTONS => buttons::choose(win),
             LIST => show_list(),
+            NEW_DEVICE => new_device(),
             QUIT_ALL => quit(),
             NO_FRAME | HOLE => dress(id, None),
             _ => {}
@@ -416,8 +462,14 @@ mod tests {
             assert_eq!(count(&m) as usize, n);
             unsafe { DestroyMenu(m.0) };
         }
+        let item = |name: &str, running, can| form::StartItem { id: format!("id-{name}"), name: name.into(), running, can };
+        let m = start_menu(vec![item("A", true, true), item("B", false, false)]);
+        let state = |id: i64| unsafe { GetMenuState(m.0, id as u32, MF_BYCOMMAND) };
+        assert_eq!((count(&m), state(START) & MF_CHECKED != 0, state(START + 1) & MF_GRAYED != 0), (2, true, true));
+        assert_eq!(STARTS.take(), ["id-A", "id-B"]);
+        unsafe { DestroyMenu(m.0) };
         let m = whole();
-        assert!(count(&m) > 15 && unsafe { GetMenuState(m.0, CLOSE as u32, MF_BYCOMMAND) } != u32::MAX);
+        assert!(count(&m) > 17 && unsafe { GetMenuState(m.0, CLOSE as u32, MF_BYCOMMAND) } != u32::MAX);
         unsafe { DestroyMenu(m.0) };
     }
 }

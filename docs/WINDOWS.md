@@ -86,7 +86,10 @@ Open `zeroemu.exe`. It shows your devices, none at first: click **New Device**, 
 **Create**, and **Start**. The home screen takes about 40 seconds.
 
 - The bar above the phone has its buttons, and ☰ opens a menu with everything else.
-- Closing the window saves the device's data and brings the list back.
+- The list stays as a device starts, so you can start another: each has a window, data and
+  an adb serial of its own. **New Device…** and **Start Device** in ☰ do it from a running
+  device. This is new, and hasn't been tried on a PC yet.
+- Closing a device's window saves its data and brings the list forward.
 
 The ☰ menu shows each control's shortcut (F11 for full screen, for one), and the README says
 [what the window does](../README.md#usage). In a terminal, `.\zeroemu.exe` boots Android without the list, and
@@ -102,7 +105,8 @@ In a terminal in zeroemu's folder:
 
 It checks the hypervisor, the SDK, the renderer and the image, and says how to fix what is
 missing. When zeroemu was opened from Explorer, what it printed is in
-`%LOCALAPPDATA%\zeroemu\zeroemu.log`.
+`%LOCALAPPDATA%\zeroemu`: the list's in `zeroemu.log` as a rule, and each device's in
+`zeroemu-2.log` and so on. A device's log says which `/data` it has.
 
 ## Say how it went
 

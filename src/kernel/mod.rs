@@ -2449,6 +2449,9 @@ impl Kernel {
             // the list, under the lock readers sum them under.
             proc.cpu_gone.fetch_add(crate::hv::thread_cpu_time().as_nanos() as u64, Ordering::Relaxed);
             threads.retain(|x| x.tid != t.tid);
+            // A signal to the process may have been left to this thread (exit_signals,
+            // kernel/signal.c). From here on no sender finds it.
+            proc.pass_on(&threads, t.tid, !t.mask.load(Ordering::Relaxed));
             threads.is_empty()
         };
         self.parent_thread_gone(t);

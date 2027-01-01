@@ -10,8 +10,14 @@ typedef unsigned int u32;
 #define NR_flock 32
 #define NR_openat 56
 #define NR_close 57
+#define NR_read 63
 #define NR_write 64
 #define NR_exit_group 94
+#define NR_futex 98
+#define NR_nanosleep 101
+#define NR_clock_gettime 113
+#define NR_getrusage 165
+#define NR_gettid 178
 
 #define EAGAIN 11
 #define F_SETLK 6
@@ -58,6 +64,113 @@ static i64 lock(int fd, int cmd, short type, i64 start, i64 len, struct flock *o
     return r;
 }
 
+static i64 now_ms(void) {
+    i64 ts[2] = {0, 0};
+    sys(NR_clock_gettime, 1, ts);
+    return ts[0] * 1000 + ts[1] / 1000000;
+}
+static void nap_ms(i64 ms) {
+    i64 ts[2] = {ms / 1000, ms % 1000 * 1000000};
+    sys(NR_nanosleep, ts, 0);
+}
+// The CPU time this process has used, its own and the kernel's for it.
+static i64 cpu_ms(void) {
+    i64 ru[18] = {0};
+    sys(NR_getrusage, 0, ru);
+    return (ru[0] + ru[2]) * 1000 + (ru[1] + ru[3]) / 1000;
+}
+
+// Threads that wait in flock, each through its own description, and drop the lock as soon
+// as they have it.
+static struct waiter {
+    int fd, op, tid, word;
+    i64 asked, result, got; // when it asked, what flock said, and when
+} waiters[2];
+static char stacks[2][65536] __attribute__((aligned(16)));
+
+static void wait_for_lock(void *arg) {
+    struct waiter *w = arg;
+    w->asked = now_ms();
+    __atomic_store_n(&w->tid, (int)sys(NR_gettid), __ATOMIC_RELEASE);
+    w->result = sys(NR_flock, w->fd, w->op);
+    w->got = now_ms();
+    sys(NR_flock, w->fd, LOCK_UN);
+}
+
+// Whether a thread of this process sleeps, by its /proc stat: "tid (name) S ...".
+static int asleep(int tid) {
+    char path[64] = "/proc/self/task/", digits[12], stat[128];
+    u64 n = slen(path);
+    int d = 0;
+    for (; tid; tid /= 10) digits[d++] = (char)('0' + tid % 10);
+    while (d) path[n++] = digits[--d];
+    for (const char *s = "/stat"; *s;) path[n++] = *s++;
+    path[n] = 0;
+    int fd = (int)sys(NR_openat, -100, path, 0, 0);
+    i64 len = sys(NR_read, fd, stat, sizeof stat);
+    sys(NR_close, fd);
+    for (i64 i = 0; i + 2 < len; i++)
+        if (stat[i] == ')') return stat[i + 2] == 'S';
+    return 0;
+}
+
+// Returns once it waits.
+static void start_waiter(int i, int op) {
+    struct waiter *w = &waiters[i];
+    w->fd = (int)sys(NR_openat, -100, "/tmp/flock", 0102 /* O_RDWR|O_CREAT */, 0600);
+    w->op = op;
+    w->tid = 0;
+    w->word = 1;
+    if (start_thread(0x250f00 /* as pthread_create, without a TLS */, stacks[i] + sizeof stacks[i], wait_for_lock, w, &w->word) < 0) {
+        check(0, "a thread to wait for a lock");
+        sys(NR_exit_group, 1);
+    }
+    while (!__atomic_load_n(&w->tid, __ATOMIC_ACQUIRE)) nap_ms(1);
+    for (int n = 0; n < 1000 && !asleep(w->tid); n++) nap_ms(1);
+    nap_ms(50); // zeroemu says so from the start of the call
+}
+
+// zeroemu's waiters look again by themselves 2 s after they went to sleep. One that has the
+// lock this soon after it asked, and after it could have had it, was woken.
+#define PROMPT_MS 1500
+
+// Whether it was woken for a lock it could have from `since` on.
+static int woken(int i, i64 since) {
+    struct waiter *w = &waiters[i];
+    while (__atomic_load_n(&w->word, __ATOMIC_ACQUIRE)) sys(NR_futex, &w->word, 0 /* WAIT */, 1, 0);
+    sys(NR_close, w->fd);
+    return w->result == 0 && w->got >= since && w->got - w->asked < PROMPT_MS;
+}
+
+static void flock_waiters(void) {
+    int fd = (int)sys(NR_openat, -100, "/tmp/flock", 0102, 0600);
+    // A busy host can hold up one try, but not all. It makes no thread use more CPU time,
+    // so the two must sleep in every try: awake, they use hundreds of ms.
+    int slept = 1, both = 0, shared = 0;
+    for (int i = 0; i < 3 && !both; i++) {
+        sys(NR_flock, fd, LOCK_EX);
+        start_waiter(0, LOCK_EX);
+        start_waiter(1, LOCK_EX);
+        i64 cpu = cpu_ms();
+        nap_ms(500);
+        slept &= cpu_ms() - cpu < 50;
+        i64 freed = now_ms();
+        sys(NR_flock, fd, LOCK_UN);
+        both = woken(0, freed) & woken(1, freed);
+    }
+    check(slept, "two threads waiting for one flock sleep");
+    check(both, "and both get it once it is freed");
+    for (int i = 0; i < 3 && !shared; i++) {
+        sys(NR_flock, fd, LOCK_EX);
+        start_waiter(0, LOCK_SH);
+        i64 turned = now_ms();
+        int kept = sys(NR_flock, fd, LOCK_SH) == 0;
+        shared = woken(0, turned) && kept;
+    }
+    check(shared, "turning an exclusive flock into a shared one lets in a reader that waits");
+    sys(NR_close, fd);
+}
+
 int cmain(void) {
     // Two opens: two open file descriptions of one file.
     int a = (int)sys(NR_openat, -100, "/tmp/locks", 0102 /* O_RDWR|O_CREAT */, 0600);
@@ -88,6 +201,7 @@ int cmain(void) {
     check(sys(NR_flock, a, LOCK_UN) == 0 && sys(NR_flock, b, LOCK_SH | LOCK_NB) == 0 && sys(NR_flock, a, LOCK_SH | LOCK_NB) == 0,
           "after unlock, two shared locks");
     check(sys(NR_flock, a, LOCK_EX | LOCK_NB) == -EAGAIN, "exclusive waits for the other shared lock");
+    flock_waiters();
 
     if (failures) {
         puts_("SOME CHECKS FAILED\n");

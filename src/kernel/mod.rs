@@ -2443,7 +2443,7 @@ impl Kernel {
             let key = self.futex_key(t, ctid, false);
             self.futex.wake(key, 1, u32::MAX);
         }
-        let last = {
+        let (last, files_done) = {
             let mut threads = proc.threads.lock().unwrap();
             // On its own host thread: its CPU time moves to the process's as it leaves
             // the list, under the lock readers sum them under.
@@ -2452,8 +2452,15 @@ impl Kernel {
             // A signal to the process may have been left to this thread (exit_signals,
             // kernel/signal.c). From here on no sender finds it.
             proc.pass_on(&threads, t.tid, !t.mask.load(Ordering::Relaxed));
-            threads.is_empty()
+            // The process's table, unless it is this thread's, or another goes on with it.
+            let files_done = t.own_files.is_none() && threads.iter().all(|x| x.own_files.is_some());
+            (threads.is_empty(), files_done)
         };
+        if files_done && !last {
+            // Two statements, as in process_exit.
+            let files = std::mem::replace(&mut *proc.files.lock().unwrap(), FdTable::empty());
+            drop(files);
+        }
         self.parent_thread_gone(t);
         if last {
             let status = proc.exiting.lock().unwrap().unwrap_or(code);

@@ -231,12 +231,16 @@ aren't the default. Choosing Custom for the Device opens it.
 | Time zone | The Mac's | Set again at every start, over a zone chosen inside Android |
 | Location | The main city of its time zone (the Googleplex for a zone with none, such as UTC) | Shown always. Where its GPS says it is: none, a place, a moving route, or coordinates. Changed while the device runs, it moves it at once |
 
-- **Start** boots a device in the window. Closing its window brings the list back; Quit
-  (⌘Q) stops it and quits.
+- **Start** boots a device in a window of its own, and the list stays, to
+  [start others beside it](#several-devices-at-once). Closing a device's window stops it
+  and brings the list forward; Quit (⌘Q) stops it too, and leaves the list where it is.
 - A device that is already running says so, and **Show** brings its window forward.
-  File > Show Device List (⇧⌘D) opens the list beside a running device, to start
-  another one: each runs in its own zeroemu, with its own adb serial. There is one list
-  at a time: chosen again, it brings the open list forward.
+- Closing the list leaves the devices running. File > Show Device List (⇧⌘D) brings it
+  back from any of them. There is one list at a time.
+- A running device's menu bar makes and starts others too. File > New Device… (⇧⌘N, as ⌘N
+  is Android's notifications) brings the list forward with the form open, and File > Start
+  Device has every device by name: choose one to start it, or, if it is ticked, to bring
+  its window forward. The list's own menu bar has both, with ⌘N.
 - A device's ⋯ menu, or a right click, edits it (its name and the settings above, for
   its next start, but for its location, which moves a running device at once), wipes
   its data, shows its files in Finder, or deletes it.
@@ -255,7 +259,9 @@ lists them in a terminal, with the `/data` a terminal boot keeps for each image,
 The app has no terminal, so:
 
 - What zeroemu would print goes to `~/Library/Logs/zeroemu/zeroemu.log`, with the run
-  before's as `zeroemu.previous.log`. Console opens them. Of Android's own log, only
+  before's as `zeroemu.previous.log`. The list and each device running have a log each:
+  the second is `zeroemu-2.log`, and so on, and a device's says which `/data` it has.
+  Console opens them. Of Android's own log, only
   init's is there, a few hundred lines a boot, since the rest adds thousands of lines a
   minute: `adb logcat` shows it.
 - If Android can't start, stops by itself, or zeroemu crashes, an alert says so, with
@@ -267,6 +273,25 @@ The app has no terminal, so:
   becomes Show.
 
 Quitting or closing a device's window stops it, and saves its `/data`.
+
+### Several devices at once
+
+Start one device from the list, then another: each runs in a zeroemu of its own, with its
+own `/data`, settings, log and adb serial. Their windows open side by side for as long as
+your screen has room, then a little to the right of the last one.
+
+In a terminal, run `zeroemu --device <name>` once for each, in a tab of its own.
+`adb devices` lists them as `emulator-5554`, `emulator-5556` and so on, each the first
+that was free as it started, and `adb -s emulator-5556 …` talks to that one. There are 16
+such names, shared with the Android Emulator; a device started after they are taken has no
+adb. Each boot prints its serial.
+
+- Two can't share a `/data`, so they must be different devices. They may have the same
+  system image. Running plain `zeroemu` twice uses the same `/data`, and the second then
+  keeps nothing.
+- Each takes a whole Android's memory, [about 3.3 GB](docs/PERFORMANCE.md) after a first
+  boot, and more with apps open. Each may use all your Mac's cores, unless its **CPU
+  cores** setting says fewer.
 
 ## The Android SDK pieces
 
@@ -427,7 +452,8 @@ phone's body and resized by its sides and bottom; it can't be maximized.
 - `zeroemu.exe` opened from Explorer shows the [list of devices](#as-a-mac-app) that the Mac
   app has: make one, start it, edit it, wipe its data, show its files or delete it. Closing a
   device's window brings the list back. **Show Device List** (Ctrl+Shift+D) opens it beside a
-  running device, to start another. From a terminal, `zeroemu` boots a device, as on a Mac.
+  running device, to start another; **New Device…** and **Start Device** in the menu do so
+  straight away. From a terminal, `zeroemu` boots a device, as on a Mac.
   Devices are kept in `%LOCALAPPDATA%\zeroemu\devices`, and what zeroemu would print, opened
   so, in `%LOCALAPPDATA%\zeroemu\zeroemu.log` (`zeroemu-2.log` for a second one at the same
   time).

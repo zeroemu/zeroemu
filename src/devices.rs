@@ -301,7 +301,8 @@ impl Device {
     pub fn running(&self) -> Option<Option<u32>> {
         let lock = lock_path(&self.data);
         let file = std::fs::File::open(&lock).ok()?;
-        match crate::hostfile::try_lock(&file) {
+        // Shared, so that two zeroemus looking at once don't each take the other for a boot.
+        match crate::hostfile::try_lock_shared(&file) {
             // Free: let go at once. A boot that tries this very moment tries again.
             Ok(()) => None,
             Err(std::fs::TryLockError::WouldBlock) => Some(std::fs::read_to_string(&lock).ok().and_then(|s| s.trim().parse().ok())),
@@ -356,7 +357,7 @@ pub(crate) fn lock_file(path: &Path) -> std::io::Result<Option<std::fs::File>> {
 }
 
 /// Whether `path` is still the file `file` was opened as.
-fn same_file(file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
+pub(crate) fn same_file(file: &std::fs::File, path: &Path) -> std::io::Result<bool> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;

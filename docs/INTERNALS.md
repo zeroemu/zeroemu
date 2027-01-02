@@ -161,6 +161,15 @@ src/gpu/form.rs, which the Mac's list uses too. `zeroemu.exe` is a console progr
 a console to itself was opened from Explorer, and then it lets the console go, writes to
 its log and shows the list (src/app.rs).
 
+A process runs one device, as Hypervisor.framework gives it one VM. So the list, on either
+system, starts each device in a zeroemu of its own (`app::start_device`), and several run at
+once with nothing shared but files: the device's `/data` and its lock, by which the list
+knows that it runs; `zeroemu-list.lock`, held by the zeroemu that shows the list, by which a
+device whose window closes finds it; `zeroemu-new-device`, by which a device's New Device
+asks the list for its form; and `zeroemu-windows.lock`, where each window's place on
+the screen is written as it opens, so that two devices started together don't take the same
+one (src/gpu/place.rs). Each zeroemu opened as an app locks a log of its own.
+
 A phone's frame (Device > Frame) is a picture of the phone from the front, with nothing
 where its screen is, in a layer over the renderer's view (src/gpu/window_macos/frame.rs).
 The window has no background of its own then, so it has the phone's outline and shadow,

@@ -220,12 +220,42 @@ pub fn open(display: super::Display) -> Result<(), String> {
         PREFERRED.set(scale);
         let work = work_area(h);
         place(h, scale, ((work.left + work.right) / 2, (work.top + work.bottom) / 2));
+        beside_others(h, work);
         make_tips(h);
         // For a mouse wheel's finger, which lifts once the wheel is still.
         SetTimer(h, 1, 50, None);
         ShowWindow(h, if background() { SW_SHOWNOACTIVATE } else { SW_SHOW });
     }
     Ok(())
+}
+
+/// Moves a new window across so that it covers none that other zeroemus have on the
+/// screen, the list's too, where there is room (place.rs).
+fn beside_others(win: HWND, work: RECT) {
+    unsafe extern "system" fn look(win: HWND, found: LPARAM) -> windows_sys::core::BOOL {
+        unsafe {
+            let (mut pid, mut class, mut r) = (0, [0u16; 64], RECT::default());
+            GetWindowThreadProcessId(win, &mut pid);
+            let n = GetClassNameW(win, class.as_mut_ptr(), 64).max(0) as usize;
+            let ours = [String::from("zeroemu"), list::CLASS.into()].contains(&String::from_utf16_lossy(&class[..n]));
+            if ours && pid != std::process::id() && IsWindowVisible(win) != 0 && IsIconic(win) == 0 && GetWindowRect(win, &mut r) != 0 {
+                (*(found as *mut Vec<(u32, RECT)>)).push((pid, r));
+            }
+        }
+        1
+    }
+    let plain = |r: &RECT| super::place::Rect { x: r.left as f64, y: r.top as f64, w: (r.right - r.left) as f64, h: (r.bottom - r.top) as f64 };
+    let (mut others, mut own) = (Vec::<(u32, RECT)>::new(), RECT::default());
+    unsafe {
+        GetWindowRect(win, &mut own);
+        let shown = || {
+            EnumWindows(Some(look), &raw mut others as LPARAM);
+            others.iter().map(|(pid, r)| (*pid, plain(r))).collect()
+        };
+        let pick = |others: &[super::place::Rect]| super::place::left_edge(plain(&work), plain(&own), others, 12.0 * unit(win), 32.0 * unit(win));
+        let x = super::place::claim(crate::app::places_path().as_deref(), std::process::id(), plain(&own), shown, pick);
+        SetWindowPos(win, null_mut(), x.round() as i32, own.top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
 }
 
 /// zeroemu's icon, for the taskbar: the Mac's file has it as PNGs, which Windows takes.
@@ -539,30 +569,43 @@ pub fn visit(what: &str) {
     unsafe { ShellExecuteW(null_mut(), open.as_ptr(), what.as_ptr(), null(), null(), SW_SHOWNORMAL) };
 }
 
-/// Brings forward the window of this class of the zeroemu that is process `pid`.
-fn activate(pid: u32, class: &str) {
+/// The window of this class of the zeroemu that is process `pid`, null if it has none.
+fn window_of(pid: u32, class: &str) -> HWND {
     struct Wanted {
         pid: u32,
         class: Vec<u16>,
+        found: HWND,
     }
     unsafe extern "system" fn look(win: HWND, wanted: LPARAM) -> windows_sys::core::BOOL {
         unsafe {
-            let w = &*(wanted as *const Wanted);
+            let w = &mut *(wanted as *mut Wanted);
             let (mut pid, mut class) = (0, [0u16; 64]);
             GetWindowThreadProcessId(win, &mut pid);
             GetClassNameW(win, class.as_mut_ptr(), 64);
             if pid != w.pid || !class.starts_with(&w.class) {
                 return 1;
             }
-            if IsIconic(win) != 0 {
-                ShowWindow(win, SW_RESTORE);
-            }
-            SetForegroundWindow(win);
+            w.found = win;
             0
         }
     }
-    let wanted = Wanted { pid, class: wide(class) };
-    unsafe { EnumWindows(Some(look), &raw const wanted as LPARAM) };
+    let mut wanted = Wanted { pid, class: wide(class), found: null_mut() };
+    unsafe { EnumWindows(Some(look), &raw mut wanted as LPARAM) };
+    wanted.found
+}
+
+/// Brings that window forward.
+pub fn activate(pid: u32, class: &str) {
+    let win = window_of(pid, class);
+    if win.is_null() {
+        return;
+    }
+    unsafe {
+        if IsIconic(win) != 0 {
+            ShowWindow(win, SW_RESTORE);
+        }
+        SetForegroundWindow(win);
+    }
 }
 
 /// The window of the zeroemu that shows the list of devices.

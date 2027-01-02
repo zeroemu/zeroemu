@@ -1,8 +1,8 @@
 //! zeroemu.app's list of devices (src/devices.rs), which it shows when it is opened
 //! with nothing to do: make a device from an installed system image, start one, and
-//! rename, wipe or delete one. Starting one ends the list, and this process boots it:
-//! a process runs one device, as Hypervisor.framework gives it one VM. AppKit through
-//! the same raw messages as the device's window (super).
+//! rename, wipe or delete one. Each device runs in a zeroemu of its own
+//! (app::start_device), so the list stays, and can start several. AppKit through the
+//! same raw messages as the device's window (super).
 
 use super::*;
 use crate::devices::{self, Device, Settings, Store};
@@ -60,9 +60,8 @@ thread_local! {
     static FORM: RefCell<Option<Form>> = const { RefCell::new(None) };
 }
 
-/// The list is done with: a device to boot, or None to quit.
+/// The list is done with.
 static DONE: AtomicBool = AtomicBool::new(false);
-static CHOSEN: Mutex<Option<String>> = Mutex::new(None);
 
 /// `f` with the list, if there is one. Not across an alert or a menu: those run
 /// events, which may want the list too.
@@ -70,29 +69,28 @@ fn with_list<R>(f: impl FnOnce(&mut List) -> R) -> Option<R> {
     LIST.with(|l| l.borrow_mut().as_mut().map(f))
 }
 
-/// The list's window until a device is chosen, which this returns, or None when the
-/// window is closed or zeroemu quit, or another zeroemu shows the list already, which
-/// this brings forward instead: one list at a time (app::hold_list).
-pub fn choose() -> Option<String> {
-    // Held while the list shows: let go when this returns, before a chosen device boots.
-    let _shown = match crate::app::hold_list() {
+/// The list's window until it is closed or zeroemu quits. When another zeroemu shows the
+/// list already, this brings that forward instead: one list at a time (app::hold_list).
+pub fn show() {
+    let lock = match crate::app::hold_list() {
         Ok(lock) => lock,
         Err(pid) => {
             if let Some(pid) = pid {
                 crate::gpu::activate_device_list(pid);
             }
-            return None;
+            return;
         }
     };
     let Some(store) = Store::open() else {
         let why = "HOME isn't set, so there's nowhere to keep them.";
         eprintln!("zeroemu can't keep devices: {why}");
         crate::gpu::alert_failure("zeroemu can't keep devices", why, None);
-        return None;
+        return;
     };
     let images = installed_images();
     store.adopt(&images, |i| crate::default_data_image(&i.system_img()));
     let show = !background();
+    let new = crate::app::new_asked();
     let mut timer = std::ptr::null_mut();
     with_pool(|| unsafe {
         register_in_background();
@@ -117,9 +115,9 @@ pub fn choose() -> Option<String> {
         // Nothing to start: the form at once, once the window is up. Not for a test
         // working the list from its FIFO, which the form would hold up.
         let fifo = std::env::var_os("ZEROEMU_LIST_FIFO").is_some();
-        if show && !fifo && with_list(|l| l.devices.is_empty()).unwrap_or(false) {
+        if new || show && !fifo && with_list(|l| l.devices.is_empty()).unwrap_or(false) {
             let f: unsafe extern "C" fn(Id, Id, Id, Id, f64) = std::mem::transmute(objc_msgSend as *const ());
-            f(list_object(), sel("performSelector:withObject:afterDelay:"), sel("newDevice:"), std::ptr::null_mut(), 0.3);
+            f(list_object(), sel("performSelector:withObject:afterDelay:"), sel("newDeviceAsked:"), std::ptr::null_mut(), 0.3);
         }
     });
     start_fifo();
@@ -132,11 +130,15 @@ pub fn choose() -> Option<String> {
                 msg_id(app, sel("sendEvent:"), event);
                 msg_void(app, sel("updateWindows"));
             }
+            // Chosen in a device's menu bar. Not seen while an alert is up, which runs events
+            // itself: the form comes after it.
+            if !DONE.load(Ordering::Acquire) && crate::app::new_asked() {
+                new_device_asked(list_object(), std::ptr::null_mut(), std::ptr::null_mut());
+            }
         });
     }
-    let chosen = CHOSEN.lock().unwrap().take();
-    // Nothing of the list may act once a device runs in this process: its timer, a
-    // New Device still pending, its table's calls, its FIFO reader.
+    // Nothing of the list may act any more: its timer, a New Device still pending, its
+    // table's calls, its FIFO reader.
     with_pool(|| unsafe {
         msg_void(timer, sel("invalidate"));
         msg_id(cls("NSObject"), sel("cancelPreviousPerformRequestsWithTarget:"), list_object());
@@ -149,7 +151,19 @@ pub fn choose() -> Option<String> {
     });
     LIST.with(|l| l.borrow_mut().take());
     stop_fifo();
-    chosen
+    crate::app::list_closed(lock);
+}
+
+/// New Device was chosen outside the list, or there is no device yet.
+extern "C" fn new_device_asked(this: Id, cmd: Id, sender: Id) {
+    if DONE.load(Ordering::Acquire) {
+        return;
+    }
+    // A test's, behind someone's work: a form would take the keyboard from them.
+    if background() {
+        return eprintln!("zeroemu: list: New Device was asked for");
+    }
+    new_device(this, cmd, sender);
 }
 
 /// ZEROEMU_LIST_SNAPSHOT=<dir>: draws the list and the form making a device, light and
@@ -298,7 +312,7 @@ unsafe fn build(store: Store, images: Vec<Image>) {
 
 /// Reads the devices again and shows them, keeping `select` (an id) or the selected
 /// device selected.
-fn refresh(select: Option<&str>) {
+pub(super) fn refresh(select: Option<&str>) {
     let Some(table) = with_list(|l| l.table) else { return };
     // AppKit calls back into the list (rows, view_for_row) from what these do, so
     // never while it is borrowed.
@@ -314,6 +328,7 @@ fn refresh(select: Option<&str>) {
         l.store.adopt(&l.images, |i| crate::default_data_image(&i.system_img()));
         l.devices = l.store.list();
         l.running = l.devices.iter().map(Device::running).collect();
+        settle(l);
         let row = keep.and_then(|id| l.devices.iter().position(|d| d.id == id));
         (row, l.devices.is_empty(), l.scroll, l.empty)
     }) else {
@@ -331,15 +346,25 @@ fn refresh(select: Option<&str>) {
     }
 }
 
+/// Forgets the devices that were starting and run now, or failed to. Whether any was.
+fn settle(l: &mut List) -> bool {
+    let List { devices, running, .. } = l;
+    crate::app::starting().settle(|id| devices.iter().zip(running.iter()).any(|(d, r)| d.id == id && r.is_some()))
+}
+
 /// One device's row: its name, its image and whether it runs, Start (or Show, for one
-/// running in another zeroemu) and a menu of the rest.
-unsafe fn device_row(row: i64, d: &Device, shown: &str, running: bool, installed: bool) -> Id {
+/// running) and a menu of the rest.
+unsafe fn device_row(row: i64, d: &Device, shown: &str, running: bool, starting: bool, installed: bool) -> Id {
     unsafe {
         let cell = msg0(msg0(cls("NSTableCellView"), sel("alloc")), sel("init"));
         let icon = image_view(symbol("iphone.gen3", 22.0), "secondaryLabelColor");
         let name = label(&d.name);
         msg_id(name, sel("setFont:"), font(13.0, WEIGHT_SEMIBOLD));
-        let detail = label(&if running { format!("{shown} · Running") } else { shown.to_string() });
+        let detail = label(&match (running, starting) {
+            (true, _) => format!("{shown} · Running"),
+            (_, true) => format!("{shown} · Starting…"),
+            _ => shown.to_string(),
+        });
         msg_id(detail, sel("setFont:"), font(11.0, 0.0));
         msg_id(detail, sel("setTextColor:"), msg0(cls("NSColor"), sel("secondaryLabelColor")));
         for l in [name, detail] {
@@ -352,7 +377,7 @@ unsafe fn device_row(row: i64, d: &Device, shown: &str, running: bool, installed
         let start = button(if running { "Show" } else { "Start" }, "startDevice:", row);
         msg_id(start, sel("setImage:"), symbol(if running { "macwindow" } else { "play.fill" }, 11.0));
         msg_i64(start, sel("setImagePosition:"), IMAGE_LEADING);
-        msg_bool(start, sel("setEnabled:"), (running || installed) as i8);
+        msg_bool(start, sel("setEnabled:"), (running || installed && !starting) as i8);
         if !installed {
             msg_id(start, sel("setToolTip:"), ns_str("Its system image isn't installed"));
         }
@@ -387,12 +412,13 @@ fn list_object() -> Id {
             return std::ptr::null_mut();
         }
         let action = "v24@0:8@16";
-        let methods: [(&str, *const c_void, &str); 21] = [
+        let methods: [(&str, *const c_void, &str); 22] = [
             ("numberOfRowsInTableView:", rows as *const c_void, "q24@0:8@16"),
             ("tableView:viewForTableColumn:row:", view_for_row as *const c_void, "@40@0:8@16@24q32"),
             ("startDevice:", start_device as *const c_void, action),
             ("startClicked:", start_clicked as *const c_void, action),
             ("newDevice:", new_device as *const c_void, action),
+            ("newDeviceAsked:", new_device_asked as *const c_void, action),
             ("deviceMenu:", device_menu as *const c_void, action),
             ("editDevice:", edit_device as *const c_void, action),
             ("modelChosen:", model_chosen as *const c_void, action),
@@ -426,16 +452,17 @@ extern "C" fn rows(_this: Id, _cmd: Id, _table: Id) -> i64 {
 }
 
 extern "C" fn view_for_row(_this: Id, _cmd: Id, _table: Id, _column: Id, row: i64) -> Id {
-    let Some((d, shown, running, installed)) = with_list(|l| {
+    let Some((d, shown, running, starting, installed)) = with_list(|l| {
         let i = usize::try_from(row).ok()?;
         let d = l.devices.get(i)?.clone();
         let running = l.running.get(i).is_some_and(Option::is_some);
-        Some((d.image_shown(&l.images), running, d.image(&l.images).is_some(), d)).map(|(shown, running, installed, d)| (d, shown, running, installed))
+        let (shown, installed) = (d.image_shown(&l.images), d.image(&l.images).is_some());
+        Some((shown, running, crate::app::starting().has(&d.id), installed, d)).map(|(shown, running, starting, installed, d)| (d, shown, running, starting, installed))
     })
     .flatten() else {
         return std::ptr::null_mut();
     };
-    unsafe { device_row(row, &d, &shown, running, installed) }
+    unsafe { device_row(row, &d, &shown, running, starting, installed) }
 }
 
 /// The device in `row`, and its process id if it is running in some zeroemu.
@@ -459,7 +486,12 @@ extern "C" fn start_clicked(_this: Id, _cmd: Id, _sender: Id) {
     }
 }
 
-/// Starts the device in `row` here, or brings forward the zeroemu running it.
+/// Whether the list started this device, and it isn't running yet.
+fn is_starting(d: &Device) -> bool {
+    crate::app::starting().has(&d.id)
+}
+
+/// Starts the device in `row`, or brings forward the zeroemu running it.
 fn start(row: i64) {
     let Some((d, running)) = device_at(row) else { return };
     // Running already, perhaps since the list last looked.
@@ -470,22 +502,33 @@ fn start(row: i64) {
         }
         return;
     }
+    if is_starting(&d) {
+        return;
+    }
     let installed = with_list(|l| d.image(&l.images).is_some()).unwrap_or(false);
     if !installed {
         let fix = sdk::find().map(|s| s.sdkmanager(&d.package)).unwrap_or_default();
         show_alert(&format!("{}'s system image isn't installed", d.name), &format!("{}\n\nInstall it with:\n{fix}", d.package), &["OK"]);
         return;
     }
-    choose_device(d.id);
-}
-
-fn choose_device(id: String) {
-    // By id, which `--device` takes as such: a name may be another device's id.
-    *CHOSEN.lock().unwrap() = Some(format!("id:{id}"));
-    DONE.store(true, Ordering::Release);
+    match crate::app::start_device(&d.id) {
+        Ok(()) => {
+            refresh(Some(&d.id));
+        }
+        Err(e) => {
+            eprintln!("zeroemu: {} didn't start: {e}", d.name);
+            show_alert(&format!("{} didn't start", d.name), &e, &["OK"]);
+        }
+    }
 }
 
 extern "C" fn new_device(_this: Id, _cmd: Id, _sender: Id) {
+    make_device();
+    // Asked for again while the form was up: that was it.
+    crate::app::new_asked();
+}
+
+fn make_device() {
     refresh(None);
     let Some(have_images) = with_list(|l| {
         l.supports = None;
@@ -709,14 +752,15 @@ extern "C" fn image_chosen(_this: Id, _cmd: Id, _sender: Id) {
 unsafe fn fill_menu(menu: Id, row: i64) {
     unsafe {
         msg_void(menu, sel("removeAllItems"));
-        let Some((_, running)) = device_at(row) else { return };
+        let Some((d, running)) = device_at(row) else { return };
+        let starting = is_starting(&d);
         let me = list_object();
         let items: [(&str, &str, bool); 5] = [
-            (if running.is_some() { "Show" } else { "Start" }, "startDevice:", true),
+            (if running.is_some() { "Show" } else { "Start" }, "startDevice:", !starting),
             ("Edit…", "editDevice:", true),
-            ("Wipe Data…", "wipeDevice:", running.is_none()),
+            ("Wipe Data…", "wipeDevice:", running.is_none() && !starting),
             ("Show in Finder", "revealDevice:", true),
-            ("Delete…", "deleteDevice:", running.is_none()),
+            ("Delete…", "deleteDevice:", running.is_none() && !starting),
         ];
         for (i, (title, action, enabled)) in items.into_iter().enumerate() {
             if i == 1 || i == 4 {
@@ -854,19 +898,12 @@ extern "C" fn became_active(_this: Id, _cmd: Id, _note: Id) {
     if DONE.load(Ordering::Acquire) || background() {
         return;
     }
-    if let Some(window) = with_list(|l| l.window) {
-        unsafe {
-            let is_miniaturized: unsafe extern "C" fn(Id, Id) -> i8 = std::mem::transmute(objc_msgSend as *const ());
-            if is_miniaturized(window, sel("isMiniaturized")) != 0 {
-                msg_id(window, sel("deminiaturize:"), std::ptr::null_mut());
-            }
-        }
-    }
+    with_list(|l| l.window).into_iter().for_each(restore);
 }
 
-/// Every two seconds: shows devices that started or stopped in another zeroemu.
+/// Every two seconds: shows devices that started or stopped.
 extern "C" fn tick(_this: Id, _cmd: Id, _timer: Id) {
-    let changed = with_list(|l| l.devices.iter().map(Device::running).collect::<Vec<_>>() != l.running).unwrap_or(false);
+    let changed = with_list(|l| l.devices.iter().map(Device::running).collect::<Vec<_>>() != l.running || settle(l)).unwrap_or(false);
     if changed {
         refresh(None);
     }
@@ -1299,7 +1336,7 @@ fn copy_text(text: &str) {
 // ---- The menu bar while the list shows ----
 
 /// The application's menu, File with New Device, Edit (which the form's text fields
-/// need for copy and paste), Window and Help. Quit quits at once: no device runs yet.
+/// need for copy and paste), Window and Help. Quit quits at once: no device runs here.
 unsafe fn set_up_list_menus(app: Id) {
     let none = std::ptr::null_mut();
     unsafe {
@@ -1317,6 +1354,7 @@ unsafe fn set_up_list_menus(app: Id) {
         ]);
         submenu(bar, "File", &[
             menu_item("New Device…", "newDevice:", "n", COMMAND_MASK, 0, me),
+            start_menu::item(),
             none,
             menu_item("Close", "performClose:", "w", COMMAND_MASK, 0, none),
         ]);
@@ -1349,7 +1387,8 @@ unsafe fn set_up_list_menus(app: Id) {
 
 /// ZEROEMU_LIST_FIFO=<path>: lines from this host FIFO work the list for tests run
 /// behind someone's work: `new <name>` makes a device of the tested image (or the
-/// first that boots), `start <name>` starts one, `quit` closes the list.
+/// first that boots), `start <name>` starts one, `menu Menu/Item` chooses an item of the
+/// menu bar, `quit` closes the list.
 fn start_fifo() {
     let Ok(path) = std::env::var("ZEROEMU_LIST_FIFO") else { return };
     let _ = std::thread::Builder::new().name("list-fifo".into()).spawn(move || {
@@ -1361,8 +1400,8 @@ fn start_fifo() {
                     return;
                 }
                 // The list's last line: what follows is for a list opened after it,
-                // which reads the same FIFO (app::open_list passes it on).
-                let last = matches!(line.split_whitespace().next(), Some("start" | "quit"));
+                // which reads the same FIFO (app::open_another passes it on).
+                let last = line.trim() == "quit";
                 on_ui_thread(Box::new(move || fifo_line(&line)));
                 if last {
                     return;
@@ -1405,6 +1444,7 @@ fn fifo_line(line: &str) {
             Some(Err(e)) => eprintln!("zeroemu: list: start {rest}: {e}"),
             None => {}
         },
+        "menu" => super::choose_menu_item(rest),
         "quit" => DONE.store(true, Ordering::Release),
         _ => eprintln!("zeroemu: list: unknown line {line:?}"),
     }

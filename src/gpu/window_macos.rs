@@ -32,6 +32,7 @@ mod frame;
 pub mod list;
 mod location_menu;
 mod size;
+mod start_menu;
 
 static APP: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
 /// The window's title: the device's name, for the Window menu and Mission Control.
@@ -300,6 +301,7 @@ pub fn open(display: super::Display) -> Result<(), String> {
         // window for full screen and turn it as it leaves (windowDidExitFullScreen:).
         msg_id(window, sel("setDelegate:"), controls_object());
         msg_void(window, sel("center"));
+        beside_others(window, vis);
         size::on_screen_from_top(window, vis);
         set_up_menus(app);
         if background() {
@@ -343,8 +345,64 @@ pub fn open(display: super::Display) -> Result<(), String> {
     }
 }
 
+/// Moves a new window across so that it covers none that other zeroemus have on the
+/// screen, the list's too, where there is room (place.rs).
+unsafe fn beside_others(window: *mut c_void, vis: NSRect) {
+    let plain = |r: NSRect| place::Rect { x: r.origin.x, y: r.origin.y, w: r.size.width, h: r.size.height };
+    unsafe {
+        let own = msg_rect(window, sel("frame"));
+        let shown = || other_windows().into_iter().map(|(pid, r)| (pid, plain(r))).collect();
+        let pick = |others: &[place::Rect]| place::left_edge(plain(vis), plain(own), others, 12.0, 32.0);
+        let x = place::claim(crate::app::places_path().as_deref(), std::process::id(), plain(own), shown, pick);
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void, NSPoint) = std::mem::transmute(objc_msgSend as *const ());
+        f(window, sel("setFrameOrigin:"), NSPoint { x, y: own.origin.y });
+    }
+}
+
+/// The windows other zeroemus have on the screen: whose, by process id, and their frames as
+/// AppKit has them. Who has a window and where is anyone's to ask: only its title and
+/// picture need permission.
+unsafe fn other_windows() -> Vec<(u32, NSRect)> {
+    const ON_SCREEN_ONLY: u32 = 1;
+    const WITHOUT_DESKTOP: u32 = 16;
+    unsafe {
+        // The first screen's top left is where the window server counts from, down; AppKit
+        // counts up from its bottom left.
+        let first = msg0(msg0(cls("NSScreen"), sel("screens")), sel("firstObject"));
+        if first.is_null() {
+            return Vec::new();
+        }
+        let top = msg_rect(first, sel("frame")).size.height;
+        let list = CGWindowListCopyWindowInfo(ON_SCREEN_ONLY | WITHOUT_DESKTOP, 0); // a CFArray is an NSArray
+        if list.is_null() {
+            return Vec::new();
+        }
+        let of = |info: *mut c_void, key: &str| msg_id_ret(info, sel("objectForKey:"), ns_str(key));
+        let found = (0..msg_i64_ret(list, sel("count"))).filter_map(|i| {
+            let info = msg_i64_id_ret(list, sel("objectAtIndex:"), i);
+            let (owner, bounds) = (of(info, "kCGWindowOwnerName"), of(info, "kCGWindowBounds"));
+            let number = |key: &str| Some(of(info, key)).filter(|n| !n.is_null()).map(|n| msg_i64_ret(n, sel("integerValue")));
+            // Layer 0 is ordinary windows: not menus, nor the Dock's.
+            let pid = number("kCGWindowOwnerPID")? as u32;
+            if number("kCGWindowLayer") != Some(0) || pid == std::process::id() || owner.is_null() || bounds.is_null() || rust_str(owner) != "zeroemu" {
+                return None;
+            }
+            let mut r = NSRect { origin: NSPoint { x: 0.0, y: 0.0 }, size: NSSize { width: 0.0, height: 0.0 } };
+            CGRectMakeWithDictionaryRepresentation(bounds, &mut r).then(|| {
+                r.origin.y = top - r.origin.y - r.size.height;
+                (pid, r)
+            })
+        });
+        let found = found.collect();
+        CFRelease(list);
+        found
+    }
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
+    fn CGWindowListCopyWindowInfo(option: u32, relative_to: u32) -> *mut c_void;
+    fn CGRectMakeWithDictionaryRepresentation(dict: *const c_void, rect: *mut NSRect) -> bool;
     static kCGColorSpaceSRGB: *const c_void;
     fn CGColorSpaceCreateWithName(name: *const c_void) -> *mut c_void;
     fn CGColorSpaceRelease(cs: *mut c_void);
@@ -1141,6 +1199,7 @@ pub fn pump_for(secs: f64) {
 
 use super::controls::{Action, Key, Shortcut};
 use super::frames::{self, Shape};
+use super::place;
 
 /// The one object that zeroemu's toolbar items and menu items send their action to
 /// (the Location button's by its menu's items), that the toolbar asks for its items,
@@ -1154,6 +1213,7 @@ const TAG_HELP: i64 = 100;
 const TAG_GAPS: i64 = 101;
 const TAG_ABOUT: i64 = 102;
 const TAG_LIST: i64 = 103;
+const TAG_NEW: i64 = 104;
 
 /// The toolbar's items at first, in order, with the Location menu's
 /// (location_menu::TOOLBAR_ITEM) before the fourth; Customize Toolbar offers these and
@@ -1201,13 +1261,14 @@ fn controls_object() -> *mut c_void {
             return std::ptr::null_mut();
         }
         // Type encodings as the runtime has them for these selectors' protocols.
-        let methods: [(&str, *const c_void, &str); 15] = [
+        let methods: [(&str, *const c_void, &str); 16] = [
             ("deviceAction:", device_action as *const c_void, "v24@0:8@16"),
             ("validateMenuItem:", validate_menu_item as *const c_void, "B24@0:8@16"),
             ("toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:", toolbar_item as *const c_void, "@36@0:8@16@24B32"),
             ("toolbarDefaultItemIdentifiers:", toolbar_default as *const c_void, "@24@0:8@16"),
             ("toolbarAllowedItemIdentifiers:", toolbar_allowed as *const c_void, "@24@0:8@16"),
             ("applicationShouldTerminate:", should_terminate as *const c_void, "Q24@0:8@16"),
+            ("applicationDidBecomeActive:", became_active as *const c_void, "v24@0:8@16"),
             ("windowWillUseStandardFrame:defaultFrame:", standard_frame as *const c_void, "{CGRect={CGPoint=dd}{CGSize=dd}}56@0:8@16{CGRect={CGPoint=dd}{CGSize=dd}}24"),
             ("windowWillEnterFullScreen:", entering_full_screen as *const c_void, "v24@0:8@16"),
             ("windowDidFailToEnterFullScreen:", left_full_screen as *const c_void, "v24@0:8@16"),
@@ -1237,6 +1298,7 @@ extern "C" fn device_action(_this: *mut c_void, _cmd: *mut c_void, sender: *mut 
         TAG_GAPS => open_url("https://github.com/zeroemu/zeroemu/blob/main/docs/KNOWN-GAPS.md"),
         TAG_ABOUT => about(),
         TAG_LIST => show_list(),
+        TAG_NEW => new_device(),
         t if location_menu::is_tag(t) => location_menu::chosen(t),
         t if frame::is_tag(t) => frame::chosen(t),
         t if size::is_tag(t) => size::chosen(t),
@@ -1348,6 +1410,21 @@ extern "C" fn should_terminate(_this: *mut c_void, _cmd: *mut c_void, _app: *mut
     0
 }
 
+/// Brought forward, by the list or another device's menu, a minimized window comes back.
+extern "C" fn became_active(_this: *mut c_void, _cmd: *mut c_void, _note: *mut c_void) {
+    restore(WINDOW.load(Ordering::Acquire));
+}
+
+/// Takes `window` out of the Dock if it is minimized, unless it is to stay behind.
+fn restore(window: *mut c_void) {
+    unsafe {
+        let is_miniaturized: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i8 = std::mem::transmute(objc_msgSend as *const ());
+        if !background() && !window.is_null() && is_miniaturized(window, sel("isMiniaturized")) != 0 {
+            msg_id(window, sel("deminiaturize:"), std::ptr::null_mut());
+        }
+    }
+}
+
 /// File > Show Device List: the list another zeroemu shows already, brought forward
 /// (chosen again, it doesn't open a second), or the list in a zeroemu of its own.
 fn show_list() {
@@ -1360,6 +1437,18 @@ fn show_list() {
                 eprintln!("zeroemu: the list of devices didn't open: {e}");
                 unsafe { NSBeep() };
             }
+        }
+    }
+}
+
+/// File > New Device…: the list's form, as it would hold up the device here. In the list
+/// that shows already, or in one opened for it.
+fn new_device() {
+    match crate::app::ask_for_new() {
+        Ok(pid) => pid.into_iter().for_each(crate::gpu::activate_device_list),
+        Err(e) => {
+            eprintln!("zeroemu: the list of devices didn't open: {e}");
+            unsafe { NSBeep() };
         }
     }
 }
@@ -1574,9 +1663,15 @@ unsafe fn set_up_menus(app: *mut c_void) {
             none,
             menu_item("Quit zeroemu", "terminate:", "q", COMMAND_MASK, 0, none),
         ]);
-        // zeroemu.app's list of devices, in a zeroemu of its own, to start another.
+        // zeroemu.app's other devices, and its list of them in a zeroemu of its own.
         if crate::app::bundle().is_some() {
-            submenu(bar, "File", &[menu_item("Show Device List", "deviceAction:", "D", COMMAND_MASK, TAG_LIST, me), none, action_item(Action::Screenshot)]);
+            submenu(bar, "File", &[
+                menu_item("New Device…", "deviceAction:", "N", COMMAND_MASK, TAG_NEW, me), // ⌘N is Android's
+                start_menu::item(),
+                menu_item("Show Device List", "deviceAction:", "D", COMMAND_MASK, TAG_LIST, me),
+                none,
+                action_item(Action::Screenshot),
+            ]);
         } else {
             submenu(bar, "File", &[action_item(Action::Screenshot)]);
         }
@@ -2037,6 +2132,11 @@ pub fn choose_menu_item(path: &str) {
                 menu = if at >= 0 { msg0(msg_i64_id_ret(menu, sel("itemAtIndex:"), at), sel("submenu")) } else { std::ptr::null_mut() };
                 if menu.is_null() {
                     break;
+                }
+                // One filled as it opens (start_menu) is filled now, as AppKit would.
+                let filler = msg0(menu, sel("delegate"));
+                if !filler.is_null() {
+                    msg_id(filler, sel("menuNeedsUpdate:"), menu);
                 }
             }
             let at = if menu.is_null() { -1 } else { msg_id_i64_ret(menu, sel("indexOfItemWithTitle:"), ns_str(title)) };

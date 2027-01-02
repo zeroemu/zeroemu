@@ -254,14 +254,17 @@ fn main() -> ExitCode {
         };
     }
     let mut args: Vec<String> = app::args().collect();
-    // Opened with nothing to do: the app's list of devices, which boots one here.
-    let from_list = as_app && args.is_empty();
-    if from_list {
-        match gpu::choose_device() {
-            Some(id) => args = vec!["--device".into(), id],
-            None => return ExitCode::SUCCESS,
-        }
+    // Opened with nothing to do: the app's list of devices, which starts each in a
+    // zeroemu of its own.
+    if as_app && args.is_empty() {
+        gpu::show_device_list();
+        return ExitCode::SUCCESS;
     }
+    let from_list = as_app && args[0] == app::FROM_LIST;
+    if from_list {
+        args.remove(0);
+    }
+    let device = args.get(1).filter(|_| from_list).cloned();
     let result = run(args);
     kernel::flush_connections(std::time::Duration::from_secs(1));
     kernel::trace::flush();
@@ -279,14 +282,20 @@ fn main() -> ExitCode {
                 gpu::alert_failure("Android stopped", &why, log.as_deref());
             } else if from_list && !gpu::quit_chosen() {
                 // The device's window was closed, or Android powered off: back to the
-                // list, in a zeroemu of its own, unless one shows it already.
+                // list, opened again if it was closed meanwhile.
                 app::back_to_list();
             }
             ExitCode::from(code as u8)
         }
         Err(e) => {
             eprintln!("zeroemu: {e}");
-            if as_app && !kernel::session_ending() {
+            // Started twice at once, from the list and a device's menu: it runs, and comes
+            // forward as it would if chosen now.
+            let running = || devices::Store::open()?.find(&device?).ok()?.running();
+            if let Some(pid) = running().filter(|pid| *pid != Some(std::process::id())) {
+                eprintln!("zeroemu: that one comes forward");
+                pid.into_iter().for_each(gpu::activate_device);
+            } else if as_app && !kernel::session_ending() {
                 gpu::alert_failure("zeroemu can't run Android", &e, log.as_deref());
             }
             ExitCode::from(if PROGRAM.load(Ordering::Relaxed) { 127 } else { 1 })

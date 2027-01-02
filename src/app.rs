@@ -53,7 +53,8 @@ fn launch_services_arg(arg: &str) -> bool {
 
 /// Where the app's output goes, where Console looks for apps' logs:
 /// ~/Library/Logs/zeroemu/zeroemu.log, with the run before's beside it. On Windows, with
-/// the devices.
+/// the devices. The list and each device it starts have a zeroemu of their own, and so a
+/// log (`take_log`).
 #[cfg(unix)]
 fn log_path() -> Option<PathBuf> {
     let home = std::env::var_os("HOME")?;
@@ -66,56 +67,63 @@ fn log_path() -> Option<PathBuf> {
 }
 
 /// What says that the log is this zeroemu's, while it has it.
-#[cfg(windows)]
 static LOG_LOCK: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
 
-/// Sends stdout and stderr to the log, keeping the last run's as
+/// A log no running zeroemu writes to, and its lock: `first`, or else zeroemu-2.log and
+/// so on beside it. What it held is kept as zeroemu.previous.log (zeroemu-2.previous.log).
+/// An empty one held nothing: another zeroemu is between the renaming and the new log, or
+/// ended there, and what it renamed is the last run's.
+fn take_log(first: &Path) -> Option<(PathBuf, std::fs::File)> {
+    let locked = |path: &Path| {
+        let file = open_lock(path).ok()?;
+        crate::hostfile::try_lock(&file).ok()?;
+        // Another zeroemu may have renamed it meanwhile, and have the log there now.
+        crate::devices::same_file(&file, path).ok()?.then_some(file)
+    };
+    (1..100).find_map(|n| {
+        let path = if n == 1 { first.to_path_buf() } else { first.with_file_name(format!("zeroemu-{n}.log")) };
+        let was = locked(&path)?;
+        if was.metadata().is_ok_and(|m| m.len() == 0) {
+            return Some((path, was));
+        }
+        let _ = std::fs::rename(&path, path.with_extension("previous.log"));
+        let now = locked(&path)?;
+        Some((path, now))
+    })
+}
+
+/// Sends stdout and stderr to a log of this zeroemu's own, keeping the last run's as
 /// zeroemu.previous.log. Returns the log's path, or None if it can't be written, when
 /// what zeroemu prints goes nowhere, as it did.
 pub fn start_log() -> Option<PathBuf> {
+    // The console that came with it, an empty window, goes either way.
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Console::FreeConsole()
+    };
+    let (path, mine) = take_log(&log_path()?)?;
+    *LOG_LOCK.lock().unwrap() = Some(mine);
+    let file = std::fs::OpenOptions::new().append(true).open(&path).ok()?;
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
-        let path = log_path()?;
-        std::fs::create_dir_all(path.parent()?).ok()?;
-        let _ = std::fs::rename(&path, path.with_file_name("zeroemu.previous.log"));
-        let file = std::fs::OpenOptions::new().create(true).append(true).open(&path).ok()?;
         unsafe {
             libc::dup2(file.as_raw_fd(), 1);
             libc::dup2(file.as_raw_fd(), 2);
         }
-        eprintln!("zeroemu {}, opened as an app", env!("CARGO_PKG_VERSION"));
-        Some(path)
     }
     #[cfg(windows)]
     {
         use std::os::windows::io::IntoRawHandle;
-        use windows_sys::Win32::System::Console::{FreeConsole, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
-        // The console that came with it, an empty window, goes either way.
-        unsafe { FreeConsole() };
-        let first = log_path()?;
-        std::fs::create_dir_all(first.parent()?).ok()?;
-        // Another zeroemu may be running, and writing to its own: that one is left to it.
-        let (path, mine) = (1..100).find_map(|n| {
-            let path = if n == 1 { first.clone() } else { first.with_file_name(format!("zeroemu-{n}.log")) };
-            let was = open_lock(&path).ok()?;
-            crate::hostfile::try_lock(&was).ok()?;
-            let _ = std::fs::rename(&path, path.with_extension("previous.log"));
-            let now = open_lock(&path).ok()?;
-            crate::hostfile::try_lock(&now).ok()?;
-            Some((path, now))
-        })?;
-        *LOG_LOCK.lock().unwrap() = Some(mine);
-        let file = std::fs::OpenOptions::new().append(true).open(&path).ok()?.into_raw_handle();
+        use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
+        let file = file.into_raw_handle();
         unsafe {
             SetStdHandle(STD_OUTPUT_HANDLE, file);
             SetStdHandle(STD_ERROR_HANDLE, file);
         }
-        eprintln!("zeroemu {}, opened as an app", env!("CARGO_PKG_VERSION"));
-        Some(path)
     }
-    #[cfg(not(any(unix, windows)))]
-    None
+    eprintln!("zeroemu {}, opened as an app", env!("CARGO_PKG_VERSION"));
+    Some(path)
 }
 
 /// The bundle this zeroemu runs from: <x>.app, three folders up from the binary.
@@ -129,14 +137,14 @@ pub fn bundle() -> Option<PathBuf> {
 // ---- Which zeroemu shows the list of devices ----
 //
 // One zeroemu at a time shows the list, and holds zeroemu-list.lock beside its
-// application data while it does, with its process id in it. The lock says whether
-// the list File > Show Device List opened is still there or has started a device.
+// application data while it does, with its process id in it. The devices it starts run
+// in zeroemus of their own, which find it by that lock (File > Show Device List).
 
 fn list_lock_path() -> Option<PathBuf> {
     Some(crate::data_dirs()?.0.with_file_name("zeroemu-list.lock"))
 }
 
-fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
+pub(crate) fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -187,6 +195,49 @@ fn hold_at(path: &Path, tries: u32) -> Result<Option<ListLock>, Option<u32>> {
     Err(holder(path))
 }
 
+/// A device's New Device is asked of the list, as the form is the list's, by this file
+/// beside its lock. So it isn't lost on a list that is opening, has a message up, or closes.
+fn asked_path() -> Option<PathBuf> {
+    Some(crate::data_dirs()?.0.with_file_name("zeroemu-new-device"))
+}
+
+/// Has the list open its form for a new device: the one that shows, whose process id this
+/// returns if it said, or one opened now. The file is there before the look at the lock,
+/// and a list that closes looks for it after letting the lock go (`list_closed`): one of
+/// the two sees the other.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub fn ask_for_new() -> Result<Option<u32>, String> {
+    let path = asked_path().ok_or("there's nowhere that devices are kept")?;
+    open_lock(&path).and_then(|f| f.set_modified(std::time::SystemTime::now())).map_err(|e| format!("{}: {e}", path.display()))?;
+    match list_shown_by() {
+        Some(pid) => Ok(pid),
+        None => open_list().map(|()| None),
+    }
+}
+
+/// For the list: whether New Device was asked for since it last looked.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub fn new_asked() -> bool {
+    asked_path().is_some_and(|p| asked_at(&p) && std::fs::remove_file(p).is_ok())
+}
+
+/// Not long ago: what a list that never came up left isn't for one opened much later.
+fn asked_at(path: &Path) -> bool {
+    let at = std::fs::metadata(path).and_then(|m| m.modified());
+    at.is_ok_and(|at| at.elapsed().is_ok_and(|e| e < std::time::Duration::from_secs(60)))
+}
+
+/// The list is closed, and `lock` let go. New Device asked for meanwhile opens it again.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub fn list_closed(lock: Option<ListLock>) {
+    drop(lock);
+    if asked_path().is_some_and(|p| asked_at(&p))
+        && let Err(e) = open_list()
+    {
+        eprintln!("zeroemu: the list of devices didn't open: {e}");
+    }
+}
+
 /// Whether another zeroemu shows the list: Some, with its process id if it said.
 /// Shared, so that two zeroemus looking at once (two devices closed together) don't
 /// each take the other for a list.
@@ -203,16 +254,15 @@ fn shown_at(path: &Path) -> Option<Option<u32>> {
 }
 
 /// The device of a zeroemu the list started stopped, not by Quit: the list again,
-/// unless a zeroemu shows it already (one File > Show Device List opened, still
-/// open), as this one's VM can't be made again. Two lists opened at once (two devices
-/// closed together) end as one: the second to start finds the first's lock.
+/// brought forward if a zeroemu shows it still, or else opened in one of its own, as
+/// this one's VM can't be made again. Two lists opened at once (two devices closed
+/// together) end as one: the second to start finds the first's lock.
 pub fn back_to_list() {
     match list_shown_by() {
         Some(Some(pid)) => crate::gpu::activate_device_list(pid),
         Some(None) => {}
         None => {
             // This one is done: the next may have its log.
-            #[cfg(windows)]
             LOG_LOCK.lock().unwrap().take();
             if let Err(e) = open_list() {
                 eprintln!("zeroemu: the list of devices didn't open: {e}");
@@ -221,12 +271,34 @@ pub fn back_to_list() {
     }
 }
 
-/// Opens the app's list of devices in a zeroemu of its own, as `open -n` does: one
-/// process runs one device, and this one may be running one, or be about to exit.
-/// What this one was given of HOME, the SDK's variables and ZEROEMU_*'s goes with it,
-/// as LaunchServices would give it launchd's: a test's scratch HOME and its FIFOs.
-#[cfg(not(windows))]
+/// Opens the app's list of devices in a zeroemu of its own, as this one runs a device,
+/// or is about to exit.
 pub fn open_list() -> Result<(), String> {
+    open_another(&[])
+}
+
+/// What the list gives a zeroemu it starts a device in, before --device: that one goes
+/// back to the list when its window is closed (`back_to_list`).
+pub const FROM_LIST: &str = "--from-list";
+
+/// Starts a device of the list in a zeroemu of its own: a process runs one device, as
+/// Hypervisor.framework gives it one VM, and the list stays, to start others.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub fn start_device(id: &str) -> Result<(), String> {
+    // A unit test's would be the test again.
+    if !cfg!(test) {
+        // By id, which --device takes as such: a name may be another device's id.
+        open_another(&[FROM_LIST, "--device", &format!("id:{id}")])?;
+    }
+    starting().add(id);
+    Ok(())
+}
+
+/// Opens another zeroemu.app with these arguments, as `open -n` does. What this one was
+/// given of HOME, the SDK's variables and ZEROEMU_*'s goes with it, as LaunchServices
+/// would give it launchd's: a test's scratch HOME and its FIFOs.
+#[cfg(not(windows))]
+fn open_another(args: &[&str]) -> Result<(), String> {
     let bundle = bundle().ok_or("zeroemu isn't running from zeroemu.app")?;
     let mut open = std::process::Command::new("/usr/bin/open");
     open.arg("-n");
@@ -242,22 +314,26 @@ pub fn open_list() -> Result<(), String> {
             open.arg("--env").arg(pair);
         }
     }
-    match open.arg(&bundle).status() {
+    open.arg(&bundle);
+    if !args.is_empty() {
+        open.arg("--args").args(args);
+    }
+    match open.status() {
         Ok(s) if s.success() => Ok(()),
         Ok(s) => Err(format!("open -n {} exited with {s}", bundle.display())),
         Err(e) => Err(format!("/usr/bin/open: {e}")),
     }
 }
 
-/// The list of devices in a zeroemu of its own, as Explorer would open it: one process
-/// runs one device, and this one may be running one, or be about to exit.
+/// Opens another zeroemu with these arguments, as Explorer would.
 #[cfg(windows)]
-pub fn open_list() -> Result<(), String> {
+fn open_another(args: &[&str]) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use windows_sys::Win32::System::Threading::DETACHED_PROCESS;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let list = Command::new(&exe)
+    let other = Command::new(&exe)
+        .args(args)
         .creation_flags(DETACHED_PROCESS)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -265,8 +341,50 @@ pub fn open_list() -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("{}: {e}", exe.display()))?;
     // This one is in use, so it may say who comes forward next.
-    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(list.id()) };
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(other.id()) };
     Ok(())
+}
+
+/// Where zeroemus write down the places their windows take as they open
+/// (gpu/place.rs), beside the application data, as the list's lock is.
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub fn places_path() -> Option<PathBuf> {
+    Some(crate::data_dirs()?.0.with_file_name("zeroemu-windows.lock"))
+}
+
+/// Devices this zeroemu started, from its list or its menu, whose zeroemus haven't got as
+/// far as holding their /data, which is when they show as running
+/// (devices::Device::running): not to be started again meanwhile.
+#[derive(Default)]
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+pub struct Starting(Vec<(String, std::time::Instant)>);
+
+static STARTING: std::sync::Mutex<Starting> = std::sync::Mutex::new(Starting(Vec::new()));
+
+pub fn starting() -> std::sync::MutexGuard<'static, Starting> {
+    STARTING.lock().unwrap_or_else(|p| p.into_inner())
+}
+
+#[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
+impl Starting {
+    /// One that isn't running by now has failed, and said why itself: it may be started
+    /// again. A zeroemu takes a second or two to get there, or several on a busy host.
+    const LONGEST: std::time::Duration = std::time::Duration::from_secs(20);
+
+    pub fn add(&mut self, id: &str) {
+        self.0.push((id.to_string(), std::time::Instant::now()));
+    }
+
+    pub fn has(&self, id: &str) -> bool {
+        self.0.iter().any(|(i, _)| i == id)
+    }
+
+    /// Forgets the devices that run now, or have had their time. Whether any was.
+    pub fn settle(&mut self, runs: impl Fn(&str) -> bool) -> bool {
+        let before = self.0.len();
+        self.0.retain(|(id, since)| !runs(id) && since.elapsed() < Self::LONGEST);
+        self.0.len() != before
+    }
 }
 
 /// Why a boot of zeroemu.app ended that nobody asked to end, for an alert: None for a
@@ -305,6 +423,65 @@ mod tests {
         assert!(stopped_by_itself(1, Some("bootloader")).is_some_and(|w| w.contains("\"bootloader\"")));
         assert!(stopped_by_itself(137, None).is_some_and(|w| w.contains("signal 9")));
         assert!(stopped_by_itself(3, None).is_some_and(|w| w.contains("status 3")));
+    }
+
+    #[test]
+    fn a_device_is_starting_until_it_runs_or_has_had_its_time() {
+        let mut s = Starting::default();
+        s.add("a");
+        s.add("b");
+        assert!(!s.settle(|_| false) && s.has("a") && s.has("b"));
+        assert!(s.settle(|id| id == "a") && !s.has("a") && s.has("b"));
+        s.0[0].1 -= Starting::LONGEST;
+        assert!(s.settle(|_| false) && !s.has("b"));
+    }
+
+    #[test]
+    fn each_zeroemu_has_a_log_of_its_own_and_keeps_the_last_runs() {
+        let dir = lock_path("logs").with_file_name("logs");
+        let first = dir.join("zeroemu.log");
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
+        let write = |path: &Path, text: &str| std::fs::write(path, text).unwrap();
+        let (list, held) = take_log(&first).unwrap();
+        write(&list, "list");
+        let (a, held_a) = take_log(&first).unwrap();
+        write(&a, "a");
+        let (b, _held_b) = take_log(&first).unwrap();
+        assert_eq!((&list, &a, &b), (&first, &dir.join("zeroemu-2.log"), &dir.join("zeroemu-3.log")));
+        assert_eq!((read("zeroemu.log"), read("zeroemu-2.log")), ("list".into(), "a".into()), "nobody else's is touched");
+        // Free once its zeroemu is gone, and what it had is kept.
+        drop(held_a);
+        assert_eq!(take_log(&first).unwrap().0, a);
+        drop(held);
+        assert_eq!(take_log(&first).unwrap().0, first);
+        assert_eq!((read("zeroemu.previous.log"), read("zeroemu-2.previous.log")), ("list".into(), "a".into()));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn a_log_being_made_keeps_the_last_runs() {
+        let dir = lock_path("rotate").with_file_name("logs");
+        let first = dir.join("zeroemu.log");
+        std::fs::create_dir_all(&dir).unwrap();
+        let was = dir.join("zeroemu.previous.log");
+        // Renamed by one that hasn't made its own yet.
+        std::fs::write(&was, "last run").unwrap();
+        let (path, _held) = take_log(&first).unwrap();
+        assert_eq!((path, std::fs::read_to_string(&was).unwrap()), (first.clone(), "last run".into()));
+        // And that one goes on to the next.
+        assert_eq!(take_log(&first).unwrap().0, dir.join("zeroemu-2.log"));
+        let _ = std::fs::remove_dir_all(dir.parent().unwrap());
+    }
+
+    #[test]
+    fn new_device_is_asked_for_only_just_now() {
+        let path = lock_path("asked");
+        assert!(!asked_at(&path));
+        let file = open_lock(&path).unwrap();
+        assert!(asked_at(&path));
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(600)).unwrap();
+        assert!(!asked_at(&path));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     fn lock_path(name: &str) -> PathBuf {

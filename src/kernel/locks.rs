@@ -101,22 +101,31 @@ impl Locks {
         let mut st = self.st.lock().unwrap();
         loop {
             let list = st.whole.entry(key).or_default();
-            list.retain(|(f, _)| *f != file); // converting drops the old lock first, as Linux does
-            let Some(exclusive) = op else {
-                if list.is_empty() {
-                    st.whole.remove(&key);
-                }
-                self.recount(&st);
-                self.released.notify_all();
-                return Ok(());
-            };
-            if !list.iter().any(|(_, ex)| *ex || exclusive) {
-                list.push((file, exclusive));
-                self.recount(&st);
+            // Asked for again, a lock stays as it is, and there is nobody to tell.
+            if op.is_some_and(|exclusive| list.contains(&(file, exclusive))) {
                 return Ok(());
             }
+            // Converting drops the old lock first, as Linux does (flock_lock_inode in
+            // fs/locks.c): others may have the file then, whether or not this one gets its
+            // new lock. They are woken only for that. Woken by every look, two waiters
+            // would wake each other for ever.
+            let had = list.len();
+            list.retain(|(f, _)| *f != file);
+            let dropped = list.len() != had;
+            let free = op.is_none_or(|exclusive| !list.iter().any(|(_, ex)| *ex || exclusive));
+            if let (Some(exclusive), true) = (op, free) {
+                list.push((file, exclusive));
+            }
+            if list.is_empty() {
+                st.whole.remove(&key);
+            }
             self.recount(&st);
-            self.released.notify_all();
+            if dropped {
+                self.released.notify_all();
+            }
+            if free {
+                return Ok(());
+            }
             if !wait {
                 return Err(EAGAIN); // EWOULDBLOCK
             }

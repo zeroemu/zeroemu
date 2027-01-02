@@ -232,6 +232,7 @@ impl End {
                 return if done > 0 { Ok(done) } else { Err(EIO) };
             }
             let q = if self.master { &mut st.to_slave } else { &mut st.to_master };
+            let had = done;
             while done < data.len() && q.len() + 2 <= BUF {
                 if onlcr && data[done] == b'\n' {
                     q.push_back(b'\r');
@@ -239,7 +240,9 @@ impl End {
                 q.push_back(data[done]);
                 done += 1;
             }
-            if done > 0 {
+            // Only for what this look wrote: a blocked writer on each side would wake the
+            // other for ever.
+            if done > had {
                 self.pty.cv.notify_all();
                 EVENTS.bump_key(self.pty.key());
             }

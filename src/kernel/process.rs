@@ -202,8 +202,11 @@ impl Kernel {
         self.procs.lock().unwrap().insert(pid, child.clone());
         parent.children.lock().unwrap().push(pid);
         if let Err(e) = self.spawn(th, state) {
-            parent.children.lock().unwrap().retain(|&c| c != pid);
             self.procs.lock().unwrap().remove(&pid);
+            // A thread in wait4 may have nobody left to wait for.
+            let mut children = parent.children.lock().unwrap();
+            children.retain(|&c| c != pid);
+            parent.child_cv.notify_all();
             return Err(e);
         }
         Ok(())

@@ -520,7 +520,9 @@ impl Pipe {
         // thread: another thread sets its action back to the default. So it looks again
         // soon. The wait is rare, and short unless the splice's output is stuck.
         const LOOK: std::time::Duration = std::time::Duration::from_millis(10);
-        Ok(t.wait_for_turn(seen, &self.cv, &self.st, st, LOOK))
+        let st = t.wait_for_turn(seen, &self.cv, &self.st, st, LOOK);
+        *yielded = false;
+        Ok(st)
     }
 
     /// What a splice out of the pipe gives its output, once there is something: a copy

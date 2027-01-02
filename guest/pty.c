@@ -15,6 +15,9 @@ typedef unsigned int u32;
 #define NR_ppoll 73
 #define NR_newfstatat 79
 #define NR_exit_group 94
+#define NR_futex 98
+#define NR_nanosleep 101
+#define NR_getrusage 165
 
 #define EIO 5
 #define EAGAIN 11
@@ -49,6 +52,63 @@ static void utoa(u32 v, char *out) {
     *out = 0;
 }
 
+static void nap_ms(i64 ms) {
+    i64 ts[2] = {ms / 1000, ms % 1000 * 1000000};
+    sys(NR_nanosleep, ts, 0);
+}
+// The CPU time this process has used, its own and the kernel's for it.
+static i64 cpu_ms(void) {
+    i64 ru[18] = {0};
+    sys(NR_getrusage, 0, ru);
+    return (ru[0] + ru[2]) * 1000 + (ru[1] + ru[3]) / 1000;
+}
+
+#define MUCH 8192
+static struct writer { int fd, word; i64 wrote; } writers[2];
+static char stacks[2][16384] __attribute__((aligned(16))), much[MUCH];
+static void write_much(void *arg) {
+    struct writer *w = arg;
+    w->wrote = 0;
+    while (w->wrote < MUCH) {
+        i64 n = sys(NR_write, w->fd, much + w->wrote, MUCH - w->wrote);
+        if (n <= 0) return;
+        w->wrote += n;
+    }
+}
+
+// A writer on each side, with nobody reading: full, both sleep. The slave is raw, or its
+// line would only hold so much.
+static void both_full(int m, int s) {
+    u32 tio[9];
+    sys(NR_ioctl, s, 0x5401 /* TCGETS */, tio);
+    u32 was[9];
+    memcpy(was, tio, sizeof tio);
+    tio[3] &= ~(2u | 8u); // ICANON, ECHO
+    sys(NR_ioctl, s, 0x5402 /* TCSETS */, tio);
+    memset(much, 'x', sizeof much);
+    for (int i = 0; i < 2; i++) {
+        writers[i].fd = i ? s : m;
+        writers[i].word = 1;
+        start_thread(0x250f00 /* as pthread_create, without a TLS */, stacks[i] + sizeof stacks[i], write_much, &writers[i], &writers[i].word);
+    }
+    nap_ms(100);
+    i64 cpu = cpu_ms();
+    nap_ms(500);
+    check(cpu_ms() - cpu < 50, "a blocked writer on each side sleeps");
+    char b[1024];
+    i64 got[2] = {0, 0};
+    while (got[0] < MUCH || got[1] < MUCH)
+        for (int i = 0; i < 2; i++) {
+            i64 n = got[i] < MUCH ? sys(NR_read, i ? m : s, b, sizeof b) : 0;
+            if (n < 0) break;
+            got[i] += n;
+        }
+    for (int i = 0; i < 2; i++)
+        while (__atomic_load_n(&writers[i].word, __ATOMIC_ACQUIRE)) sys(NR_futex, &writers[i].word, 0 /* WAIT */, 1, 0);
+    check(writers[0].wrote == MUCH && writers[1].wrote == MUCH, "and both finish once they are read");
+    sys(NR_ioctl, s, 0x5402, was);
+}
+
 int cmain(void) {
     int m = (int)sys(NR_openat, -100, "/dev/ptmx", O_RDWR | O_CLOEXEC, 0);
     check(m >= 0, "open /dev/ptmx");
@@ -76,6 +136,8 @@ int cmain(void) {
 
     u32 ws[2] = { 24 | 80u << 16, 0 }, got[2] = { 0, 0 };
     check(sys(NR_ioctl, m, 0x5414 /* TIOCSWINSZ */, ws) == 0 && sys(NR_ioctl, s, 0x5413, got) == 0 && got[0] == ws[0], "window size");
+
+    both_full(m, s);
 
     int p = (int)sys(NR_ioctl, m, 0x5441 /* TIOCGPTPEER */, O_RDWR | O_NONBLOCK);
     check(p >= 0 && sys(NR_read, p, b, 1) == -EAGAIN, "TIOCGPTPEER opens a (nonblocking) slave");

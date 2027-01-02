@@ -99,6 +99,7 @@ impl Locks {
     /// flock(2): LOCK_SH / LOCK_EX / LOCK_UN on the whole file.
     pub fn flock(&self, t: &Thread, key: Key, file: usize, op: Option<bool>, wait: bool) -> Result<(), i64> {
         let mut st = self.st.lock().unwrap();
+        let mut converts = true;
         loop {
             let list = st.whole.entry(key).or_default();
             // Asked for again, a lock stays as it is, and there is nobody to tell.
@@ -108,11 +109,16 @@ impl Locks {
             // Converting drops the old lock first, as Linux does (flock_lock_inode in
             // fs/locks.c): others may have the file then, whether or not this one gets its
             // new lock. They are woken only for that. Woken by every look, two waiters
-            // would wake each other for ever.
+            // would wake each other for ever. Having waited, it drops one that another thread
+            // took meanwhile, through the same description, only for the one it waited for:
+            // a signal may have ended the wait, and Linux doesn't look again then.
+            let free = op.is_none_or(|exclusive| !list.iter().any(|(f, ex)| *f != file && (*ex || exclusive)));
             let had = list.len();
-            list.retain(|(f, _)| *f != file);
+            if converts || free {
+                list.retain(|(f, _)| *f != file);
+            }
+            converts = false;
             let dropped = list.len() != had;
-            let free = op.is_none_or(|exclusive| !list.iter().any(|(_, ex)| *ex || exclusive));
             if let (Some(exclusive), true) = (op, free) {
                 list.push((file, exclusive));
             }

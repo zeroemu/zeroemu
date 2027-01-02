@@ -18,8 +18,14 @@ typedef unsigned int u32;
 #define NR_clock_gettime 113
 #define NR_getrusage 165
 #define NR_gettid 178
+#define NR_dup 23
+#define NR_tkill 130
+#define NR_rt_sigaction 134
 
+#define EINTR 4
+#define EBADF 9
 #define EAGAIN 11
+#define EINVAL 22
 #define F_SETLK 6
 #define F_OFD_GETLK 36
 #define F_OFD_SETLK 37
@@ -83,7 +89,7 @@ static i64 cpu_ms(void) {
 // Threads that wait in flock, each through its own description, and drop the lock as soon
 // as they have it.
 static struct waiter {
-    int fd, op, tid, word;
+    int fd, op, tid, word, keep;
     i64 asked, result, got; // when it asked, what flock said, and when
 } waiters[2];
 static char stacks[2][65536] __attribute__((aligned(16)));
@@ -94,7 +100,7 @@ static void wait_for_lock(void *arg) {
     __atomic_store_n(&w->tid, (int)sys(NR_gettid), __ATOMIC_RELEASE);
     w->result = sys(NR_flock, w->fd, w->op);
     w->got = now_ms();
-    sys(NR_flock, w->fd, LOCK_UN);
+    if (!w->keep) sys(NR_flock, w->fd, LOCK_UN);
 }
 
 // Whether a thread of this process sleeps, by its /proc stat: "tid (name) S ...".
@@ -171,6 +177,42 @@ static void flock_waiters(void) {
     sys(NR_close, fd);
 }
 
+static void on_signal(int sig) { (void)sig; }
+
+// A thread waits to turn into a lock what its description doesn't have. Another takes a
+// lock meanwhile through a dup, so for the same description: a signal that ends the wait
+// leaves it that.
+static void flock_interrupted(void) {
+    struct { void (*handler)(int); u64 flags; void *restorer; u64 mask; } act = {on_signal, 0 /* no SA_RESTART */, 0, 0};
+    sys(NR_rt_sigaction, 10 /* SIGUSR1 */, &act, 0, 8);
+    int other = (int)sys(NR_openat, -100, "/tmp/flock", 0102, 0600);
+    sys(NR_flock, other, LOCK_SH);
+    start_waiter(0, LOCK_EX);
+    struct waiter *w = &waiters[0];
+    int same = (int)sys(NR_dup, w->fd);
+    int took = sys(NR_flock, same, LOCK_SH | LOCK_NB) == 0;
+    w->keep = 1;
+    sys(NR_tkill, w->tid, 10);
+    while (__atomic_load_n(&w->word, __ATOMIC_ACQUIRE)) sys(NR_futex, &w->word, 0 /* WAIT */, 1, 0);
+    check(took && w->result == -EINTR, "a signal ends a wait for a flock");
+    check(sys(NR_flock, other, LOCK_EX | LOCK_NB) == -EAGAIN, "and leaves the lock taken meanwhile for the same description");
+    w->keep = 0;
+    sys(NR_close, same);
+    sys(NR_close, w->fd);
+    sys(NR_close, other);
+}
+
+static void flock_calls(void) {
+    int fd = (int)sys(NR_openat, -100, "/tmp/flock", 0102, 0600);
+    int path = (int)sys(NR_openat, -100, "/tmp/flock", 010000000 /* O_PATH */, 0);
+    check(path >= 0 && sys(NR_flock, path, LOCK_EX | LOCK_NB) == -EBADF, "no flock on an O_PATH descriptor");
+    check(sys(NR_flock, fd, 0x100000000 | LOCK_EX) == 0 && sys(NR_flock, fd, LOCK_UN) == 0, "flock's command has 32 bits");
+    check(sys(NR_flock, fd, 32 /* LOCK_MAND */) == 0 && sys(NR_flock, -1, 0) == -EINVAL && sys(NR_flock, -1, LOCK_EX) == -EBADF,
+          "LOCK_MAND does nothing, and a command that isn't one is told before a bad descriptor");
+    sys(NR_close, path);
+    sys(NR_close, fd);
+}
+
 int cmain(void) {
     // Two opens: two open file descriptions of one file.
     int a = (int)sys(NR_openat, -100, "/tmp/locks", 0102 /* O_RDWR|O_CREAT */, 0600);
@@ -202,6 +244,8 @@ int cmain(void) {
           "after unlock, two shared locks");
     check(sys(NR_flock, a, LOCK_EX | LOCK_NB) == -EAGAIN, "exclusive waits for the other shared lock");
     flock_waiters();
+    flock_interrupted();
+    flock_calls();
 
     if (failures) {
         puts_("SOME CHECKS FAILED\n");

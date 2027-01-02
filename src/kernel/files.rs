@@ -977,18 +977,28 @@ impl Kernel {
                 Ok(0)
             }
             flock => {
-                let f = t.files().get(int(a[0]))?;
-                const LOCK_SH: u64 = 1;
-                const LOCK_EX: u64 = 2;
-                const LOCK_NB: u64 = 4;
-                const LOCK_UN: u64 = 8;
-                let op = match a[1] & !LOCK_NB {
+                const LOCK_SH: u32 = 1;
+                const LOCK_EX: u32 = 2;
+                const LOCK_NB: u32 = 4;
+                const LOCK_UN: u32 = 8;
+                const LOCK_MAND: u32 = 32;
+                // In the order of fs/locks.c: mandatory locks are gone, and taking one does
+                // nothing, whatever the descriptor.
+                let cmd = a[1] as u32;
+                if cmd & LOCK_MAND != 0 {
+                    return Ok(0);
+                }
+                let op = match cmd & !LOCK_NB {
                     LOCK_SH => Some(false),
                     LOCK_EX => Some(true),
                     LOCK_UN => None,
                     _ => return Err(EINVAL),
                 };
-                super::locks::LOCKS.flock(t, f.lock_key(), Arc::as_ptr(&f) as usize, op, a[1] & LOCK_NB == 0)?;
+                let f = t.files().get(int(a[0]))?;
+                if f.path_only.load(Ordering::Relaxed) {
+                    return Err(EBADF);
+                }
+                super::locks::LOCKS.flock(t, f.lock_key(), Arc::as_ptr(&f) as usize, op, cmd & LOCK_NB == 0)?;
                 Ok(0)
             }
             read => self.read(t, int(a[0]), a[1], a[2], None),

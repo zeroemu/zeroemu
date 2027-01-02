@@ -14,6 +14,9 @@ typedef unsigned int u32;
 #define NR_read 63
 #define NR_write 64
 #define NR_exit_group 94
+#define NR_futex 98
+#define NR_nanosleep 101
+#define NR_clock_gettime 113
 #define NR_clone 220
 #define NR_mmap 222
 #define NR_wait4 260
@@ -38,11 +41,13 @@ static void check(int cond, const char *name) {
 
 #define BINDER_WRITE_READ 0xc0306201
 #define BINDER_SET_CONTEXT_MGR 0x40046207
+#define BINDER_THREAD_EXIT 0x40046208
 #define BINDER_VERSION 0xc0046209
 #define BC_TRANSACTION 0x40406300
 #define BC_REPLY 0x40406301
 #define BC_FREE_BUFFER 0x40086303
 #define BC_ENTER_LOOPER 0x630c
+#define BC_EXIT_LOOPER 0x630d
 #define BC_REQUEST_DEATH_NOTIFICATION 0x400c630e
 #define BR_TRANSACTION 0x80407202
 #define BR_REPLY 0x80407203
@@ -124,6 +129,54 @@ static const char *name(u32 c) {
     case BR_TRANSACTION: return "BR_TRANSACTION"; case BR_REPLY: return "BR_REPLY"; case BR_INCREFS: return "BR_INCREFS";
     case BR_ACQUIRE: return "BR_ACQUIRE"; default: return "other"; }
 }
+static i64 now_ms(void) {
+    i64 ts[2] = {0, 0};
+    sys(NR_clock_gettime, 1, ts);
+    return ts[0] * 1000 + ts[1] / 1000000;
+}
+static void nap_ms(i64 ms) {
+    i64 ts[2] = {ms / 1000, ms % 1000 * 1000000};
+    sys(NR_nanosleep, ts, 0);
+}
+
+// A thread that never says it is a looper, asleep in a read, and the time it has a call.
+static int reader_fd, reader_word = 1;
+static i64 reader_got;
+static char reader_stack[65536] __attribute__((aligned(16)));
+static void reader(void *arg) {
+    (void)arg;
+    if (!expect(reader_fd, BR_TRANSACTION, 0)) return;
+    reader_got = now_ms();
+    struct { u32 c; struct txn r; } __attribute__((packed)) reply;
+    memset(&reply, 0, sizeof reply);
+    reply.c = BC_REPLY;
+    bw(reader_fd, &reply, sizeof reply, 0, 0, 0);
+}
+
+// Work for a process goes to its loopers, or to its only thread: that is the reader once
+// this thread has left.
+static void last_thread(int mgr) {
+    u32 leave = BC_EXIT_LOOPER;
+    bw(mgr, &leave, 4, 0, 0, 0);
+    reader_fd = mgr;
+    start_thread(0x250f00 /* as pthread_create, without a TLS */, reader_stack + sizeof reader_stack, reader, 0, &reader_word);
+    nap_ms(100);
+    i64 pid = sys(NR_clone, 17, 0, 0, 0, 0);
+    if (pid == 0) {
+        int fd = open_binder();
+        send_txn(fd, BC_TRANSACTION, 0, 4, 0, "c", 1, 0, 0);
+        sys(NR_exit_group, expect(fd, BR_REPLY, 0) ? 0 : 1);
+    }
+    nap_ms(200);
+    i64 left = now_ms();
+    sys(NR_ioctl, mgr, BINDER_THREAD_EXIT, 0);
+    while (__atomic_load_n(&reader_word, __ATOMIC_ACQUIRE)) sys(NR_futex, &reader_word, 0 /* WAIT */, 1, 0);
+    int st = -1;
+    sys(NR_wait4, pid, &st, 0, 0);
+    // zeroemu's sleepers look again by themselves every 2 s.
+    check(st == 0 && reader_got && reader_got - left < 1000, "a call that waits goes to the last thread as the other leaves");
+}
+
 int cmain(void) {
     int mgr = open_binder();
     check(sys(NR_ioctl, mgr, BINDER_SET_CONTEXT_MGR, 0) == 0, "become context manager");
@@ -193,6 +246,7 @@ int cmain(void) {
     sys(NR_wait4, b, &sb, 0, 0);
     puts_("A (expects 4 bytes) got "); putn((u64)((sa >> 8) & 0xff)); puts_("; B (expects 8 bytes) got "); putn((u64)((sb >> 8) & 0xff)); puts_("\n");
     check(((sa >> 8) & 0xff) == 4 && ((sb >> 8) & 0xff) == 8, "each caller gets its own reply");
+    last_thread(mgr);
     puts_(failures ? "SOME CHECKS FAILED\n" : "all checks passed\n");
     return failures;
 }

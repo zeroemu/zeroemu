@@ -1083,6 +1083,8 @@ impl Kernel {
                 let w = g.as_mut().unwrap();
                 if let Some(th) = w.procs.get_mut(&b.id).and_then(|p| p.threads.remove(&t.tid)) {
                     w.release_thread(b.id, t.tid, th);
+                    // The one that is left may take the process's work from now on.
+                    w.wake_proc(b.id);
                 }
                 Ok(0)
             }

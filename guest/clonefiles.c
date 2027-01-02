@@ -7,6 +7,7 @@ typedef long i64;
 #define NR_write 64
 #define NR_close 57
 #define NR_pipe2 59
+#define NR_ppoll 73
 #define NR_fcntl 25
 #define NR_futex 98
 #define NR_mmap 222
@@ -62,6 +63,18 @@ static void pseudothread(void *arg) {
     sys(NR_pipe2, p, 0x80000);
     child_newfd = p[0];
 }
+// The thread that is left when a process's first one exits: it has a table of its own, and
+// its copy of the pipe's write end is closed.
+static int left_pipe[2];
+static volatile int left_closed;
+static void left(void *arg) {
+    (void)arg;
+    sys(NR_close, left_pipe[1]);
+    left_closed = 1;
+    struct { int fd; short events, revents; } p = {left_pipe[0], 1 /* POLLIN */, 0};
+    i64 ts[2] = {5, 0};
+    sys(NR_exit_group, sys(NR_ppoll, &p, 1, ts, 0, 8) == 1 && (p.revents & 0x10 /* POLLHUP */) ? 0 : 1);
+}
 static volatile int ctid;
 static char stack[65536] __attribute__((aligned(16)));
 void __attribute__((noreturn)) cstart(void) {
@@ -97,6 +110,18 @@ void __attribute__((noreturn)) cstart(void) {
     check(forked_sees_private == 1, "fork from a private-table thread copies that table");
     check(forked_sees_parent == 2, "and not the process's");
     check(sys(NR_fcntl, q[0], 1) >= 0, "the thread's close left the process's fd open");
+
+    sys(NR_pipe2, left_pipe, 0);
+    i64 pid = sys(NR_clone, 17 /* SIGCHLD */, 0, 0, 0, 0);
+    if (pid == 0) {
+        spawn(PSEUDO_FLAGS, stack + sizeof stack, left, 0, (int *)&ctid);
+        while (!left_closed) {}
+        sys(93, 0); // exit: just this thread
+    }
+    sys(NR_close, left_pipe[1]);
+    int st = -1;
+    sys(NR_wait4, pid, &st, 0, 0);
+    check(st == 0, "the first thread's files close as it exits, if the others have tables of their own");
 
     puts_(failures ? "SOME CHECKS FAILED\n" : "all checks passed\n");
     sys(NR_exit_group, failures);

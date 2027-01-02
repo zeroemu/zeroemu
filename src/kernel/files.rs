@@ -520,7 +520,9 @@ impl Pipe {
         // thread: another thread sets its action back to the default. So it looks again
         // soon. The wait is rare, and short unless the splice's output is stuck.
         const LOOK: std::time::Duration = std::time::Duration::from_millis(10);
-        Ok(t.wait_for_turn(seen, &self.cv, &self.st, st, LOOK))
+        let st = t.wait_for_turn(seen, &self.cv, &self.st, st, LOOK);
+        *yielded = false;
+        Ok(st)
     }
 
     /// What a splice out of the pipe gives its output, once there is something: a copy
@@ -977,18 +979,28 @@ impl Kernel {
                 Ok(0)
             }
             flock => {
-                let f = t.files().get(int(a[0]))?;
-                const LOCK_SH: u64 = 1;
-                const LOCK_EX: u64 = 2;
-                const LOCK_NB: u64 = 4;
-                const LOCK_UN: u64 = 8;
-                let op = match a[1] & !LOCK_NB {
+                const LOCK_SH: u32 = 1;
+                const LOCK_EX: u32 = 2;
+                const LOCK_NB: u32 = 4;
+                const LOCK_UN: u32 = 8;
+                const LOCK_MAND: u32 = 32;
+                // In the order of fs/locks.c: mandatory locks are gone, and taking one does
+                // nothing, whatever the descriptor.
+                let cmd = a[1] as u32;
+                if cmd & LOCK_MAND != 0 {
+                    return Ok(0);
+                }
+                let op = match cmd & !LOCK_NB {
                     LOCK_SH => Some(false),
                     LOCK_EX => Some(true),
                     LOCK_UN => None,
                     _ => return Err(EINVAL),
                 };
-                super::locks::LOCKS.flock(t, f.lock_key(), Arc::as_ptr(&f) as usize, op, a[1] & LOCK_NB == 0)?;
+                let f = t.files().get(int(a[0]))?;
+                if f.path_only.load(Ordering::Relaxed) {
+                    return Err(EBADF);
+                }
+                super::locks::LOCKS.flock(t, f.lock_key(), Arc::as_ptr(&f) as usize, op, cmd & LOCK_NB == 0)?;
                 Ok(0)
             }
             read => self.read(t, int(a[0]), a[1], a[2], None),
@@ -2991,7 +3003,6 @@ impl Kernel {
 
     /// select(2) over ppoll's readiness: fd_set bitmaps in, the ready bits out.
     fn pselect6(&self, t: &Thread, a: [u64; 6]) -> Result<i64, i64> {
-        const POLLPRI: u16 = 0x2;
         let nfds = a[0] as usize;
         if nfds > 1024 {
             return Err(EINVAL);
@@ -3015,11 +3026,20 @@ impl Kernel {
             let sigmask = if a[5] == 0 { 0 } else { mm.read_u64(a[5])? };
             (sets, deadline, sigmask)
         };
-        let wanted = |fd: usize, s: &Vec<u64>| !s.is_empty() && s[fd / 64] & 1 << (fd % 64) != 0;
         let old = self.swap_mask(t, sigmask)?;
+        let r = self.pselect6_wait(t, nfds, [a[1], a[2], a[3]], &sets, deadline);
+        self.restore_mask(t, old, &r);
+        r
+    }
+
+    /// Apart, as ppoll_wait is: the temporary mask goes whichever way this ends.
+    fn pselect6_wait(&self, t: &Thread, nfds: usize, to: [u64; 3], sets: &[Vec<u64>; 3], deadline: Option<Instant>) -> Result<i64, i64> {
+        const POLLPRI: u16 = 0x2;
+        let words = nfds.div_ceil(64);
+        let wanted = |fd: usize, s: &Vec<u64>| !s.is_empty() && s[fd / 64] & 1 << (fd % 64) != 0;
         let mut watching = super::wait::Mask::plain();
         let mut fell_back = false;
-        let r = loop {
+        loop {
             // As the last pass found them. A descriptor closed and reopened since is
             // a surprise this finds out about from its timeout.
             let seen = EVENTS.watch(&watching);
@@ -3035,10 +3055,7 @@ impl Kernel {
                     // Not held across the poll: a binder fd takes the binder lock,
                     // whose holder may be installing a descriptor in this table.
                     let f = t.files().get(fd as i64);
-                    let f = match f {
-                        Ok(f) => f,
-                        Err(e) => break_with(e)?,
-                    };
+                    let f = f?;
                     timer = timer.into_iter().chain(timer_deadline(&f)).min();
                     mask |= poll_mask(&f, t, 0);
                     let r = poll_ready(&f, t, 0);
@@ -3055,16 +3072,16 @@ impl Kernel {
             }
             if count > 0 || deadline.is_some_and(|d| Instant::now() >= d) {
                 let mut mm = t.proc.mm();
-                for (i, &p) in [a[1], a[2], a[3]].iter().enumerate() {
+                for (i, &p) in to.iter().enumerate() {
                     if p != 0 {
                         let bytes: Vec<u8> = out[i].iter().flat_map(|w| w.to_le_bytes()).collect();
                         mm.write(p, &bytes[..nfds.div_ceil(8)])?;
                     }
                 }
-                break Ok(count);
+                return Ok(count);
             }
             if t.interrupted() {
-                break Err(EINTR);
+                return Err(EINTR);
             }
             // Something this pass was the first to watch may have changed before it looked.
             if mask != watching {
@@ -3073,9 +3090,7 @@ impl Kernel {
             }
             let nap = nap(deadline, timer);
             fell_back = EVENTS.wait(seen, nap) && nap == BACKSTOP;
-        };
-        self.restore_mask(t, old, &r);
-        r
+        }
     }
 
     fn ppoll_wait(&self, t: &Thread, fds: u64, mut raw: Vec<u8>, deadline: Option<Instant>) -> Result<i64, i64> {
@@ -3537,9 +3552,4 @@ impl super::ashmem::Io for AshmemIo<'_> {
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), i64> {
         self.t.proc.mm().write(addr, data)
     }
-}
-
-/// An error out of a loop body that returns Result.
-fn break_with<T>(e: i64) -> Result<T, i64> {
-    Err(e)
 }

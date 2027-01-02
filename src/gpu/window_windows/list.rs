@@ -57,17 +57,13 @@ fn with_list<T>(f: impl FnOnce(&mut List) -> T) -> Option<T> {
 pub fn show() {
     let lock = match crate::app::hold_list() {
         Ok(lock) => lock,
-        Err(pid) => {
-            if let Some(pid) = pid {
-                crate::gpu::activate_device_list(pid);
-            }
-            return;
+        Err(crate::app::NoList::Shown(pid)) => return pid.into_iter().for_each(crate::gpu::activate_device_list),
+        Err(crate::app::NoList::Failed(why)) => {
+            eprintln!("zeroemu can't keep devices: {why}");
+            return crate::gpu::alert_failure("zeroemu can't keep devices", &why, None);
         }
     };
-    let Some(store) = Store::open() else {
-        crate::gpu::alert_failure("zeroemu can't keep devices", "LOCALAPPDATA isn't set, so there's nowhere to keep them.", None);
-        return;
-    };
+    let Some(store) = Store::open() else { return };
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let Some(win) = open_with(store) else { return };
     dialog::show(win);
@@ -499,7 +495,8 @@ mod tests {
     fn devices_are_listed_started_and_deleted() {
         let dir = std::env::temp_dir().join(format!("zeroemu-list-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let img = dir.join("sdk/system-images/android-36.1/google_apis_playstore").join(sdk::host_abi());
+        // A version no SDK has: one installed here would start rather than be missed.
+        let img = dir.join("sdk/system-images/android-0/google_apis_playstore").join(sdk::host_abi());
         std::fs::create_dir_all(&img).unwrap();
         std::fs::write(img.join("build.prop"), "ro.build.version.release=16\n").unwrap();
         let img = Image::from_dir(&img);

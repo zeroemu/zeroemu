@@ -7,6 +7,7 @@ cask "zeroemu-app" do
   desc "Desktop app that runs Android's system image with no guest kernel"
   homepage "https://github.com/zeroemu/zeroemu"
 
+  auto_updates true
   depends_on arch: :arm64
   depends_on :macos
 

@@ -75,7 +75,17 @@ pub fn show() {
     if !background() && (new || with_list(|l| l.devices.is_empty()) == Some(true)) {
         unsafe { PostMessageW(win, WM_COMMAND, NEW as usize, 0) };
     }
+    let mut updates = crate::updates::Updates::new(lock);
     while !OVER.get() {
+        use crate::updates::Outcome;
+        if !form::is_open() {
+            match updates.poll(|version| ask_update(win, version)) {
+                Ok(Outcome::Restart) => break,
+                Ok(Outcome::Waiting) => say(win, "A device is running", "Close your devices. The update will install the next time zeroemu opens."),
+                Ok(Outcome::Continue) => {}
+                Err(e) => say(win, "Could not update zeroemu", &e.to_string()),
+            }
+        }
         pump(Duration::from_millis(250));
         // Chosen in a device's menu. Not seen while a message is up, which runs its own
         // loop: the form comes after it. An open form is what comes forward.
@@ -85,7 +95,45 @@ pub fn show() {
     }
     unsafe { DestroyWindow(win) };
     LIST.set(None);
-    crate::app::list_closed(lock);
+    updates.list_closed();
+}
+
+fn ask_update(owner: HWND, version: &str) -> Option<bool> {
+    thread_local! {
+        static ANSWER: Cell<Option<bool>> = const { Cell::new(None) };
+    }
+    unsafe extern "system" fn handle(win: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+        unsafe {
+            match msg {
+                WM_COMMAND if matches!((wp & 0xffff) as i32, IDOK | IDCANCEL) => {
+                    ANSWER.set(Some((wp & 0xffff) as i32 == IDOK));
+                    DestroyWindow(win);
+                }
+                WM_CLOSE => { DestroyWindow(win); }
+                WM_DESTROY => dialog::gone(win),
+                _ => return DefWindowProcW(win, msg, wp, lp),
+            }
+            0
+        }
+    }
+    let title = format!("Install zeroemu {version}?");
+    let win = dialog::window("zeroemu-update", &title, WS_POPUP | WS_CAPTION | WS_SYSMENU, (390, 134), owner, Some(handle), |k| {
+        k.label(crate::updates::PROMPT, -1, (16, 16, 358, 66));
+        k.add("BUTTON", "Update Now", WS_TABSTOP | BS_DEFPUSHBUTTON as u32, IDOK, (164, 90, 110, 28));
+        k.add("BUTTON", "Later", WS_TABSTOP, IDCANCEL, (282, 90, 92, 28));
+    })?;
+    ANSWER.set(None);
+    unsafe {
+        EnableWindow(owner, 0);
+        dialog::show(win);
+        SetFocus(GetDlgItem(win, IDOK));
+        while IsWindow(win) != 0 && !OVER.get() {
+            pump(Duration::from_millis(100));
+        }
+        EnableWindow(owner, 1);
+        SetForegroundWindow(owner);
+    }
+    ANSWER.take()
 }
 
 fn open_with(store: Store) -> Option<HWND> {

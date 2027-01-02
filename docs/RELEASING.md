@@ -167,5 +167,7 @@ the README already say 0.1.0, so start at step 3.
     installed, quit it and use `brew upgrade --cask zeroemu/tap/zeroemu-app` instead;
     check that the Applications copy has the new version and still lists your devices.
 
-11. **Commit the formula in this repository too,** so `packaging/homebrew/zeroemu.rb`
-    stays the same as the tap's copy. This is a pull request too.
+11. **Check the Bash installer** on Apple Silicon with
+    `bash scripts/install.sh --no-path "$(mktemp -d)"`. Confirm it picks up the new version
+    from GitHub, even for a pre-release. Commit `packaging/homebrew/zeroemu.rb`
+    in a pull request so it stays the same as the tap's copy.

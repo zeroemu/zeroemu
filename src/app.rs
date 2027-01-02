@@ -310,6 +310,11 @@ pub fn start_device(id: &str) -> Result<(), String> {
 #[cfg(not(windows))]
 fn open_another(args: &[&str]) -> Result<(), String> {
     let bundle = bundle().ok_or("zeroemu isn't running from zeroemu.app")?;
+    open_bundle(&bundle, args)
+}
+
+#[cfg(not(windows))]
+pub fn open_bundle(bundle: &Path, args: &[&str]) -> Result<(), String> {
     let mut open = std::process::Command::new("/usr/bin/open");
     open.arg("-n");
     if crate::gpu::in_background() {
@@ -324,7 +329,7 @@ fn open_another(args: &[&str]) -> Result<(), String> {
             open.arg("--env").arg(pair);
         }
     }
-    open.arg(&bundle);
+    open.arg(bundle);
     if !args.is_empty() {
         open.arg("--args").args(args);
     }

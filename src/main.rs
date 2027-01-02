@@ -31,6 +31,8 @@ mod paging;
 mod phys;
 mod sdk;
 mod tmpfs;
+#[cfg(any(target_os = "macos", windows))]
+mod updates;
 mod vfs;
 
 use kernel::Kernel;

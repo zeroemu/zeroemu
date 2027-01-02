@@ -40,15 +40,23 @@ your SDK, into a window on your Mac.
 
 ### Mac app
 
+On Apple Silicon, open [install.sh](scripts/install.sh) on GitHub, click
+**Download raw file**, then run this in Terminal:
+
+```sh
+bash ~/Downloads/install.sh
+```
+
+Or use Homebrew:
+
 ```sh
 brew install --cask zeroemu/tap/zeroemu-app
 ```
 
 Install [the Android SDK pieces](#the-android-sdk-pieces), then open `zeroemu.app`
 from Applications. Click **New Device** to choose an installed system image.
-macOS blocks the first open, because the app isn't notarized, and the app looks for
-the SDK only in `~/Library/Android/sdk`; [As a Mac app](#as-a-mac-app) says what to do
-about both.
+See [As a Mac app](#as-a-mac-app) if macOS blocks the first open or your SDK is
+outside `~/Library/Android/sdk`.
 
 ### Command line
 
@@ -73,8 +81,10 @@ sdkmanager "emulator" "platform-tools" "system-images;android-36.1;google_apis_p
 
 ### Windows
 
-An early preview, for 64-bit Intel and AMD PCs. [The Windows guide](docs/WINDOWS.md) says
-what to turn on, what to install and how to start it.
+An early preview for 64-bit Intel and AMD PCs. Starting with the first Windows
+release, you can run the same [install.sh](scripts/install.sh) in Git Bash or
+extract the Windows ZIP yourself. Follow [the Windows guide](docs/WINDOWS.md)
+to enable virtualization and install the Android SDK first.
 
 ## Install
 
@@ -183,10 +193,48 @@ codesign -s - -f --entitlements entitlements.plist "${CARGO_HOME:-$HOME/.cargo}/
 Without the entitlement, zeroemu can't create its virtual machine and stops with an
 error that names it. `zeroemu doctor` checks for it.
 
+### Automatic app updates
+
+On Mac and Windows, the device list checks GitHub Releases in the background
+when it opens, then about once a day while it stays open. It
+downloads the newest published app ZIP for your platform if the version is newer,
+including previews, and checks its SHA-256 against GitHub's release metadata.
+The command-line program skips these checks.
+
+When the download is ready, **Update Now** installs it and restarts the app.
+**Later** keeps the current version running and installs the downloaded release
+automatically the next time you open the app. If another device is running,
+the update waits for a launch with no running devices. The app checks the ZIP
+again before installation. Your devices and their data stay in place.
+
+Downloads stay in `~/Library/Application Support/zeroemu/Updates` on Mac and
+`%LOCALAPPDATA%\zeroemu\Updates` on Windows until installation.
+To turn off checks and downloads, create an empty file named `disabled` in that
+folder. Remove it to resume checks.
+
 ### As a Mac app
 
-Starting with v0.3.1, use the Homebrew cask to install `zeroemu.app` in Applications
-and keep it up to date:
+The [Bash installer](scripts/install.sh) downloads the most recently published
+Mac app from GitHub Releases, including developer previews. It checks the ZIP
+against the SHA-256 GitHub lists for that release before unpacking,
+then verifies the signature and hypervisor entitlement. It installs `zeroemu.app`
+in `/Applications` or, if you can't write there, `~/Applications`. From a checkout,
+run `bash scripts/install.sh`. The installer won't overwrite an existing copy.
+
+The app includes the command-line program. The installer links
+`~/.local/bin/zeroemu` to the executable inside the app and adds that folder to
+your shell's `PATH` if needed. Open a new terminal and run `zeroemu --version`.
+The link follows app updates. Use `bash scripts/install.sh --no-path` to skip
+the link and shell changes.
+
+The app is signed ad hoc and isn't notarized, so macOS normally blocks the first
+open of a browser or Homebrew download. The Bash installer normally avoids this
+because `curl` doesn't add the browser's quarantine flag to the app ZIP.
+The script leaves Gatekeeper settings and existing quarantine flags alone.
+If macOS blocks a copy installed by any method, see
+[Apple's guidance on opening downloaded apps](https://support.apple.com/en-us/102445).
+
+To manage installs and upgrades with Homebrew, use the cask:
 
 ```sh
 brew install --cask zeroemu/tap/zeroemu-app
@@ -199,11 +247,6 @@ already built or installed the app yourself, quit it, move the old bundle out of
 Applications if it is there, and install the cask once. Open the Applications copy
 from then on, and replace any Dock shortcut that pointed to the old copy. Your saved
 devices are kept outside the bundle and don't need to be moved.
-
-The app is signed ad hoc and isn't notarized, so macOS blocks a downloaded copy, the
-cask's included, the first time you open it. To open it anyway, follow
-[Apple's guidance on opening downloaded apps](https://support.apple.com/en-us/102445).
-You can check the ZIP's checksum and provenance on the GitHub release before opening it.
 
 From a source checkout, `scripts/build-app.sh` still builds `zeroemu.app`, signed as
 above. `scripts/build-app.sh --install` also copies it into `/Applications` (or

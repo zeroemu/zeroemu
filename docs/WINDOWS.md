@@ -53,8 +53,7 @@ Emulator 37.3.10.
 
 ## 3. Install zeroemu
 
-Windows downloads start with version 0.9.0. Once a Windows ZIP is published,
-run the [installer](../scripts/install.sh) in Git Bash on an Intel or AMD PC.
+On a 64-bit Intel or AMD PC, run the [installer](../scripts/install.sh) in Git Bash.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/zeroemu/zeroemu/main/scripts/install.sh | bash

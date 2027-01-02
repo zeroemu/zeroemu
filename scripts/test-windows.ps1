@@ -32,7 +32,7 @@ if ($cpu) { Write-Host "$([Environment]::OSVersion.VersionString), $($cpu.Proces
 $passed = "all checks passed"
 $tests = @(@{ Name = "hello"; File = $Exe; Arguments = @("hello_x86_64"); Expect = "hello from a Linux x86_64 binary" })
 # threads first: its two million interrupted system calls take a minute.
-$names = "threads x86 smoke m2 xattr m3 shm binder binder_nested binder_refs binder_unwind mounts creds sock selinux pty bpf drm locks ashmem heap memfd inotify tun openrace clonefiles timers misc_syscalls cow uffd inet loop ifcfg mapfile regress perm execcreds fuse retarget"
+$names = "threads x86 smoke m2 xattr m3 shm binder binder_nested binder_refs binder_unwind mounts creds sock selinux pty bpf drm locks ashmem heap memfd inotify tun openrace clonefiles timers misc_syscalls cow uffd inet loop ifcfg mapfile regress perm execcreds fuse retarget sigmasks"
 foreach ($t in $names.Split(" ")) {
     if ($Only -and $Only -notcontains $t) { continue }
     $tests += @{ Name = $t; File = $Exe; Arguments = @("${t}_x86_64", "alpha", "beta"); Expect = $passed }

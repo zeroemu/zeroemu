@@ -445,7 +445,8 @@ impl Kernel {
     }
 
     pub(super) fn send_process_signal(&self, proc: &Arc<Process>, sig: u32, info: SigInfo) {
-        let blocked = proc.threads.lock().unwrap().iter().any(|t| t.mask.load(Ordering::Relaxed) & bit(sig) != 0);
+        let blocks = || proc.threads.lock().unwrap().iter().any(|t| t.mask.load(Ordering::Relaxed) & bit(sig) != 0);
+        let blocked = blocks();
         if proc.status.lock().unwrap().is_some() || self.discarded(proc, sig, blocked) {
             return;
         }
@@ -457,8 +458,9 @@ impl Kernel {
         // Pairs with the one in Thread::set_mask: a thread letting `sig` in just now
         // either sees it pending or has its new mask seen here.
         fence(Ordering::SeqCst);
-        if blocked {
-            super::wait::EVENTS.bump_key(Arc::as_ptr(proc) as usize); // a signalfd reader may be polling for it
+        // A signalfd reader may be polling for it, one that has blocked it only now too.
+        if blocked || blocks() {
+            super::wait::EVENTS.bump_key(Arc::as_ptr(proc) as usize);
         }
         // Wake a thread that can take it.
         let threads = proc.threads.lock().unwrap();
@@ -483,8 +485,10 @@ impl Kernel {
         }
         let blocked = th.mask.load(Ordering::Relaxed) & bit(sig) != 0;
         th.pending.lock().unwrap().insert(sig, info);
-        if blocked {
-            super::wait::EVENTS.bump_key(Arc::as_ptr(&th.proc) as usize); // a signalfd reader may be polling for it
+        // As in send_process_signal.
+        fence(Ordering::SeqCst);
+        if blocked || th.mask.load(Ordering::Relaxed) & bit(sig) != 0 {
+            super::wait::EVENTS.bump_key(Arc::as_ptr(&th.proc) as usize);
         }
         th.kick();
     }
@@ -566,11 +570,14 @@ impl Kernel {
                     state.set_return(-EINTR as u64);
                 }
             }
-            let old_mask = t.saved_mask.take().unwrap_or(t.mask.load(Ordering::Relaxed));
+            // A sigsuspend's or ppoll's own mask holds while the handler runs; the one from
+            // before comes back with the frame (signal_delivered, kernel/signal.c).
+            let now = t.mask.load(Ordering::Relaxed);
+            let old_mask = t.saved_mask.take().unwrap_or(now);
             match self.setup_frame(t, &mut state, sig, &info, &act, old_mask) {
                 Ok(()) => {
                     vcpu.set_state(&state);
-                    let mut mask = old_mask | act.mask;
+                    let mut mask = now | act.mask;
                     if act.flags & SA_NODEFER == 0 {
                         mask |= bit(sig);
                     }

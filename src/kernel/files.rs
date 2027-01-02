@@ -3003,7 +3003,6 @@ impl Kernel {
 
     /// select(2) over ppoll's readiness: fd_set bitmaps in, the ready bits out.
     fn pselect6(&self, t: &Thread, a: [u64; 6]) -> Result<i64, i64> {
-        const POLLPRI: u16 = 0x2;
         let nfds = a[0] as usize;
         if nfds > 1024 {
             return Err(EINVAL);
@@ -3027,11 +3026,20 @@ impl Kernel {
             let sigmask = if a[5] == 0 { 0 } else { mm.read_u64(a[5])? };
             (sets, deadline, sigmask)
         };
-        let wanted = |fd: usize, s: &Vec<u64>| !s.is_empty() && s[fd / 64] & 1 << (fd % 64) != 0;
         let old = self.swap_mask(t, sigmask)?;
+        let r = self.pselect6_wait(t, nfds, [a[1], a[2], a[3]], &sets, deadline);
+        self.restore_mask(t, old, &r);
+        r
+    }
+
+    /// Apart, as ppoll_wait is: the temporary mask goes whichever way this ends.
+    fn pselect6_wait(&self, t: &Thread, nfds: usize, to: [u64; 3], sets: &[Vec<u64>; 3], deadline: Option<Instant>) -> Result<i64, i64> {
+        const POLLPRI: u16 = 0x2;
+        let words = nfds.div_ceil(64);
+        let wanted = |fd: usize, s: &Vec<u64>| !s.is_empty() && s[fd / 64] & 1 << (fd % 64) != 0;
         let mut watching = super::wait::Mask::plain();
         let mut fell_back = false;
-        let r = loop {
+        loop {
             // As the last pass found them. A descriptor closed and reopened since is
             // a surprise this finds out about from its timeout.
             let seen = EVENTS.watch(&watching);
@@ -3047,10 +3055,7 @@ impl Kernel {
                     // Not held across the poll: a binder fd takes the binder lock,
                     // whose holder may be installing a descriptor in this table.
                     let f = t.files().get(fd as i64);
-                    let f = match f {
-                        Ok(f) => f,
-                        Err(e) => break_with(e)?,
-                    };
+                    let f = f?;
                     timer = timer.into_iter().chain(timer_deadline(&f)).min();
                     mask |= poll_mask(&f, t, 0);
                     let r = poll_ready(&f, t, 0);
@@ -3067,16 +3072,16 @@ impl Kernel {
             }
             if count > 0 || deadline.is_some_and(|d| Instant::now() >= d) {
                 let mut mm = t.proc.mm();
-                for (i, &p) in [a[1], a[2], a[3]].iter().enumerate() {
+                for (i, &p) in to.iter().enumerate() {
                     if p != 0 {
                         let bytes: Vec<u8> = out[i].iter().flat_map(|w| w.to_le_bytes()).collect();
                         mm.write(p, &bytes[..nfds.div_ceil(8)])?;
                     }
                 }
-                break Ok(count);
+                return Ok(count);
             }
             if t.interrupted() {
-                break Err(EINTR);
+                return Err(EINTR);
             }
             // Something this pass was the first to watch may have changed before it looked.
             if mask != watching {
@@ -3085,9 +3090,7 @@ impl Kernel {
             }
             let nap = nap(deadline, timer);
             fell_back = EVENTS.wait(seen, nap) && nap == BACKSTOP;
-        };
-        self.restore_mask(t, old, &r);
-        r
+        }
     }
 
     fn ppoll_wait(&self, t: &Thread, fds: u64, mut raw: Vec<u8>, deadline: Option<Instant>) -> Result<i64, i64> {
@@ -3549,9 +3552,4 @@ impl super::ashmem::Io for AshmemIo<'_> {
     fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), i64> {
         self.t.proc.mm().write(addr, data)
     }
-}
-
-/// An error out of a loop body that returns Result.
-fn break_with<T>(e: i64) -> Result<T, i64> {
-    Err(e)
 }

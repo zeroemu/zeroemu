@@ -7,8 +7,8 @@
 <p><strong>Zero emulation.</strong> Android on your Mac's own CPU.</p>
 
 <p>
-  <a href="https://github.com/zeroemu/zeroemu/releases/tag/v0.8.0"><strong>Download</strong></a> ·
-  <a href="#with-homebrew">Homebrew</a> ·
+  <a href="#quick-start"><strong>Install</strong></a> ·
+  <a href="https://github.com/zeroemu/zeroemu/releases">Downloads</a> ·
   <a href="docs/INTERNALS.md">Internals</a> ·
   <a href="docs/PERFORMANCE.md">Performance</a> ·
   <a href="docs/KNOWN-GAPS.md">Known gaps</a> ·
@@ -40,18 +40,16 @@ your SDK, into a window on your Mac.
 
 ### Mac app
 
-On Apple Silicon, open [install.sh](scripts/install.sh) on GitHub, click
-**Download raw file**, then run this in Terminal:
+On an Apple Silicon Mac, run this in Terminal to install the latest published
+app, including developer previews. The [installer](scripts/install.sh) also
+adds the bundled `zeroemu` command to your `PATH`.
 
 ```sh
-bash ~/Downloads/install.sh
+curl -fsSL https://raw.githubusercontent.com/zeroemu/zeroemu/main/scripts/install.sh | bash
 ```
 
-Or use Homebrew:
-
-```sh
-brew install --cask zeroemu/tap/zeroemu-app
-```
+Already have zeroemu? See [how to switch installations](#switching-to-the-installer)
+before running the command.
 
 Install [the Android SDK pieces](#the-android-sdk-pieces), then open `zeroemu.app`
 from Applications. Click **New Device** to choose an installed system image.
@@ -60,23 +58,13 @@ outside `~/Library/Android/sdk`.
 
 ### Command line
 
+After installing the app and [the Android SDK pieces](#the-android-sdk-pieces),
+open a new terminal. To install just the command-line program instead, use the
+[standalone archive](#from-github-releases).
+
 ```sh
-# 1. Install zeroemu, in a new folder. This short form checks nothing; see Install
-#    for a checked download, Homebrew and source builds.
-mkdir zeroemu && cd zeroemu
-curl -L https://github.com/zeroemu/zeroemu/releases/download/v0.8.0/zeroemu-0.8.0-aarch64-apple-darwin.tar.gz | tar xz
-
-# 2. Install the Android SDK pieces (or use Android Studio's SDK Manager; see below).
-#    If you installed the Command-line Tools from Android Studio (SDK Tools tab),
-#    sdkmanager isn't on your PATH: run it as
-#    ~/Library/Android/sdk/cmdline-tools/latest/bin/sdkmanager
-sdkmanager "emulator" "platform-tools" "system-images;android-36.1;google_apis_playstore;arm64-v8a"
-
-# 3. Check that a boot should work; it prints the fix for anything missing
-./zeroemu doctor
-
-# 4. Boot Android in a window
-./zeroemu
+zeroemu doctor   # Check the setup and see how to fix anything missing
+zeroemu          # Boot Android in a window
 ```
 
 ### Windows
@@ -91,7 +79,7 @@ to enable virtualization and install the Android SDK first.
 zeroemu comes as a command-line program and a Mac app. macOS lets a program create a
 virtual machine only if it is signed with the `com.apple.security.hypervisor`
 entitlement. An ad-hoc signature can carry it, so no Apple developer account is needed.
-The release downloads and Homebrew packages are signed.
+Both the Mac app and the standalone Mac binary are signed ad hoc.
 
 You need a Mac with Apple Silicon (M1 or later). zeroemu has been tested on macOS 26 on
 an M1 Pro. Older versions of macOS are untested.
@@ -143,28 +131,18 @@ Remove the quarantine flag instead:
 xattr -d com.apple.quarantine ./zeroemu
 ```
 
-### With Homebrew
+### Switching to the installer
 
-| What you want | Package | Install |
-|---|---|---|
-| `zeroemu.app` in Applications | Cask | `brew install --cask zeroemu/tap/zeroemu-app` |
-| `zeroemu` in your terminal | Formula | `brew install zeroemu/tap/zeroemu` |
+Stop running devices and quit zeroemu. The installer leaves existing copies
+in place, so move any manually installed `zeroemu.app` out of Applications first.
+If you used Homebrew, remove only the packages you installed:
 
-Homebrew loads a package from a tap other than its own only once it is trusted.
-Installing it by its full name, as above, trusts it. To run `brew info` on a package
-before installing it, or to install it by its short name, trust it yourself first:
+- Mac app: `brew uninstall --cask zeroemu-app`
+- Standalone command: `brew uninstall --formula zeroemu`
 
-```sh
-brew trust --cask zeroemu/tap/zeroemu-app    # the app
-brew trust --formula zeroemu/tap/zeroemu     # the command-line program
-```
-
-`brew trust zeroemu/tap` trusts everything in the tap, including packages it gains
-later.
-
-The formula builds and signs the command-line program from source (Homebrew installs
-Rust for the build). It does not install or update the Mac app. See
-[As a Mac app](#as-a-mac-app) for upgrades and moving from a manual install.
+Run the [Quick start command](#quick-start) and open the new app from Applications.
+Your saved devices live outside the app bundle. In a new terminal, check that
+`command -v zeroemu` points to `~/.local/bin/zeroemu`.
 
 ### From source
 
@@ -195,6 +173,10 @@ error that names it. `zeroemu doctor` checks for it.
 
 ### Automatic app updates
 
+The v0.8.0 Mac app and earlier releases don't include the updater. To get
+automatic updates, [install a newer release](#switching-to-the-installer)
+when one becomes available.
+
 On Mac and Windows, the device list checks GitHub Releases in the background
 when it opens, then about once a day while it stays open. It
 downloads the newest published app ZIP for your platform if the version is newer,
@@ -224,34 +206,19 @@ run `bash scripts/install.sh`. The installer won't overwrite an existing copy.
 The app includes the command-line program. The installer links
 `~/.local/bin/zeroemu` to the executable inside the app and adds that folder to
 your shell's `PATH` if needed. Open a new terminal and run `zeroemu --version`.
-The link follows app updates. Use `bash scripts/install.sh --no-path` to skip
-the link and shell changes.
+The link follows app updates. To skip the link and shell changes, replace
+`| bash` in the Quick start command with `| bash -s -- --no-path`.
 
 The app is signed ad hoc and isn't notarized, so macOS normally blocks the first
-open of a browser or Homebrew download. The Bash installer normally avoids this
+open of a browser download. The Bash installer normally avoids this
 because `curl` doesn't add the browser's quarantine flag to the app ZIP.
 The script leaves Gatekeeper settings and existing quarantine flags alone.
 If macOS blocks a copy installed by any method, see
 [Apple's guidance on opening downloaded apps](https://support.apple.com/en-us/102445).
 
-To manage installs and upgrades with Homebrew, use the cask:
-
-```sh
-brew install --cask zeroemu/tap/zeroemu-app
-# Quit zeroemu before an upgrade so running devices save their data.
-brew update && brew upgrade --cask zeroemu/tap/zeroemu-app
-```
-
-The `zeroemu/tap/zeroemu` formula updates only the command-line program. If you
-already built or installed the app yourself, quit it, move the old bundle out of
-Applications if it is there, and install the cask once. Open the Applications copy
-from then on, and replace any Dock shortcut that pointed to the old copy. Your saved
-devices are kept outside the bundle and don't need to be moved.
-
 From a source checkout, `scripts/build-app.sh` still builds `zeroemu.app`, signed as
 above. `scripts/build-app.sh --install` also copies it into `/Applications` (or
-`~/Applications` if `/Applications` isn't writable). Use either that copy or the cask,
-not both.
+`~/Applications` if `/Applications` isn't writable).
 
 It opens on a list of your devices, as Android Studio's Device Manager does. A device is
 a name, a system image from your SDK, and its own `/data`. The first time, the app asks
@@ -354,13 +321,11 @@ SDK Manager on the welcome screen). On the SDK Tools tab, check Android Emulator
 Android SDK Platform-Tools. On the SDK Platforms tab, check Show Package Details, find
 API level 36.1, and check Google Play ARM 64 v8a System Image.
 
-**On the command line:** `sdkmanager` comes with the Android SDK Command-line Tools
-(from Android Studio's SDK Tools tab, or `brew install --cask android-commandlinetools`,
-which needs Java). Android Studio's copy isn't on your `PATH`; run it as
-`~/Library/Android/sdk/cmdline-tools/latest/bin/sdkmanager`:
+**On the command line:** install Android SDK Command-line Tools from Android
+Studio's SDK Tools tab, then run:
 
 ```sh
-sdkmanager "emulator" "platform-tools" "system-images;android-36.1;google_apis_playstore;arm64-v8a"
+~/Library/Android/sdk/cmdline-tools/latest/bin/sdkmanager "emulator" "platform-tools" "system-images;android-36.1;google_apis_playstore;arm64-v8a"
 ```
 
 Google now marks `sdkmanager` as deprecated in favour of its new Android CLI, but it
@@ -368,12 +333,7 @@ still works.
 
 **Where zeroemu looks for the SDK:** in `ANDROID_HOME`, then `ANDROID_SDK_ROOT` (which
 Google calls deprecated), then `~/Library/Android/sdk`, where Android Studio puts it. For
-an SDK anywhere else, set `ANDROID_HOME`. Homebrew's `android-commandlinetools`, for
-example, keeps its SDK here:
-
-```sh
-export ANDROID_HOME="$(brew --prefix)/share/android-commandlinetools"
-```
+an SDK anywhere else, set `ANDROID_HOME` to the path of your SDK folder.
 
 The Mac app doesn't see `ANDROID_HOME` and looks only in `~/Library/Android/sdk`.
 [As a Mac app](#as-a-mac-app) shows how to link an SDK from elsewhere there.

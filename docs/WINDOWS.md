@@ -54,18 +54,18 @@ Emulator 37.3.10.
 ## 3. Install zeroemu
 
 Windows downloads start with version 0.9.0. Once a Windows ZIP is published,
-download [install.sh](../scripts/install.sh) using **Download raw file** on
-GitHub and run this in Git Bash on an Intel or AMD PC.
+run the [installer](../scripts/install.sh) in Git Bash on an Intel or AMD PC.
 
 ```bash
-bash ~/Downloads/install.sh
+curl -fsSL https://raw.githubusercontent.com/zeroemu/zeroemu/main/scripts/install.sh | bash
 ```
 
 The script uses Windows PowerShell to fetch the newest Windows release, including
 previews, verify its SHA-256 and extract it into `%LOCALAPPDATA%\Programs\zeroemu`.
 Open `zeroemu.exe` there from Explorer. The script adds that folder to your
 user PATH so you can run `zeroemu --version` from a new terminal. The same
-executable handles terminal commands. Pass `--no-path` to skip the PATH change.
+executable handles terminal commands. To skip the PATH change, replace
+`| bash` with `| bash -s -- --no-path`.
 The installer stops if the folder already exists.
 
 For a manual install, from

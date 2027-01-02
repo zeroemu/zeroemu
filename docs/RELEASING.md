@@ -2,7 +2,7 @@
 
 How the repository is set up on GitHub, and the steps for each release. The command-line
 program and Mac app are built, signed and published by `.github/workflows/release.yml`.
-The Homebrew formula and cask are updated by hand in the tap.
+The installer and app updater discover published ZIPs through GitHub Releases.
 
 ## Before going public (once)
 
@@ -37,17 +37,7 @@ The Homebrew formula and cask are updated by hand in the tap.
    gh api repos/zeroemu/zeroemu/private-vulnerability-reporting   # {"enabled":true}
    ```
 
-4. **Create the Homebrew tap**, `zeroemu/homebrew-tap`. `brew install zeroemu/tap/zeroemu`
-   reads `Formula/zeroemu.rb` from it, and `brew install --cask zeroemu/tap/zeroemu-app`
-   reads `Casks/zeroemu-app.rb`. Publish them once their releases and checksums are ready:
-
-   ```sh
-   gh repo create zeroemu/homebrew-tap --public --description "Homebrew tap for zeroemu"
-   git clone https://github.com/zeroemu/homebrew-tap
-   mkdir -p homebrew-tap/Formula homebrew-tap/Casks
-   ```
-
-5. **Protect `main` and the release tags,** once the repository has the CI workflow.
+4. **Protect `main` and the release tags,** once the repository has the CI workflow.
    [`main.json`](../.github/rulesets/main.json) lets changes into `main` only through a
    pull request whose checks passed, and refuses force pushes and deletion. An admin can
    merge a pull request whose checks didn't pass, for when GitHub has no Mac free, but
@@ -85,7 +75,6 @@ the README already say 0.1.0, so start at step 3.
 
 2. **Change the old version everywhere users copy it from:** README.md (the preview
    note, the download URLs, `cargo install --tag` and the `entitlements.plist` URL).
-   Update the Homebrew downloads and their checksums together after the release:
 
    ```sh
    grep -n '0\.1\.0' README.md   # the old version
@@ -127,47 +116,15 @@ the README already say 0.1.0, so start at step 3.
    and `gh attestation verify` before extracting it. On a PC, follow
    [WINDOWS.md](WINDOWS.md) from step 3 with the Windows zip.
 
-8. **Fill in the formula's `sha256`** from GitHub's source tarball for the tag, which
-   the formula builds from:
+8. **Test the installer** on Apple Silicon in a temporary folder. Check that
+   it picks up the new release, even for a preview, and prints the expected version.
 
    ```sh
-   curl -L https://github.com/zeroemu/zeroemu/archive/refs/tags/vX.Y.Z.tar.gz | shasum -a 256
+   dest=$(mktemp -d)
+   bash scripts/install.sh --no-path "$dest"
+   "$dest/zeroemu.app/Contents/MacOS/zeroemu" --version
    ```
 
-   Set it in `packaging/homebrew/zeroemu.rb`, next to the new `url`. The cask uses
-   the SHA-256 of the **app ZIP**, not the source tarball or command-line archive.
-
-9. **Copy the formula and generate the cask in the tap,** then commit and push it:
-
-   ```sh
-   version=X.Y.Z
-   cp packaging/homebrew/zeroemu.rb ../homebrew-tap/Formula/zeroemu.rb
-   mkdir -p ../homebrew-tap/Casks
-   # The checksum file that step 7 checked the app ZIP against.
-   app_sha=$(curl -fsSL "https://github.com/zeroemu/zeroemu/releases/download/v$version/zeroemu-$version-aarch64-apple-darwin.app.zip.sha256" | cut -d' ' -f1)
-   echo "$app_sha"   # 64 hex digits; if it is empty, the download failed: stop here
-   sed -e "s/@VERSION@/$version/g" -e "s/@SHA256@/$app_sha/g" \
-     packaging/homebrew/zeroemu-app.rb.in > ../homebrew-tap/Casks/zeroemu-app.rb
-   ```
-
-10. **Install and test it** on an Apple Silicon Mac (`brew update` first if the tap is
-    already tapped). Install before testing: installing by the full name trusts the
-    formula, and on a Mac that has never installed it, `brew test` and `brew audit`
-    refuse an untrusted one.
-
-    ```sh
-    brew install --build-from-source zeroemu/tap/zeroemu
-    brew test zeroemu/tap/zeroemu
-    brew audit --strict --online zeroemu/tap/zeroemu
-    brew install --cask zeroemu/tap/zeroemu-app
-    ```
-
-    The test checks `zeroemu --version` and that the installed binary still carries
-    the `com.apple.security.hypervisor` entitlement. With an older cask already
-    installed, quit it and use `brew upgrade --cask zeroemu/tap/zeroemu-app` instead;
-    check that the Applications copy has the new version and still lists your devices.
-
-11. **Check the Bash installer** on Apple Silicon with
-    `bash scripts/install.sh --no-path "$(mktemp -d)"`. Confirm it picks up the new version
-    from GitHub, even for a pre-release. Commit `packaging/homebrew/zeroemu.rb`
-    in a pull request so it stays the same as the tap's copy.
+   On a Windows PC, repeat the test in Git Bash with `"$dest/zeroemu/zeroemu.exe" --version`
+   as the last command. On each platform, open an older app with update support
+   and check that it offers the new release and keeps your saved devices.

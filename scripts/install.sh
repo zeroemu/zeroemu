@@ -108,7 +108,7 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 check_destination() {
     if [[ -e $1/zeroemu.app || -L $1/zeroemu.app ]]; then
-        die "$1/zeroemu.app already exists. Quit zeroemu and move the old app aside first. For a Homebrew install, use brew upgrade --cask zeroemu/tap/zeroemu-app."
+        die "$1/zeroemu.app already exists. Quit zeroemu and follow the instructions at https://github.com/zeroemu/zeroemu#switching-to-the-installer"
     fi
 }
 

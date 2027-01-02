@@ -1,6 +1,15 @@
 //! zeroemu: runs Android's (Linux) userspace binaries directly on the host CPU
 //! inside a kernel-less hardware VM, implementing the Linux syscall ABI in Rust.
 
+/// std's, but what can't be written is lost. An app's stderr is its log: on a full disk
+/// std's would panic, and any message stop the device, or keep an alert from showing.
+#[cfg(not(test))] // which would no longer catch what a test prints
+macro_rules! eprintln {
+    ($($text:tt)*) => {{
+        let _ = std::io::Write::write_fmt(&mut std::io::stderr(), format_args!("{}\n", format_args!($($text)*)));
+    }};
+}
+
 mod android;
 mod app;
 mod arch;

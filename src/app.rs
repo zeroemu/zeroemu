@@ -165,34 +165,42 @@ impl Drop for ListLock {
     }
 }
 
-/// Takes the list's lock for this zeroemu, which is to show the list: Ok(None) when
-/// there's no telling (no HOME, a lock file that can't be made), when it shows the
-/// list all the same. Err with the process id of the zeroemu that shows it already,
-/// if it said. Tries for half a second: one looking whether a list shows
-/// (`list_shown_by`) holds the lock for a moment.
+/// Why this zeroemu isn't to show the list.
+#[derive(Debug)]
+pub enum NoList {
+    /// Another shows it: its process id, if it said.
+    Shown(Option<u32>),
+    /// The lock can't be had: with a list shown all the same, others would show more, and
+    /// devices couldn't find any of them. Devices have locks beside this one too.
+    Failed(String),
+}
+
+/// Takes the list's lock for this zeroemu, which is to show the list. Tries for half a
+/// second: one looking whether a list shows (`list_shown_by`) holds the lock for a moment.
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
-pub fn hold_list() -> Result<Option<ListLock>, Option<u32>> {
+pub fn hold_list() -> Result<ListLock, NoList> {
     match list_lock_path() {
         Some(path) => hold_at(&path, 10),
-        None => Ok(None),
+        None => Err(NoList::Failed(format!("{} isn't set, so there's nowhere to keep them.", if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" }))),
     }
 }
 
-fn hold_at(path: &Path, tries: u32) -> Result<Option<ListLock>, Option<u32>> {
+fn hold_at(path: &Path, tries: u32) -> Result<ListLock, NoList> {
     use std::io::Write;
-    let Ok(mut file) = open_lock(path) else { return Ok(None) };
+    let failed = |e: std::io::Error| NoList::Failed(format!("{}: {e}", path.display()));
+    let mut file = open_lock(path).map_err(failed)?;
     for i in 1..=tries {
         match crate::hostfile::try_lock(&file) {
             Ok(()) => {
                 let _ = file.set_len(0).and_then(|()| write!(file, "{}", std::process::id()));
-                return Ok(Some(ListLock(file)));
+                return Ok(ListLock(file));
             }
             Err(std::fs::TryLockError::WouldBlock) if i < tries => std::thread::sleep(std::time::Duration::from_millis(50)),
             Err(std::fs::TryLockError::WouldBlock) => {}
-            Err(std::fs::TryLockError::Error(_)) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => return Err(failed(e)),
         }
     }
-    Err(holder(path))
+    Err(NoList::Shown(holder(path)))
 }
 
 /// A device's New Device is asked of the list, as the form is the list's, by this file
@@ -229,7 +237,7 @@ fn asked_at(path: &Path) -> bool {
 
 /// The list is closed, and `lock` let go. New Device asked for meanwhile opens it again.
 #[cfg_attr(not(any(target_os = "macos", windows)), allow(dead_code))]
-pub fn list_closed(lock: Option<ListLock>) {
+pub fn list_closed(lock: ListLock) {
     drop(lock);
     if asked_path().is_some_and(|p| asked_at(&p))
         && let Err(e) = open_list()
@@ -258,16 +266,18 @@ fn shown_at(path: &Path) -> Option<Option<u32>> {
 /// this one's VM can't be made again. Two lists opened at once (two devices closed
 /// together) end as one: the second to start finds the first's lock.
 pub fn back_to_list() {
-    match list_shown_by() {
-        Some(Some(pid)) => crate::gpu::activate_device_list(pid),
-        Some(None) => {}
-        None => {
-            // This one is done: the next may have its log.
-            LOG_LOCK.lock().unwrap().take();
-            if let Err(e) = open_list() {
-                eprintln!("zeroemu: the list of devices didn't open: {e}");
-            }
+    if let Some(pid) = list_shown_by() {
+        pid.into_iter().for_each(crate::gpu::activate_device_list);
+        // One that is closing has its lock a moment longer than its window.
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        if list_shown_by().is_some() {
+            return;
         }
+    }
+    // This one is done: the next may have its log.
+    LOG_LOCK.lock().unwrap().take();
+    if let Err(e) = open_list() {
+        eprintln!("zeroemu: the list of devices didn't open: {e}");
     }
 }
 
@@ -494,15 +504,18 @@ mod tests {
     fn the_list_shows_while_its_lock_is_held_and_not_after() {
         let path = lock_path("held");
         assert_eq!(shown_at(&path), None);
-        let held = hold_at(&path, 1).unwrap().expect("a lock");
+        let held = hold_at(&path, 1).unwrap();
         // A second list finds the first, and which zeroemu shows it.
         assert_eq!(shown_at(&path), Some(Some(std::process::id())));
-        assert!(matches!(hold_at(&path, 2), Err(Some(pid)) if pid == std::process::id()));
+        assert!(matches!(hold_at(&path, 2), Err(NoList::Shown(Some(pid))) if pid == std::process::id()));
         // Closed, or started a device: no list shows, and the next may.
         drop(held);
         assert_eq!(holder(&path), None);
         assert_eq!(shown_at(&path), None);
-        assert!(hold_at(&path, 1).unwrap().is_some());
+        assert!(hold_at(&path, 1).is_ok());
+        // No lock to be had, here for a file in the folder's place: no list, and why.
+        let under_a_file = path.join("list.lock");
+        assert!(matches!(hold_at(&under_a_file, 1), Err(NoList::Failed(why)) if why.contains("list.lock")));
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -517,7 +530,7 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(80));
             drop(looking);
         });
-        assert!(hold_at(&path, 10).unwrap().is_some());
+        assert!(hold_at(&path, 10).is_ok());
         release.join().unwrap();
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }

@@ -74,19 +74,13 @@ fn with_list<R>(f: impl FnOnce(&mut List) -> R) -> Option<R> {
 pub fn show() {
     let lock = match crate::app::hold_list() {
         Ok(lock) => lock,
-        Err(pid) => {
-            if let Some(pid) = pid {
-                crate::gpu::activate_device_list(pid);
-            }
-            return;
+        Err(crate::app::NoList::Shown(pid)) => return pid.into_iter().for_each(crate::gpu::activate_device_list),
+        Err(crate::app::NoList::Failed(why)) => {
+            eprintln!("zeroemu can't keep devices: {why}");
+            return crate::gpu::alert_failure("zeroemu can't keep devices", &why, None);
         }
     };
-    let Some(store) = Store::open() else {
-        let why = "HOME isn't set, so there's nowhere to keep them.";
-        eprintln!("zeroemu can't keep devices: {why}");
-        crate::gpu::alert_failure("zeroemu can't keep devices", why, None);
-        return;
-    };
+    let Some(store) = Store::open() else { return };
     let images = installed_images();
     store.adopt(&images, |i| crate::default_data_image(&i.system_img()));
     let show = !background();

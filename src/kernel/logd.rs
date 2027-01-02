@@ -66,7 +66,7 @@ impl Entry {
     fn print(&self) {
         let (level, _, boot) = printer();
         if let Some(out) = self.text(level, boot.elapsed()) {
-            eprint!("{out}");
+            let _ = std::io::Write::write_all(&mut std::io::stderr(), out.as_bytes());
         }
     }
 

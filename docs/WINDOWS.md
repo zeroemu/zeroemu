@@ -53,11 +53,30 @@ Emulator 37.3.10.
 
 ## 3. Install zeroemu
 
-Windows downloads start with version 0.9.0. From
+Windows downloads start with version 0.9.0. Once a Windows ZIP is published,
+run the [installer](../scripts/install.sh) in Git Bash on an Intel or AMD PC.
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/zeroemu/zeroemu/main/scripts/install.sh | bash
+```
+
+The script uses Windows PowerShell to fetch the newest Windows release, including
+previews, verify its SHA-256 and extract it into `%LOCALAPPDATA%\Programs\zeroemu`.
+Open `zeroemu.exe` there from Explorer. The script adds that folder to your
+user PATH so you can run `zeroemu --version` from a new terminal. The same
+executable handles terminal commands. To skip the PATH change, replace
+`| bash` with `| bash -s -- --no-path`.
+The installer stops if the folder already exists.
+
+For a manual install, from
 [the releases](https://github.com/zeroemu/zeroemu/releases), download
 `zeroemu-<version>-x86_64-pc-windows.zip` and extract all of it to a folder of your own,
-such as `zeroemu` in your user folder. There is no installer: to remove zeroemu, delete
-that folder, and `%LOCALAPPDATA%\zeroemu`, which holds your devices and their data.
+such as `zeroemu` in your user folder. To uninstall, delete the program folder.
+Keep `%LOCALAPPDATA%\zeroemu` if you want to keep your devices and their data.
+
+The device list [downloads updates automatically](../README.md#automatic-app-updates).
+Choose **Update Now** to install and restart, or **Later** to install on
+the next app launch. Close running devices first.
 
 To check the download first, in PowerShell:
 

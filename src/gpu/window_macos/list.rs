@@ -115,8 +115,28 @@ pub fn show() {
         }
     });
     start_fifo();
+    let mut updates = crate::updates::Updates::new(lock);
     while !DONE.load(Ordering::Acquire) {
         with_pool(|| unsafe {
+            use crate::updates::{Outcome, PROMPT};
+            match updates.poll(|version| {
+                let title = format!("Install zeroemu {version}?");
+                match show_alert(&title, PROMPT, &["Update Now", "Later"]) {
+                    0 => Some(true),
+                    1 => Some(false),
+                    _ => None,
+                }
+            }) {
+                Ok(Outcome::Restart) => {
+                    DONE.store(true, Ordering::Release);
+                    return;
+                }
+                Ok(Outcome::Waiting) => {
+                    show_alert("A device is running", "Close your devices. The update will install the next time zeroemu opens.", &["OK"]);
+                }
+                Ok(Outcome::Continue) => {}
+                Err(e) => { show_alert("Couldn’t update zeroemu", &e.to_string(), &["OK"]); }
+            }
             let app = APP.load(Ordering::Acquire);
             let until = msg_f64_id(cls("NSDate"), sel("dateWithTimeIntervalSinceNow:"), 0.25);
             let event = msg_next_event(app, sel("nextEventMatchingMask:untilDate:inMode:dequeue:"), u64::MAX, until, NSDefaultRunLoopMode, 1);
@@ -145,7 +165,7 @@ pub fn show() {
     });
     LIST.with(|l| l.borrow_mut().take());
     stop_fifo();
-    crate::app::list_closed(lock);
+    updates.list_closed();
 }
 
 /// New Device was chosen outside the list, or there is no device yet.

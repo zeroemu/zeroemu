@@ -27,12 +27,12 @@ Android's own `init`, system services, ART and apps run unmodified. They draw th
 the Android Emulator's GPU renderer, which zeroemu loads from the emulator package in
 your SDK, into a window on your Mac.
 
-> **Developer preview (v0.8.0).** zeroemu is for Apple Silicon Macs. One system
+> **Developer preview (v0.9.0).** zeroemu is for Apple Silicon Macs. One system
 > image is tested, in its 4 KB and 16 KB page-size builds: Android 16 QPR2 with Google
 > Play (`system-images;android-36.1;google_apis_playstore;arm64-v8a` and
 > `system-images;android-36.1;google_apis_playstore_ps16k;arm64-v8a`), with Android
 > Emulator 37.1.11 and 37.2.13. A [Windows version](docs/WINDOWS.md) is an
-> early preview: it has been tried on one PC, and its downloads start with version 0.9.0.
+> early preview tested on one PC.
 > zeroemu is a developer tool, not a sandbox; read [SECURITY.md](SECURITY.md) before
 > running apps you don't trust.
 
@@ -69,8 +69,8 @@ zeroemu          # Boot Android in a window
 
 ### Windows
 
-An early preview for 64-bit Intel and AMD PCs. Starting with the first Windows
-release, you can run the same [install.sh](scripts/install.sh) in Git Bash or
+The Windows preview runs on 64-bit Intel and AMD PCs. Run the same
+[install command](#mac-app) in Git Bash or
 extract the Windows ZIP yourself. Follow [the Windows guide](docs/WINDOWS.md)
 to enable virtualization and install the Android SDK first.
 
@@ -86,13 +86,13 @@ an M1 Pro. Older versions of macOS are untested.
 
 ### From GitHub Releases
 
-For the GUI, download the app ZIP from [the release](https://github.com/zeroemu/zeroemu/releases/tag/v0.8.0).
+For the GUI, download the app ZIP from [the release](https://github.com/zeroemu/zeroemu/releases/tag/v0.9.0).
 For the command-line program, this short form downloads and unpacks in one step and
 checks nothing:
 
 ```sh
 mkdir zeroemu && cd zeroemu
-curl -L https://github.com/zeroemu/zeroemu/releases/download/v0.8.0/zeroemu-0.8.0-aarch64-apple-darwin.tar.gz | tar xz
+curl -L https://github.com/zeroemu/zeroemu/releases/download/v0.9.0/zeroemu-0.9.0-aarch64-apple-darwin.tar.gz | tar xz
 ./zeroemu --version
 ```
 
@@ -101,11 +101,11 @@ To check the download before you unpack it, keep the archive and the release's
 
 ```sh
 mkdir zeroemu && cd zeroemu
-curl -LO https://github.com/zeroemu/zeroemu/releases/download/v0.8.0/zeroemu-0.8.0-aarch64-apple-darwin.tar.gz
-curl -LO https://github.com/zeroemu/zeroemu/releases/download/v0.8.0/SHA256SUMS
+curl -LO https://github.com/zeroemu/zeroemu/releases/download/v0.9.0/zeroemu-0.9.0-aarch64-apple-darwin.tar.gz
+curl -LO https://github.com/zeroemu/zeroemu/releases/download/v0.9.0/SHA256SUMS
 shasum -a 256 -c SHA256SUMS
-gh attestation verify zeroemu-0.8.0-aarch64-apple-darwin.tar.gz --repo zeroemu/zeroemu
-tar xzf zeroemu-0.8.0-aarch64-apple-darwin.tar.gz
+gh attestation verify zeroemu-0.9.0-aarch64-apple-darwin.tar.gz --repo zeroemu/zeroemu
+tar xzf zeroemu-0.9.0-aarch64-apple-darwin.tar.gz
 ./zeroemu --version
 ```
 
@@ -163,8 +163,8 @@ each build. `cargo run` signs it for you, through the runner in `.cargo/config.t
 binary yourself:
 
 ```sh
-cargo install --git https://github.com/zeroemu/zeroemu --tag v0.8.0 --locked
-curl -LO https://raw.githubusercontent.com/zeroemu/zeroemu/v0.8.0/entitlements.plist
+cargo install --git https://github.com/zeroemu/zeroemu --tag v0.9.0 --locked
+curl -LO https://raw.githubusercontent.com/zeroemu/zeroemu/v0.9.0/entitlements.plist
 codesign -s - -f --entitlements entitlements.plist "${CARGO_HOME:-$HOME/.cargo}/bin/zeroemu"
 ```
 
@@ -173,9 +173,8 @@ error that names it. `zeroemu doctor` checks for it.
 
 ### Automatic app updates
 
-The v0.8.0 Mac app and earlier releases don't include the updater. To get
-automatic updates, [install a newer release](#switching-to-the-installer)
-when one becomes available.
+Automatic updates start with v0.9.0. If you have an older Mac app,
+[install the latest version](#switching-to-the-installer) once to enable them.
 
 On Mac and Windows, the device list checks GitHub Releases in the background
 when it opens, then about once a day while it stays open. It
